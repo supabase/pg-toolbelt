@@ -250,6 +250,9 @@ export interface FinalizeInput {
   implicitDestroys: ReadonlyMap<number, ReadonlySet<string>>;
   /** action index → encoded `ActionSpec.after` ids (cycle-guarded soft order). */
   softAfter: ReadonlyMap<number, ReadonlySet<string>>;
+  /** [before, after] action-index pairs the emitter requires beyond what
+   *  produces/consumes/destroys express (see ActionEmitterOutput.extraEdges). */
+  extraEdges: ReadonlyArray<[number, number]>;
   /** per-action compaction metadata captured during emission (never persisted). */
   foldHints: ReadonlyArray<FoldHint | undefined>;
   acceptsFolds: readonly boolean[];
@@ -311,6 +314,7 @@ export function finalizeActions(input: FinalizeInput): FinalizeOutput {
     desired,
     implicitDestroys,
     softAfter,
+    extraEdges,
     foldHints,
     acceptsFolds,
     assumedRoleNames,
@@ -359,6 +363,7 @@ export function finalizeActions(input: FinalizeInput): FinalizeOutput {
     liftedEdges,
   );
   const columnsByTable = columnCreatesByTable(actions, desired);
+  edges.push(...extraEdges);
   chainColumnCreatesByPosition(
     actions,
     desired,
