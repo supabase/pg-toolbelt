@@ -127,7 +127,8 @@ impl<'a> R<'a> {
         self.d.objs.iter().find(|o| o.kind == k && o.n == n)
     }
     fn ext(&self, which: u8) -> Option<&'static str> {
-        let o = self.d.objs.iter().find(|o| o.kind == Kind::Ext && o.v[0] == which)?;
+        // the one `render` emits: lowest n wins among duplicates of an extension
+        let o = self.d.objs.iter().filter(|o| o.kind == Kind::Ext && o.v[0] == which).min_by_key(|o| o.n)?;
         Some(if o.v[1] == 1 { "ext" } else { "public" })
     }
     /// An integer-valued call of function `n` on `arg`, if it has a scalar

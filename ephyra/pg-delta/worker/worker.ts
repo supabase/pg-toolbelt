@@ -853,13 +853,33 @@ async function stable(req: {
     const opts = ctx
       ? { ...ctx.planOptions }
       : { capability: await probeApplierCapability(a1.pool) };
-    let p1, p2;
-    try {
-      p1 = plan(fa1, fb1, opts).actions.map((a: any) => a.sql);
-      p2 = plan(fa2, fb2, opts).actions.map((a: any) => a.sql);
-    } catch (err) {
-      return { verdict: "pass", kind: "plan_throw_skipped", detail: msg(err) };
+    const attempt = (a: any, b: any) => {
+      try {
+        return {
+          sql: plan(a, b, opts).actions.map((x: any) => x.sql) as string[],
+        };
+      } catch (err) {
+        return { error: msg(err) };
+      }
+    };
+    const r1 = attempt(fa1, fb1);
+    const r2 = attempt(fa2, fb2);
+    // a refusal is fine only when both loads get the same one
+    if (r1.error !== undefined || r2.error !== undefined) {
+      if (r1.error === r2.error)
+        return {
+          verdict: "pass",
+          kind: "plan_throw_skipped",
+          detail: r1.error,
+        };
+      return {
+        verdict: "fail",
+        kind: "plan_unstable",
+        detail: `plain load: ${r1.error ?? "planned"}\nafter noise: ${r2.error ?? "planned"}`,
+      };
     }
+    const p1 = r1.sql!;
+    const p2 = r2.sql!;
     if (JSON.stringify(p1) !== JSON.stringify(p2)) {
       return {
         verdict: "fail",

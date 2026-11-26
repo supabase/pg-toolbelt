@@ -24,6 +24,8 @@ impl Worker {
         // PGDELTA_WORKER points at a worker.ts inside another checkout (e.g. main)
         let dir = env!("CARGO_MANIFEST_DIR");
         let worker = std::env::var("PGDELTA_WORKER").unwrap_or_else(|_| format!("{dir}/worker/worker.ts"));
+        // absolute, so changing into its directory below cannot resolve a relative path twice
+        let worker = std::fs::canonicalize(&worker).unwrap_or_else(|e| panic!("PGDELTA_WORKER {worker}: {e}"));
         let mut child = Command::new("bun")
             .arg(&worker)
             .current_dir(std::path::Path::new(&worker).parent().unwrap())
