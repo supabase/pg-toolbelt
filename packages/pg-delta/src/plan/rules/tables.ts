@@ -142,6 +142,34 @@ export const tableRules: Record<string, KindRules> = {
           }
           cols = colFacts.map(columnClause).join(", ");
           for (const c of colFacts) alsoProduces.push(c.id);
+        } else if (parentT != null) {
+          // An INHERITS child's column merged with an inherited one cannot be
+          // added afterwards ("already exists"), so it is declared here. Its
+          // own default goes inline too, else DEFAULT NULL: otherwise it
+          // takes a parent's default, or fails on conflicting ones.
+          const merged = view
+            .childrenOf(fact.id)
+            .filter(
+              (c) => c.id.kind === "column" && p(c, "_inherited") === true,
+            )
+            .sort(
+              (a, b) => Number(p(a, "_position")) - Number(p(b, "_position")),
+            );
+          cols = merged
+            .map((c) => {
+              alsoProduces.push(c.id);
+              if (p(c, "generatedExpr") != null || p(c, "identity") != null) {
+                return columnClause(c);
+              }
+              const def = view
+                .childrenOf(c.id)
+                .find((d) => d.id.kind === "default");
+              if (def === undefined) return `${columnClause(c)} DEFAULT NULL`;
+              alsoProduces.push(def.id);
+              consumes.push(...dependencyConsumes(view, def.id));
+              return `${columnClause(c)} DEFAULT ${str(p(def, "expr"))}`;
+            })
+            .join(", ");
         }
         createSql = `CREATE ${unlogged}TABLE ${relName} (${cols})`;
         if (parentT != null) {
@@ -371,6 +399,15 @@ export const tableRules: Record<string, KindRules> = {
           // identity state is already the DESIRED one. Gate identity-sensitive
           // statements on `desiredIdentity`, not the source.
           const sourceColumn = sourceView.get(fact.id) ?? fact;
+          // A merged column must keep its parent's type, so the parent changes
+          // too, and its ALTER recurses here; PostgreSQL refuses this one
+          // ("cannot alter inherited column").
+          if (
+            p(sourceColumn, "_inherited") === true &&
+            p(fact, "_inherited") === true
+          ) {
+            return [];
+          }
           const sourceIdentity = sourceColumn.payload["identity"] ?? null;
           const desiredIdentity = fact.payload["identity"] ?? null;
           // `generated` stays SOURCE-side: a generatedExpr change routes through

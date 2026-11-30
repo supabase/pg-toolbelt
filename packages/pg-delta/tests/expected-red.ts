@@ -38,22 +38,8 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
   // this pin's sibling scenario covers.
   ["type-ops--enum-add-value-used-in-domain-default:reverse", {}],
   // Inheritance children that redeclare a parent column (attislocal and
-  // attinhcount > 0). Detection only; the fixes are tracked in
+  // attinhcount > 0); tracked in
   // docs/roadmap/pg-delta-next-follow-ups.md#redeclared-inherited-columns.
-  // Creating the child: its local columns arrive as ADD COLUMN after
-  // CREATE TABLE ... INHERITS, which Postgres rejects for an inherited name.
-  [
-    "table-ops--inherits-redeclared-column:reverse",
-    { failure: 'column "x" of relation "z_child" already exists' },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-parent-default:reverse",
-    { failure: 'column "x" of relation "z_child" already exists' },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-multi-parent:reverse",
-    { failure: 'column "x" inherits conflicting default values' },
-  ],
   // An existing child starts or stops redeclaring an inherited column.
   [
     "table-ops--inherits-redeclared-column-on-existing-child:forward",
@@ -258,11 +244,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     {
       failure: /dependency cycle among[\s\S]*RENAME COLUMN "c1_r" TO "c1"/,
     },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/622 - ALTER COLUMN TYPE is also planned on the child's merged column.
-  [
-    "table-ops--inherits-redeclared-column-retype",
-    { failure: 'cannot alter inherited column "x"' },
   ],
   // https://github.com/supabase/pg-toolbelt/issues/638 - the attached partition index is dropped on its own, which PostgreSQL refuses.
   [

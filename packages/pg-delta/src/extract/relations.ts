@@ -116,6 +116,7 @@ export const tablesFamily: CatalogFamily = {
 const COLUMNS_SQL = `
     SELECT n.nspname AS schema, c.relname AS table, a.attname AS name,
            a.attnum AS position,
+           a.attinhcount > 0 AS inherited,
            c.relkind AS table_kind,
            format_type(a.atttypid, a.atttypmod) AS type,
            a.attnotnull AS not_null,
@@ -259,6 +260,10 @@ export const columnsFamily: CatalogFamily = {
             ...(row["generated_override"] === true
               ? { _generatedOverride: true }
               : {}),
+            // Planner-only: a local column merged with an inherited one
+            // (attinhcount > 0). The parent's ALTER recurses into it, and
+            // PostgreSQL refuses most ALTERs on it directly.
+            ...(row["inherited"] === true ? { _inherited: true } : {}),
             type: String(row["type"]),
             notNull: Boolean(row["not_null"]),
             identity:
