@@ -39,6 +39,7 @@ import {
   identitySequenceId,
   renderRevokeAllSql,
 } from "../rules/helpers.ts";
+import { COLUMN_STEP_RANK } from "../rules/tables.ts";
 import type { AcceptedRename } from "./change-set.ts";
 
 export interface ActionEmitterInput {
@@ -94,6 +95,9 @@ export interface ActionEmitterOutput {
   implicitDestroys: Map<number, Set<string>>;
   /** action index → encoded `ActionSpec.after` ids. Transient, never persisted. */
   softAfter: Map<number, Set<string>>;
+  /** action index → its `ActionSpec.columnStep` (encoded column, step rank).
+   *  Transient, never persisted. */
+  columnSteps: Map<number, { column: string; rank: number }>;
 }
 
 /** `ALTER DEFAULT PRIVILEGES … REVOKE ALL` for one default-privilege entry. */
@@ -140,6 +144,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
   // side-effect wipes per action (see ActionEmitterOutput.implicitDestroys)
   const implicitDestroys = new Map<number, Set<string>>();
   const softAfter = new Map<number, Set<string>>();
+  const columnSteps = new Map<number, { column: string; rank: number }>();
 
   // The only place an Action is built. An alter must say what it changes and
   // a create or drop must not: the conditional type checks that per call site.
@@ -167,6 +172,12 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     }
     if (spec.after !== undefined && spec.after.length > 0) {
       softAfter.set(index, new Set(spec.after.map(encodeId)));
+    }
+    if (spec.columnStep !== undefined) {
+      columnSteps.set(index, {
+        column: encodeId(spec.columnStep.column),
+        rank: COLUMN_STEP_RANK[spec.columnStep.step],
+      });
     }
     actions.push({
       sql: spec.sql,
@@ -957,5 +968,6 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     acceptsFolds,
     implicitDestroys,
     softAfter,
+    columnSteps,
   };
 }

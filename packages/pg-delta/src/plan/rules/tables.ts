@@ -349,12 +349,8 @@ export const tableRules: Record<string, KindRules> = {
         alter: (fact, from, to, view, sourceView) => {
           const { schema, table, column } = columnRef(fact);
           const target = `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)}`;
-          // `fact` is the DESIRED-side column. Identity add/drop deltas land on
-          // this same fact and the differ emits a fact's attributes
-          // ALPHABETICALLY (`identity` < `type`), which the topo tie-break
-          // preserves — so by the time these statements run the column's
-          // identity state is already the DESIRED one. Gate identity-sensitive
-          // statements on `desiredIdentity`, not the source.
+          // `fact` is the DESIRED-side column. COLUMN_STEP_RANK runs DROP
+          // IDENTITY before these statements and ADD IDENTITY after them.
           const sourceColumn = sourceView.get(fact.id) ?? fact;
           const sourceIdentity = sourceColumn.payload["identity"] ?? null;
           const desiredIdentity = fact.payload["identity"] ?? null;
@@ -369,12 +365,6 @@ export const tableRules: Record<string, KindRules> = {
           // rewrite. The plain TYPE change is metadata-only and carries no
           // rewrite risk. (Regular tables keep the USING cast + rewriteRisk.)
           const isForeign = fact.parent?.kind === "foreignTable";
-          // The retyped column depends on its NEW type via a column→type
-          // pg_depend edge; consume it so this TYPE change is ordered AFTER a
-          // same-plan CREATE of that type. Symmetrically, release the OLD type
-          // (the source-side edge) so the change runs BEFORE a same-plan DROP of
-          // it. Built-in types record no such edge (system-scoped endpoints are
-          // dropped in extract), so a plain widening leaves both sets empty.
           const consumes = dependencyConsumes(view, fact.id);
           const releases = dependencyConsumes(sourceView, fact.id);
           // PostgreSQL has no enum-to-enum cast (42846), so an enum-to-enum
@@ -400,30 +390,28 @@ export const tableRules: Record<string, KindRules> = {
             isForeign || sourceGenerated
               ? ""
               : ` USING ${qid(column)}${hop}::${str(to)}`;
-          const typeSpec: ActionSpec = {
-            sql: `${target} TYPE ${str(to)}${usingCast}`,
-            ...(isForeign || sourceVirtual ? {} : { rewriteRisk: true }),
-          };
-          if (consumes.length > 0) typeSpec.consumes = consumes;
-          if (releases.length > 0) typeSpec.releases = releases;
+          const typeSpec = columnTypeSpec(fact, view, sourceView, usingCast);
+          if (!isForeign && !sourceVirtual) typeSpec.rewriteRisk = true;
           const specs: ActionSpec[] = [];
           // DROP DEFAULT is a harmless no-op on a plain column that has none,
           // but PostgreSQL REJECTS it on an identity column ("… is an identity
           // column") or a generated column ("… is a generated column") whether
           // or not a default exists — and neither kind can carry one anyway.
-          // The identity side reads DESIRED (see above): a plain column that
-          // gains identity in this same plan is ALREADY an identity column here,
-          // and an identity column that loses it is already plain (so the no-op
-          // is emitted, harmlessly, after DROP IDENTITY).
+          // A column that gains identity has none to drop (its default fact's
+          // own DROP DEFAULT clears it), and one that loses identity is already
+          // plain here (so the no-op runs, harmlessly, after DROP IDENTITY).
           if (desiredIdentity == null && !sourceGenerated) {
-            specs.push({ sql: `${target} DROP DEFAULT` });
+            specs.push({
+              sql: `${target} DROP DEFAULT`,
+              columnStep: { column: fact.id, step: "dropDefault" },
+            });
           }
           // An identity column's implicit sequence is typed after the column, so
           // retyping moves the column type AND the identity bounds. Both deltas
-          // land on the SAME fact with no edge between them, so `identity.alter`
-          // skips the bounds when a `type` delta is present and `type.alter`
-          // positions that ONE chained-SET statement (never split — see
-          // identityOptionAlterSpecs) relative to the TYPE by direction:
+          // land on the SAME fact, so `identity.alter` skips the bounds when a
+          // `type` delta is present and `type.alter` places that ONE chained-SET
+          // statement (never split — see identityOptionAlterSpecs) relative to
+          // the TYPE by direction:
           //   - WIDENING (or an unrecognised type pair): AFTER. The desired
           //     bounds may exceed the old type's range, so setting them first
           //     fails; PostgreSQL re-derives an at-type-max bound from the new
@@ -435,40 +423,42 @@ export const tableRules: Record<string, KindRules> = {
           //     (narrower) type, which is a subset of the old type's range.
           // Any RESTART rides along with the statement wherever it lands — the
           // restart target is the desired START, inside the desired range.
+          const narrowing = isNarrowingIdentityTypeChange(str(from), str(to));
+          const boundStep = narrowing ? "narrowBounds" : "widenBounds";
           const boundSpecs =
             sourceIdentity != null && desiredIdentity != null
               ? identityOptionAlterSpecs(
                   target,
                   identityOptions(sourceIdentity),
                   identityOptions(desiredIdentity),
+                ).map(
+                  (spec): ActionSpec => ({
+                    ...spec,
+                    columnStep: { column: fact.id, step: boundStep },
+                  }),
                 )
               : [];
-          const narrowing = isNarrowingIdentityTypeChange(str(from), str(to));
           if (narrowing) specs.push(...boundSpecs);
           specs.push(typeSpec);
           if (!narrowing) specs.push(...boundSpecs);
+          // Re-set a default the plan keeps as is. A new or changed default is
+          // set once, by its own fact's action, after this TYPE.
           const desiredDefault = view
             .childrenOf(fact.id)
             .find((c) => c.id.kind === "default");
-          if (desiredDefault) {
+          if (
+            desiredDefault !== undefined &&
+            sourceView.get(desiredDefault.id)?.payload["expr"] ===
+              desiredDefault.payload["expr"]
+          ) {
             specs.push({
               sql: `${target} SET DEFAULT ${str(desiredDefault.payload["expr"])}`,
+              columnStep: { column: fact.id, step: "setDefault" },
             });
           }
           return specs;
         },
-        // PostgreSQL rejects ALTER COLUMN … TYPE while a view, rule,
-        // policy, or trigger references the column (0A000). Those dependents
-        // must be dropped before the alter and recreated after; indexes and
-        // constraints are NOT force-rebuilt (PG rebuilds them itself, and
-        // dropping a PK with dependent FKs would cascade harmfully).
-        rebuildsDependents: () => [
-          "view",
-          "materializedView",
-          "rule",
-          "policy",
-          "trigger",
-        ],
+        rebuildsDependents: () => RETYPE_BLOCKERS,
       },
       notNull: {
         alter: (fact, _from, to, view) => {
@@ -481,6 +471,10 @@ export const tableRules: Record<string, KindRules> = {
           return {
             sql: `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} ${to ? "SET" : "DROP"} NOT NULL`,
             ...(def ? { after: [def.id] } : {}),
+            columnStep: {
+              column: fact.id,
+              step: to ? "setNotNull" : "dropNotNull",
+            },
           };
         },
       },
@@ -496,6 +490,7 @@ export const tableRules: Record<string, KindRules> = {
             return {
               sql: `${target} DROP IDENTITY`,
               ...(fromSeq == null ? {} : { alsoDestroys: [fromSeq] }),
+              columnStep: { column: fact.id, step: "dropIdentity" },
             };
           }
           const phrase =
@@ -510,6 +505,7 @@ export const tableRules: Record<string, KindRules> = {
             return {
               sql: `${target} ADD ${phrase} AS IDENTITY${identityOptionsClause(identityOptions(to), columnType, identitySequenceNameClause(to, { schema, table, column }))}`,
               ...(toSeq == null ? {} : { alsoProduces: [toSeq] }),
+              columnStep: { column: fact.id, step: "addIdentity" },
             };
           }
           const specs: ActionSpec[] = [];
@@ -550,7 +546,16 @@ export const tableRules: Record<string, KindRules> = {
           return specs;
         },
       },
-      collation: "replace",
+      collation: {
+        // In place: TYPE <same type> COLLATE … keeps the data and does not
+        // rewrite the table. A `type` delta on the same column carries the
+        // COLLATE itself.
+        alter: (fact, _from, _to, view, sourceView) =>
+          sourceView.get(fact.id)?.payload["type"] === p(fact, "type")
+            ? columnTypeSpec(fact, view, sourceView, "")
+            : [],
+        rebuildsDependents: () => RETYPE_BLOCKERS,
+      },
       generatedExpr: "replace",
       generatedVirtual: {
         // PG 18 has no ALTER between STORED and VIRTUAL, so the column is
@@ -585,6 +590,7 @@ export const tableRules: Record<string, KindRules> = {
       return [
         {
           sql: `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} SET DEFAULT ${str(p(fact, "expr"))}`,
+          ...defaultStep(fact, "setDefault"),
         },
       ];
     },
@@ -592,6 +598,7 @@ export const tableRules: Record<string, KindRules> = {
       const { schema, table, column } = columnRef(fact);
       return {
         sql: `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} DROP DEFAULT`,
+        ...defaultStep(fact, "dropDefault"),
       };
     },
     attributes: {
@@ -602,6 +609,7 @@ export const tableRules: Record<string, KindRules> = {
             sql: `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} SET DEFAULT ${str(to)}`,
             // after a same-plan create of what the new expression references
             consumes: dependencyConsumes(view, fact.id),
+            ...defaultStep(fact, "setDefault"),
           };
         },
       },
@@ -797,6 +805,76 @@ function columnRef(fact: Fact): {
 } {
   const id = fact.id as { schema: string; table: string; name: string };
   return { schema: id.schema, table: id.table, column: id.name };
+}
+
+/** The order of the in-place changes to one column (`ActionSpec.columnStep`).
+ *  PostgreSQL checks each ALTER COLUMN against the column as it is at that
+ *  moment: a default that cannot be cast to the new type is dropped before
+ *  TYPE and set after it, ADD IDENTITY needs NOT NULL and the final integer
+ *  type, and an identity column rejects DROP DEFAULT and DROP NOT NULL.
+ *  Narrowing identity bounds precede the TYPE they would overflow, widening
+ *  ones follow it. SET DEFAULT and SET NOT NULL share a rank: neither needs
+ *  the other, and their default-first order (`after`) gives way to declared
+ *  column order. */
+export const COLUMN_STEP_RANK = {
+  dropIdentity: 0,
+  dropDefault: 1,
+  narrowBounds: 2,
+  type: 3,
+  widenBounds: 4,
+  setDefault: 5,
+  setNotNull: 5,
+  addIdentity: 6,
+  dropNotNull: 7,
+} as const;
+export type ColumnStep = keyof typeof COLUMN_STEP_RANK;
+
+// PostgreSQL rejects ALTER COLUMN … TYPE while a view, rule, policy, or
+// trigger references the column (0A000). Those dependents must be dropped
+// before the alter and recreated after; indexes and constraints are NOT
+// force-rebuilt (PG rebuilds them itself, and dropping a PK with dependent FKs
+// would cascade harmfully).
+const RETYPE_BLOCKERS = [
+  "view",
+  "materializedView",
+  "rule",
+  "policy",
+  "trigger",
+] as const;
+
+/** `ALTER COLUMN … TYPE <desired type> [COLLATE <desired collation>]<using>`.
+ *  Without COLLATE PostgreSQL resets the column to its type's collation, which
+ *  is what a null collation means. The column depends on its type and
+ *  collation through pg_depend edges: consume the desired ones so this runs
+ *  after their same-plan CREATE, release the source ones so it runs before
+ *  their DROP. */
+function columnTypeSpec(
+  fact: Fact,
+  view: FactView,
+  sourceView: FactView,
+  using: string,
+): ActionSpec {
+  const { schema, table, column } = columnRef(fact);
+  const collation = p(fact, "collation");
+  const spec: ActionSpec = {
+    sql: `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} TYPE ${str(p(fact, "type"))}${collation == null ? "" : ` COLLATE ${str(collation)}`}${using}`,
+    columnStep: { column: fact.id, step: "type" },
+  };
+  const consumes = dependencyConsumes(view, fact.id);
+  const releases = dependencyConsumes(sourceView, fact.id);
+  if (consumes.length > 0) spec.consumes = consumes;
+  if (releases.length > 0) spec.releases = releases;
+  return spec;
+}
+
+/** A column default's place among its column's in-place changes. */
+function defaultStep(
+  fact: Fact,
+  step: ColumnStep,
+): Pick<ActionSpec, "columnStep"> {
+  return fact.parent === undefined
+    ? {}
+    : { columnStep: { column: fact.parent, step } };
 }
 
 function columnClause(fact: Fact): string {
