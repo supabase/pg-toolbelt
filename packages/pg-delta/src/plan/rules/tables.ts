@@ -493,8 +493,19 @@ export const tableRules: Record<string, KindRules> = {
           const def = to
             ? view.childrenOf(fact.id).find((c) => c.id.kind === "default")
             : undefined;
+          // Before PG 18 DROP NOT NULL recurses into inheritance children,
+          // clearing a child's own NOT NULL. ONLY is refused on a partitioned
+          // table, so it is used just for a plain parent whose child keeps it.
+          const parentTable = fact.parent && view.get(fact.parent);
+          const only =
+            !to &&
+            parentTable !== undefined &&
+            p(parentTable, "partitionKey") == null &&
+            redeclaringChildColumns(view, fact).some(
+              (c) => p(c, "notNull") === true,
+            );
           return {
-            sql: `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} ${to ? "SET" : "DROP"} NOT NULL`,
+            sql: `ALTER TABLE ${only ? "ONLY " : ""}${rel(schema, table)} ALTER COLUMN ${qid(column)} ${to ? "SET" : "DROP"} NOT NULL`,
             ...(def ? { after: [def.id] } : {}),
           };
         },

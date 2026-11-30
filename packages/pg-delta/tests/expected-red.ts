@@ -264,11 +264,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "table-ops--inherits-redeclared-column-retype",
     { failure: 'cannot alter inherited column "x"' },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/623 - before PG 18 the parent's DROP NOT NULL recurses into the child's own NOT NULL.
-  [
-    "table-ops--inherits-parent-drop-not-null:forward",
-    { maxMajor: 17, failure: "set column:s.c.a.notNull: false -> true" },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/625 - ADD/DROP TABLE p also covers its inheritance child, which is then planned again.
   [
     "publication-operations--inheritance-children-membership:forward",
