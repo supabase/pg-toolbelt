@@ -288,16 +288,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "publication-operations--inheritance-membership-moves-to-child:reverse",
     { failure: 'relation "c" is already member of publication "pub_inh"' },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/626 - an FK to the partitioned table gives each partition a constraint row, so a bare DROP TABLE of a partition is refused (DETACH first).
-  [
-    "partitioned-table-operations--drop-partition-referenced-by-fk:forward",
-    { failure: "cannot drop table s.t_a because other objects depend on it" },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/626 - moving a hash partition is a DROP + CREATE, refused for the same reason.
-  [
-    "partitioned-table-operations--move-partition-sibling-fk",
-    { failure: "cannot drop table s.t_a because other objects depend on it" },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/638 - the attached partition index is dropped on its own, which PostgreSQL refuses.
   [
     "partitioned-table-operations--partition-index-rename",

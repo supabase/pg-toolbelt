@@ -191,10 +191,25 @@ export const tableRules: Record<string, KindRules> = {
       specs.push(...materializedIndexFixups);
       return specs;
     },
-    drop: (fact) => {
+    drop: (fact, view) => {
       const id = fact.id as { schema: string; name: string };
+      const dropSql = `DROP TABLE ${rel(id.schema, id.name)}`;
+      const parentT = p(fact, "parentTable") as {
+        schema: string;
+        name: string;
+      } | null;
+      // An FK that references a partitioned table keeps a pg_constraint row on
+      // every partition, so PostgreSQL refuses a bare DROP of one; detaching
+      // first removes those rows.
+      const detach =
+        view !== undefined &&
+        parentT != null &&
+        p(fact, "partitionBound") != null &&
+        partitionTreeReferencedByForeignKey(view, parentT);
       return {
-        sql: `DROP TABLE ${rel(id.schema, id.name)}`,
+        sql: detach
+          ? `ALTER TABLE ${rel(parentT.schema, parentT.name)} DETACH PARTITION ${rel(id.schema, id.name)};\n${dropSql}`
+          : dropSql,
         dataLoss: "destructive",
       };
     },
@@ -788,6 +803,34 @@ function redeclaringChildColumns(view: FactView, fact: Fact): Fact[] {
   };
   walk(fact.parent);
   return columns;
+}
+
+/** Whether a foreign key references a column or key of the partitioned
+ *  `parent` or one of its ancestors, read from the FK's catalog dependencies. */
+function partitionTreeReferencedByForeignKey(
+  view: FactView,
+  parent: { schema: string; name: string },
+): boolean {
+  const seen = new Set<string>();
+  let at: { schema: string; name: string } | null = parent;
+  while (at != null) {
+    const tableId: StableId = { kind: "table", ...at };
+    if (seen.has(encodeId(tableId))) return false;
+    seen.add(encodeId(tableId));
+    for (const child of view.childrenOf(tableId)) {
+      for (const edge of view.incomingEdges(child.id)) {
+        const from = view.get(edge.from);
+        if (from?.id.kind === "constraint" && p(from, "type") === "f") {
+          return true;
+        }
+      }
+    }
+    at = (view.get(tableId)?.payload["parentTable"] ?? null) as {
+      schema: string;
+      name: string;
+    } | null;
+  }
+  return false;
 }
 
 function columnRef(fact: Fact): {
