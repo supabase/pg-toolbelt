@@ -115,7 +115,6 @@ describe.skipIf(!runSupabaseBareTests)(
       );
       const shadowPg = new pg.Pool({ connectionString: shadow.url, max: 3 });
       shadowPg.on("error", () => {});
-      pools.push(shadowPg);
       try {
         const planned = await planSchemaFiles(
           targetPg,
@@ -133,6 +132,7 @@ describe.skipIf(!runSupabaseBareTests)(
           ),
         ]);
       } finally {
+        await shadowPg.end();
         await shadow.cleanup();
       }
     }, 300_000);

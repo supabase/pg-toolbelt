@@ -329,8 +329,9 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "table-ops--inherits-drop-child-keeps-parent-rows:forward",
     { failure: '"s"."p": 2 -> 1 rows' },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/634 - leaving the parent drops and re-creates the child, losing its row. The
-  // reverse direction's replacement is pinned in corpus/table-ops--inherits-join-leave-parent/budget.json.
+  // https://github.com/supabase/pg-toolbelt/issues/633 - the proof's count(*) on a parent includes its children's rows, so
+  // leaving the parent reads as 2 -> 1 even in place. #634 (the drop and re-create of the child) is pinned in
+  // corpus/table-ops--inherits-join-leave-parent/budget.json.
   [
     "table-ops--inherits-join-leave-parent:forward",
     { failure: '"s"."p": 2 -> 1 rows' },

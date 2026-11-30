@@ -159,7 +159,7 @@ export async function runPinnedDirection(
       expectedFailure === undefined ||
       (typeof expectedFailure === "string"
         ? message.includes(expectedFailure)
-        : expectedFailure.test(message));
+        : message.search(expectedFailure) !== -1);
     if (matches) return; // red as pinned — fine
     throw new Error(
       `${key} is pinned in EXPECTED_RED to fail with ${typeof expectedFailure === "string" ? `"${expectedFailure}"` : String(expectedFailure)} but failed with:\n${message}\nUpdate the pin (tests/expected-red.ts) if the new failure is expected.`,
