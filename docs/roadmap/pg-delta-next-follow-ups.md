@@ -2430,7 +2430,8 @@ updated.
 ## PR #680 review triage — pg-topo `grant … on all … in schema`
 
 PR #680 makes `GRANT` / `REVOKE … ON ALL … IN SCHEMA` depend on its schemas
-and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
+and marks them with `privilege.allInSchema`. The review identified these
+pre-existing issues on main:
 
 - **Tie the grant to the objects it covers** (Coly010) — ✅ fixed for the
   cycles-last fallback, the rest deferred. pg-topo infers no dependency from the
@@ -2439,28 +2440,28 @@ and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
   revokes in that phase that nothing depends on go after the cyclic tail, unless
   one that cannot move comes after them on the same family of objects (tables
   and sequences, routines, or types and domains; any other kind counts as every
-  family). References found only inside a plpgsql function or procedure body no
-  longer form cycles, since Postgres resolves them only when the routine runs (a
-  populated `CREATE TABLE AS` or materialized view runs the routines it calls at
-  `CREATE`, so references between statements on a cycle through one are kept
-  and that cycle is still reported): plpgsql `app.is_even` /
+  family). pg-topo drops a dependency inferred only from an executable PL/pgSQL
+  body expression when it would close a cycle, unless both statements are in a
+  cyclic strongly connected component that includes a populated
+  `CREATE TABLE AS` or materialized view; it keeps those dependencies in such a
+  component and reports its cycle. For example, plpgsql `app.is_even` /
   `app.is_odd` calling each other, or a column default or CHECK calling a
   plpgsql function that reads the table, now sort with no cycle, and `revoke
   execute on all functions in schema app from public;` or `grant select on all
   tables in schema app` runs after the objects it covers. By design: a phase
   annotation out of `privileges`, or a `-- pg-topo:provides` that another
   statement requires, keeps that grant, and same-family grants placed before it,
-  in fallback order. Still open: `language sql` bodies that call each other, or
-  read a table whose default or CHECK calls them, still form a cycle, which
-  Postgres accepts only with `check_function_bodies = off` (pg-delta's loader
-  sets it); and `begin atomic` bodies and declared variable types, including
-  `%TYPE` / `%ROWTYPE`, which Postgres resolves at `CREATE` (declared types only
-  with `check_function_bodies` on), must stay hard dependencies once pg-topo
-  extracts them. Callers must still handle `CYCLE_DETECTED` before running
-  `ordered`; the Supabase CLI's declarative sync starts in input or manifest
-  order and uses pg-topo's statement order only for load hints and diagnostics.
-  Coly's own example (`app.u` and `app.v` referencing each other inline) cannot
-  be created in any order.
+  in fallback order. Still open: dependencies extracted from `language sql`
+  bodies stay hard and can still form cycles; `check_function_bodies = off` lets
+  PostgreSQL create string-form SQL routines before objects their bodies need,
+  and pg-delta's loader sets it. PostgreSQL resolves `BEGIN ATOMIC` dependencies
+  at `CREATE`, and PL/pgSQL declaration types such as `%TYPE` and `%ROWTYPE` at
+  `CREATE` when body checking is on; these must stay hard dependencies once
+  pg-topo extracts them. Callers must still handle `CYCLE_DETECTED` before
+  running `ordered`; the Supabase CLI's declarative sync starts in input or
+  manifest order and uses pg-topo's statement order only for load hints and
+  diagnostics. Coly's own example (`app.u` and `app.v` referencing each other
+  inline) cannot be created in any order.
 - **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
   the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
   `create schema authorization app` does not provide `schema:app`, external

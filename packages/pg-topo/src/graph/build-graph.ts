@@ -39,26 +39,24 @@ const addEdge = (
 };
 
 // BFS reachability check: returns true if there is already a directed path
-// from `source` to `target` through existing edges. Used to avoid adding an
-// edge that would introduce a cycle.
+// from `source` to `target` through existing edges, visiting only nodes that
+// `follows` accepts. Used to avoid adding an edge that would introduce a cycle.
 const hasPathTo = (
   edges: Map<number, Set<number>>,
   source: number,
   target: number,
+  follows: (neighbor: number) => boolean = () => true,
 ): boolean => {
-  const visited = new Set<number>();
+  const visited = new Set<number>([source]);
   const queue = [source];
-  while (queue.length > 0) {
-    const current = queue.shift() as number;
+  for (let head = 0; head < queue.length; head += 1) {
+    const current = queue[head] as number;
     if (current === target) {
       return true;
     }
-    if (visited.has(current)) {
-      continue;
-    }
-    visited.add(current);
     for (const neighbor of edges.get(current) ?? []) {
-      if (!visited.has(neighbor)) {
+      if (!visited.has(neighbor) && follows(neighbor)) {
+        visited.add(neighbor);
         queue.push(neighbor);
       }
     }
@@ -509,8 +507,21 @@ export const buildGraph = (
     ([leftFrom, leftTo], [rightFrom, rightTo]) =>
       Number(leftFrom > leftTo) - Number(rightFrom > rightTo),
   );
+  // A path back from the consumer can only run inside its component.
+  const componentIds = Int32Array.from(
+    { length: nodes.length },
+    (_, index) => componentOf.get(index) ?? -1,
+  );
   for (const [producerIndex, consumerIndex, metadata] of deferred) {
-    if (!hasPathTo(edges, consumerIndex, producerIndex)) {
+    const component = componentIds[consumerIndex];
+    if (
+      !hasPathTo(
+        edges,
+        consumerIndex,
+        producerIndex,
+        (next) => componentIds[next] === component,
+      )
+    ) {
       addEdge(graphState, producerIndex, consumerIndex, metadata);
     }
   }
