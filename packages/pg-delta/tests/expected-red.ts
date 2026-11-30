@@ -298,14 +298,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "partitioned-table-operations--move-partition-sibling-fk",
     { failure: "cannot drop table s.t_a because other objects depend on it" },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/632 - p and c are both replaced around the FK between them, and the plan loops.
-  [
-    "table-ops--inherits-parent-to-partitioned-fk-to-child:forward",
-    {
-      failure:
-        /dependency cycle among(?=[\s\S]*DROP TABLE "s"\."c")(?=[\s\S]*DROP TABLE "s"\."p")(?=[\s\S]*ADD CONSTRAINT "p_fk" FOREIGN KEY)/,
-    },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/638 - the attached partition index is dropped on its own, which PostgreSQL refuses.
   [
     "partitioned-table-operations--partition-index-rename",
