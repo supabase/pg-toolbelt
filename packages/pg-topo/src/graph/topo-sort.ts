@@ -368,9 +368,9 @@ export const topoSort = (
 
   // The Kahn prefix can emit a privileges-phase GRANT / REVOKE before the
   // objects in the cyclic tail. Move the ones nothing depends on to the end,
-  // in source order, so ON ALL … IN SCHEMA runs after those objects. ALTER
-  // DEFAULT PRIVILEGES stays put: it only covers objects created later. A
-  // grant or revoke that cannot move pins the ones before it, so no pair swaps.
+  // in source order. ALTER DEFAULT PRIVILEGES stays put: it only covers
+  // objects created later. A grant or revoke that cannot move also pins every
+  // grant and revoke placed before it, so their relative order holds.
   const isGrantOrRevoke = (index: number): boolean => {
     const kind = nodes[index]?.privilege?.kind;
     return kind === "grant" || kind === "revoke";
