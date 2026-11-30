@@ -2371,3 +2371,32 @@ updated.
 - **Not covered by a scenario.** A redeclared generated column (PG 14 and 15
   reject a child generation expression on an inherited generated column), and
   a partition with its own generation expression.
+
+## PR #591 review triage — owned-sequence gaps
+
+The review of #591 asked about three cases around a sequence linked to a
+relation (`OWNED BY`). Each was run against `main` and fails there too, so none
+comes from #589 or #591. They are deferred.
+
+- **Renaming a table that has a `serial` column, with renames on.**
+  `ALTER TABLE app.t RENAME TO t2` leaves the sequence named `t_id_seq`, linked
+  to `app.t2.id`. `plan()` throws a dependency cycle between
+  `ALTER TABLE … RENAME` and `ALTER SEQUENCE … OWNED BY "app"."t2"."id"`, with or
+  without an owner change. The link follows the rename in Postgres, so the
+  `OWNED BY` statement is not needed at all. Once that is fixed, the sequence
+  rule `ownerCarrier` has to compare the link through the accepted rename: today
+  it compares names, so a rename plus an owner change would emit an
+  `ALTER SEQUENCE … OWNER TO` that Postgres refuses.
+- **Linking a standalone sequence to a column while its owner changes.** The
+  plan runs `ALTER SEQUENCE … OWNED BY` before `ALTER SEQUENCE … OWNER TO`, and
+  Postgres rejects the first: "sequence must have same owner as table it is
+  linked to". The opposite direction (`OWNED BY NONE` plus an owner change)
+  applies. A fix would order `OWNED BY <column>` after the owner changes of the
+  sequence and of the relation.
+- **A sequence owned by a view column.** `dropRootRedirect` in
+  `src/plan/rules/sequences.ts` only looks for a table. Dropping the view and
+  the sequence emits `DROP VIEW` then `DROP SEQUENCE`, which fails because the
+  first cascades; replacing the view drops the sequence without recreating it.
+  A foreign table with a `serial` column is not affected. A fix would resolve
+  the owning relation as `ownerCarrier` does (table, view, or foreign table),
+  with a scenario for the view.
