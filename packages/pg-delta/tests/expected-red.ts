@@ -151,16 +151,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "default-privileges-edge-case--new-table-for-other-owner:forward",
     { failure: "remove acl:(table:public.t).corpus_dp_reader" },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/630 - a schema-level default privilege to its own role is planned as REVOKE ... FROM PUBLIC, a no-op
-  [
-    "default-privileges-edge-case--schema-grant-to-self:forward",
-    { failure: "add defaultPrivilege:corpus_dp_writer.app.f.PUBLIC" },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/630 - a global default-privilege revoke from the role itself is planned as a no-op GRANT
-  [
-    "default-privileges-edge-case--global-revoke-from-self:forward",
-    { failure: 'add defaultPrivilege:corpus_dp_writer."".r.corpus_dp_writer' },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/639 - renaming a table and its column together renames only the table (forward)
   [
     "rename--table-and-column:forward",

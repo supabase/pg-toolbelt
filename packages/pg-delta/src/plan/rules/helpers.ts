@@ -403,6 +403,14 @@ function isRevokedDefaultMarker(fact: Fact): boolean {
   return ((p(fact, "privileges") as string[]) ?? []).length === 0;
 }
 
+/** The built-in default privileges a GLOBAL row took from this grantee while
+ *  keeping the rest (`FOR ROLE r REVOKE SELECT ON TABLES FROM r`). The kept
+ *  privileges are the default's own, so only this revoke carries meaning. */
+function partiallyRevokedDefault(fact: Fact): string[] {
+  if (isRevokedDefaultMarker(fact)) return [];
+  return (p(fact, "_revokedDefault") as string[] | undefined) ?? [];
+}
+
 /** CREATE a default-privilege fact: GRANT the privileges, or — for a revoked
  *  default marker — REVOKE the built-in default the marker records is gone. */
 export function defaultPrivilegeCreateActions(fact: Fact): ActionSpec[] {
@@ -425,9 +433,17 @@ export function defaultPrivilegeCreateActions(fact: Fact): ActionSpec[] {
   }
   const privileges = (p(fact, "privileges") as string[]) ?? [];
   const grantable = new Set((p(fact, "grantable") as string[]) ?? []);
-  const plain = privileges.filter((priv) => !grantable.has(priv));
+  const revoked = partiallyRevokedDefault(fact);
+  const plain =
+    revoked.length > 0 ? [] : privileges.filter((priv) => !grantable.has(priv));
   const withOption = privileges.filter((priv) => grantable.has(priv));
   const specs: ActionSpec[] = [];
+  if (revoked.length > 0) {
+    specs.push({
+      sql: `${defaultPrivPrefix(id)} REVOKE ${revoked.join(", ")} ON ${objtype} FROM ${grantee}`,
+      consumes,
+    });
+  }
   if (plain.length > 0) {
     specs.push({
       sql: `${defaultPrivPrefix(id)} GRANT ${plain.join(", ")} ON ${objtype} TO ${grantee}`,
@@ -459,6 +475,24 @@ export function defaultPrivilegeDropActions(fact: Fact): ActionSpec {
     const restored = (p(fact, "_revokedDefault") as string[]) ?? [];
     return {
       sql: `${defaultPrivPrefix(id)} GRANT ${restored.join(", ")} ON ${objtype} TO ${grantee}`,
+      consumes,
+    };
+  }
+  const revoked = partiallyRevokedDefault(fact);
+  if (revoked.length > 0) {
+    // Back to the built-in default: return what the row took, and drop any
+    // grant option it added. ADP is transactional, so one action keeps the
+    // pair atomic.
+    const grantable = (p(fact, "grantable") as string[] | undefined) ?? [];
+    return {
+      sql: [
+        `${defaultPrivPrefix(id)} GRANT ${revoked.join(", ")} ON ${objtype} TO ${grantee}`,
+        ...(grantable.length > 0
+          ? [
+              `${defaultPrivPrefix(id)} REVOKE GRANT OPTION FOR ${grantable.join(", ")} ON ${objtype} FROM ${grantee}`,
+            ]
+          : []),
+      ].join(";\n"),
       consumes,
     };
   }
