@@ -120,7 +120,7 @@ const insertSorted = (
   queue.splice(insertIndex, 0, value);
 };
 
-const stronglyConnectedComponents = (
+export const stronglyConnectedComponents = (
   edges: Map<number, Set<number>>,
   activeNodeIndices: Set<number>,
 ): number[][] => {

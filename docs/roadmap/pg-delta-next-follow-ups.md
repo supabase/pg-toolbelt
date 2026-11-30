@@ -2437,12 +2437,13 @@ and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
   grant to the same-schema objects it covers; the default `privileges` phase
   usually puts it after them. The fallback now does too: object grants and
   revokes in that phase that nothing depends on go after the cyclic tail, unless
-  one on the same family of objects (tables and sequences, routines, or types
-  and domains; other kinds count as every family) that cannot move comes after
-  them. References found only inside a plpgsql function or procedure body no
+  one that cannot move comes after them on the same family of objects (tables
+  and sequences, routines, or types and domains; any other kind counts as every
+  family). References found only inside a plpgsql function or procedure body no
   longer form cycles, since Postgres resolves them only when the routine runs (a
-  cycle through a populated `CREATE TABLE AS` or materialized view keeps them,
-  since it runs the routines it calls at `CREATE`): plpgsql `app.is_even` /
+  populated `CREATE TABLE AS` or materialized view runs the routines it calls at
+  `CREATE`, so references between statements on a cycle through one are kept
+  and that cycle is still reported): plpgsql `app.is_even` /
   `app.is_odd` calling each other, or a column default or CHECK calling a
   plpgsql function that reads the table, now sort with no cycle, and `revoke
   execute on all functions in schema app from public;` or `grant select on all

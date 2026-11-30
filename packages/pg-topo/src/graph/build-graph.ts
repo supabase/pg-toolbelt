@@ -9,6 +9,7 @@ import type {
   ObjectRef,
   StatementNode,
 } from "../model/types.ts";
+import { stronglyConnectedComponents } from "./topo-sort.ts";
 
 export type EdgeMetadata = {
   reason: GraphEdgeReason;
@@ -65,43 +66,41 @@ const hasPathTo = (
   return false;
 };
 
-// Nodes Kahn's algorithm leaves undrained in both directions: every node on
-// a cycle is among them, so a node outside cannot close one.
-const cycleCandidates = (
+// Maps each node Kahn's algorithm cannot drain, which includes every node on
+// a cycle, to its strongly connected component, as topoSort does.
+const cycleComponents = (
   nodeCount: number,
   edges: Map<number, Set<number>>,
-): Set<number> => {
-  const reversed = new Map<number, Set<number>>();
-  for (const [fromIndex, toIndices] of edges) {
+): Map<number, number> => {
+  const indegree = Array.from({ length: nodeCount }, () => 0);
+  for (const toIndices of edges.values()) {
     for (const toIndex of toIndices) {
-      reversed.set(
-        toIndex,
-        (reversed.get(toIndex) ?? new Set()).add(fromIndex),
-      );
+      indegree[toIndex] = (indegree[toIndex] ?? 0) + 1;
     }
   }
-  const undrained = (targets: Map<number, Set<number>>): number[] => {
-    const indegree = Array.from({ length: nodeCount }, () => 0);
-    for (const toIndices of targets.values()) {
-      for (const toIndex of toIndices) {
-        indegree[toIndex] = (indegree[toIndex] ?? 0) + 1;
+  const ready = indegree.flatMap((count, index) =>
+    count === 0 ? [index] : [],
+  );
+  for (let index = ready.pop(); index !== undefined; index = ready.pop()) {
+    for (const toIndex of edges.get(index) ?? []) {
+      indegree[toIndex] = (indegree[toIndex] ?? 0) - 1;
+      if (indegree[toIndex] === 0) {
+        ready.push(toIndex);
       }
     }
-    const ready = indegree.flatMap((count, index) =>
-      count === 0 ? [index] : [],
-    );
-    for (let index = ready.pop(); index !== undefined; index = ready.pop()) {
-      for (const toIndex of targets.get(index) ?? []) {
-        indegree[toIndex] = (indegree[toIndex] ?? 0) - 1;
-        if (indegree[toIndex] === 0) {
-          ready.push(toIndex);
-        }
+  }
+  const undrained = indegree.flatMap((count, index) =>
+    count > 0 ? [index] : [],
+  );
+  const componentOf = new Map<number, number>();
+  stronglyConnectedComponents(edges, new Set(undrained)).forEach(
+    (component, id) => {
+      for (const index of component) {
+        componentOf.set(index, id);
       }
-    }
-    return indegree.flatMap((count, index) => (count > 0 ? [index] : []));
-  };
-  const backward = new Set(undrained(reversed));
-  return new Set(undrained(edges).filter((index) => backward.has(index)));
+    },
+  );
+  return componentOf;
 };
 
 const sqlExcerpt = (sql: string, maxLength = 80): string => {
@@ -294,11 +293,9 @@ export const buildGraph = (
     }
   }
 
-  // Postgres resolves a plpgsql body only when the routine runs, so an edge
-  // the body needs is added last, and only when it closes no cycle; edges
-  // that follow source order go first.
-  const runtimeEdges: Array<[number, number, EdgeMetadata]> = [];
-  // Every edge, runtime ones included, for the overload and cycle checks.
+  // Every edge in the order found, flagged when only a plpgsql body needs it,
+  // and the graph of all of them for the overload and cycle checks.
+  const links: Array<[number, number, EdgeMetadata, boolean]> = [];
   const allEdges = new Map<number, Set<number>>();
   for (
     let consumerIndex = 0;
@@ -320,11 +317,12 @@ export const buildGraph = (
           producerIndex,
           (allEdges.get(producerIndex) ?? new Set()).add(consumerIndex),
         );
-        if (runtimeRequireKeys[consumerIndex]?.has(requiredKey)) {
-          runtimeEdges.push([producerIndex, consumerIndex, metadata]);
-        } else {
-          addEdge(graphState, producerIndex, consumerIndex, metadata);
-        }
+        links.push([
+          producerIndex,
+          consumerIndex,
+          metadata,
+          runtimeRequireKeys[consumerIndex]?.has(requiredKey) ?? false,
+        ]);
       };
       const producerIndices = producersByKey.get(requiredKey) ?? [];
 
@@ -474,27 +472,45 @@ export const buildGraph = (
     }
   }
 
-  // A populated CREATE TABLE AS or materialized view runs its query, and
-  // the routines it calls, at CREATE: a cycle through one keeps every edge.
-  const onCycle = cycleCandidates(nodes.length, allEdges);
-  const keepAll = [...populatedIndices].some(
-    (index) =>
-      onCycle.has(index) &&
-      [...(allEdges.get(index) ?? [])].some((next) =>
-        hasPathTo(allEdges, next, index),
-      ),
+  // Only an edge inside a strongly connected component can close a cycle.
+  // Postgres resolves a plpgsql body only when the routine runs, so such an
+  // edge the body needs is added last, and only when it closes no cycle.
+  // A populated CREATE TABLE AS or materialized view runs its query, and the
+  // routines it calls, at CREATE: its component keeps every edge. All other
+  // edges go in as found, so input without a cycle gets the same graph.
+  const componentOf = cycleComponents(nodes.length, allEdges);
+  const sameComponent = (fromIndex: number, toIndex: number): boolean =>
+    componentOf.has(fromIndex) &&
+    componentOf.get(fromIndex) === componentOf.get(toIndex);
+  const keptComponents = new Set(
+    [...populatedIndices]
+      .filter((index) =>
+        [...(allEdges.get(index) ?? [])].some((next) =>
+          sameComponent(index, next),
+        ),
+      )
+      .map((index) => componentOf.get(index)),
   );
-  const closesCycle = (producerIndex: number, consumerIndex: number) =>
-    !keepAll &&
-    onCycle.has(producerIndex) &&
-    onCycle.has(consumerIndex) &&
-    hasPathTo(edges, consumerIndex, producerIndex);
-  runtimeEdges.sort(
+  const deferred: typeof links = [];
+  for (const link of links) {
+    const [producerIndex, consumerIndex, metadata, runtime] = link;
+    if (
+      runtime &&
+      sameComponent(producerIndex, consumerIndex) &&
+      !keptComponents.has(componentOf.get(consumerIndex))
+    ) {
+      deferred.push(link);
+    } else {
+      addEdge(graphState, producerIndex, consumerIndex, metadata);
+    }
+  }
+  // Edges that follow source order go first.
+  deferred.sort(
     ([leftFrom, leftTo], [rightFrom, rightTo]) =>
       Number(leftFrom > leftTo) - Number(rightFrom > rightTo),
   );
-  for (const [producerIndex, consumerIndex, metadata] of runtimeEdges) {
-    if (!closesCycle(producerIndex, consumerIndex)) {
+  for (const [producerIndex, consumerIndex, metadata] of deferred) {
+    if (!hasPathTo(edges, consumerIndex, producerIndex)) {
       addEdge(graphState, producerIndex, consumerIndex, metadata);
     }
   }

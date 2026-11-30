@@ -314,7 +314,7 @@ describe("privilege statements in the cycle fallback", () => {
       sql: [
         ...cycle,
         "grant execute on function app.is_even(int) to authenticated;",
-        "revoke select on all tables in schema app from anon;",
+        "revoke execute on all functions in schema app from authenticated;",
       ],
       order: [0, 1, 2, 3, 4],
     },
@@ -524,6 +524,20 @@ describe("plpgsql body references", () => {
       order: [0, 2, 3, 1],
       diagnostics: ["CYCLE_DETECTED"],
     },
+    {
+      name: "a plpgsql cycle beside a populated materialized view cycle is not a cycle",
+      sql: [
+        "create schema app;",
+        "create function app.is_even(n int) returns bool language plpgsql as $$ begin return n = 0 or app.is_odd(n - 1); end $$;",
+        "create function app.is_odd(n int) returns bool language plpgsql as $$ begin return n <> 0 and app.is_even(n - 1); end $$;",
+        "revoke execute on all functions in schema app from public;",
+        "create materialized view app.m as select app.f() as i;",
+        "create function app.g(reuse bool) returns int language plpgsql as $$ begin if reuse then return (select i from app.m); end if; return 42; end $$;",
+        "create function app.f() returns int language plpgsql as $$ begin return app.g(false); end $$;",
+      ],
+      order: [0, 1, 2, 5, 6, 4, 3],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
   ];
 
   for (const { name, sql, order, diagnostics = [] } of cases) {
@@ -535,4 +549,22 @@ describe("plpgsql body references", () => {
       }).toEqual({ ordered: order.map((index) => sql[index]), diagnostics });
     });
   }
+
+  test("input without a cycle keeps the reason the last requirement gives an edge", async () => {
+    const result = await analyzeAndSort([
+      "create schema app;",
+      "create table app.t(id int);",
+      "-- pg-topo:requires type:app.t\ncreate function app.f() returns int language plpgsql as $$ begin return (select count(*) from app.t); end $$;",
+    ]);
+    expect(
+      result.graph.edges.map(({ reason, objectRef }) => [
+        reason,
+        objectRef?.kind,
+      ]),
+    ).toEqual([
+      ["requires", "schema"],
+      ["requires", "schema"],
+      ["requires_compatible", "type"],
+    ]);
+  });
 });

@@ -149,17 +149,18 @@ statement exactly once. Without a cycle it is a topological order. A reference
 found only inside a `language plpgsql` function or procedure body orders
 statements only when it closes no cycle, since Postgres resolves it when the
 routine runs. A dropped reference no longer orders statements that call the
-routine at load time either, unless a populated `CREATE TABLE AS` or
-materialized view is on a cycle: then every reference is kept and the cycle is
-reported. With a cycle, the fallback drains the acyclic prefix and appends the
-residual cycle components and any descendants they block in condensation-DAG
-order. It then moves object `GRANT` / `REVOKE` statements in the `privileges`
-phase that nothing depends on to the end in source order, unless an object grant
-or revoke on the same family of objects (tables and sequences, routines, or
-types and domains; any other kind counts as every family) that cannot move comes
-after them. Tie-breaks between ready components and the order within each cycle
-are deterministic; the order within a cycle is not a topological order. Cycles
-are still reported through `CYCLE_DETECTED` and `graph.cycleGroups`.
+routine at load time either. A populated `CREATE TABLE AS` or materialized view
+runs the routines it calls at `CREATE`, so references between statements on a
+cycle through one are kept and that cycle is reported. With a cycle, the
+fallback drains the acyclic prefix and appends the residual cycle components and
+any descendants they block in condensation-DAG order. It then moves object
+`GRANT` / `REVOKE` statements in the `privileges` phase that nothing depends on
+to the end in source order, unless an object grant or revoke that cannot move
+comes after them on the same family of objects (tables and sequences, routines,
+or types and domains; any other kind counts as every family). Tie-breaks between
+ready components and the order within each cycle are deterministic; the order
+within a cycle is not a topological order. Cycles are still reported through
+`CYCLE_DETECTED` and `graph.cycleGroups`.
 
 ### `diagnostics`
 
