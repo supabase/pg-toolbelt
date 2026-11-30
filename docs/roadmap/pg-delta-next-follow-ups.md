@@ -2443,11 +2443,13 @@ and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
   `-- pg-topo:provides` that another statement requires) decides where the
   grant goes; in a table⇄function cycle (a column default or CHECK calling a
   plpgsql function that reads the table) the table comes first and fails, and
-  a retry creates it after the grants, so `on all tables` misses it; and the
-  false cycle from plpgsql body references is the larger gap. Callers must
-  still handle `CYCLE_DETECTED` before running `ordered`; the Supabase CLI's
-  declarative sync does not use this fallback. Coly's own example (`app.u`
-  and `app.v` referencing each other inline) cannot be created in any order.
+  an end-of-pass retry can create it after the grants, so `on all tables`
+  misses it; and the false cycle from plpgsql body references is the larger
+  gap. Callers must still handle `CYCLE_DETECTED` before running `ordered`;
+  the Supabase CLI's declarative sync loads files in input or manifest order
+  and uses this order only for its `after:` hint on a stuck statement. Coly's
+  own example (`app.u` and `app.v` referencing each other inline) cannot be
+  created in any order.
 - **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
   the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
   `create schema authorization app` does not provide `schema:app`, external

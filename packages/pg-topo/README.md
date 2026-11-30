@@ -145,14 +145,16 @@ For the core `analyzeAndSort`, `filePath` uses synthetic source labels (e.g. `<i
 For `analyzeAndSortFromFiles`, `filePath` is the relative path to the source `.sql` file.
 
 `ordered` is a **total order**: it always contains every successfully parsed
-statement exactly once. It begins with the maximal acyclic prefix that can be
-topologically drained. The residual cycle components and any descendants they
-block follow in condensation-DAG order. `GRANT` / `REVOKE` statements in the
-`privileges` phase that nothing depends on come last, after that tail, in
-source order, so `ON ALL … IN SCHEMA` still covers the objects in a cycle.
-Tie-breaks between ready components and the order within each cycle are
-deterministic; the order within a cycle is not a topological order. Cycles
-are still reported through `CYCLE_DETECTED` and `graph.cycleGroups`.
+statement exactly once. Without a cycle it is a topological order. With one,
+it begins with the acyclic prefix that can be topologically drained, and the
+residual cycle components and any descendants they block follow in
+condensation-DAG order. `GRANT` / `REVOKE` statements in the `privileges`
+phase that nothing depends on then move to the end in source order, unless a
+grant or revoke that cannot move follows them, so `ON ALL … IN SCHEMA` runs
+after the objects in a cycle. Tie-breaks between ready components and the
+order within each cycle are deterministic; the order within a cycle is not a
+topological order. Cycles are still reported through `CYCLE_DETECTED` and
+`graph.cycleGroups`.
 
 ### `diagnostics`
 

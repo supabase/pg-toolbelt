@@ -354,6 +354,19 @@ describe("privilege statements in the cycle fallback", () => {
       cycle: false,
     },
     {
+      name: "a bulk grant stays before a per-table revoke that cannot move",
+      sql: [
+        "create schema app;",
+        "create table app.t(id int);",
+        cycle[1],
+        cycle[2],
+        "grant select on all tables in schema app to anon;",
+        "-- pg-topo:provides table:app.marker\nrevoke select on app.t from anon;",
+        "-- pg-topo:requires table:app.marker\ncreate view app.v as select app.is_even(2) as e;",
+      ],
+      order: [0, 1, 4, 5, 2, 3, 6],
+    },
+    {
       name: "a grant annotated into the bootstrap phase stays first",
       sql: [
         ...cycle,

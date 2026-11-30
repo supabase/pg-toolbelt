@@ -368,23 +368,29 @@ export const topoSort = (
 
   // The Kahn prefix can emit a privileges-phase GRANT / REVOKE before the
   // objects in the cyclic tail. Move the ones nothing depends on to the end,
-  // in source order, so ON ALL … IN SCHEMA still covers those objects.
-  // ALTER DEFAULT PRIVILEGES stays put: it only covers objects created later.
-  const isTrailingPrivilege = (index: number): boolean => {
-    const node = nodes[index];
-    return (
-      (node?.privilege?.kind === "grant" ||
-        node?.privilege?.kind === "revoke") &&
-      node.phase === "privileges" &&
-      !edges.get(index)?.size
-    );
+  // in source order, so ON ALL … IN SCHEMA runs after those objects. ALTER
+  // DEFAULT PRIVILEGES stays put: it only covers objects created later. A
+  // grant or revoke that cannot move pins the ones before it, so no pair swaps.
+  const isGrantOrRevoke = (index: number): boolean => {
+    const kind = nodes[index]?.privilege?.kind;
+    return kind === "grant" || kind === "revoke";
   };
+  const canMove = (index: number): boolean =>
+    isGrantOrRevoke(index) &&
+    nodes[index]?.phase === "privileges" &&
+    !edges.get(index)?.size;
+  let firstMovable = 0;
+  orderedIndices.forEach((index, position) => {
+    if (isGrantOrRevoke(index) && !canMove(index)) {
+      firstMovable = position + 1;
+    }
+  });
+  const moves = (index: number, position: number): boolean =>
+    position >= firstMovable && canMove(index);
   return {
     orderedIndices: [
-      ...orderedIndices.filter((index) => !isTrailingPrivilege(index)),
-      ...orderedIndices
-        .filter(isTrailingPrivilege)
-        .sort((left, right) => left - right),
+      ...orderedIndices.filter((index, position) => !moves(index, position)),
+      ...orderedIndices.filter(moves).sort((left, right) => left - right),
     ],
     cycleGroups,
   };
