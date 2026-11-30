@@ -2442,9 +2442,9 @@ pre-existing issues on main:
   and sequences, routines, or types and domains; any other kind counts as every
   family). pg-topo drops a dependency inferred only from an executable PL/pgSQL
   body expression when it would close a cycle, unless both statements are in a
-  cyclic strongly connected component that includes a populated
-  `CREATE TABLE AS` or materialized view; it keeps those dependencies in such a
-  component and reports its cycle. For example, plpgsql `app.is_even` /
+  cyclic strongly connected component that includes a populated `CREATE TABLE
+  AS` or materialized view; it keeps the dependencies it already selected in
+  such a component and reports its cycle. For example, plpgsql `app.is_even` /
   `app.is_odd` calling each other, or a column default or CHECK calling a
   plpgsql function that reads the table, now sort with no cycle, and `revoke
   execute on all functions in schema app from public;` or `grant select on all

@@ -149,17 +149,18 @@ exactly once. When the retained graph is acyclic, `ordered` is a topological
 order. pg-topo drops a dependency inferred only from an executable PL/pgSQL body
 expression when it would close a cycle, unless both statements are in a cyclic
 strongly connected component that includes a populated `CREATE TABLE AS` or
-materialized view. pg-topo keeps those dependencies within such a component and
-reports the cycle. A dropped edge cannot enforce ordering for load-time calls
-either. With a cycle, the fallback drains the acyclic prefix and appends the
-residual cycle components and any descendants they block in condensation-DAG
-order. It then moves object `GRANT` / `REVOKE` statements in the `privileges`
-phase that nothing depends on to the end in source order, unless an object grant
-or revoke that cannot move comes after them on the same family of objects
-(tables and sequences, routines, or types and domains; any other kind counts as
-every family). Tie-breaks between ready components and the order within each
-cycle are deterministic; the order within a cycle is not a topological order.
-Cycles are still reported through `CYCLE_DETECTED` and `graph.cycleGroups`.
+materialized view. pg-topo keeps the dependencies it already selected within
+such a component and reports the cycle. A dropped edge cannot enforce ordering
+for load-time calls either. With a cycle, the fallback drains the acyclic prefix
+and appends the residual cycle components and any descendants they block in
+condensation-DAG order. It then moves object `GRANT` / `REVOKE` statements in
+the `privileges` phase that nothing depends on to the end in source order,
+unless an object grant or revoke that cannot move comes after them on the same
+family of objects (tables and sequences, routines, or types and domains; any
+other kind counts as every family). Tie-breaks between ready components and the
+order within each cycle are deterministic; the order within a cycle is not a
+topological order. Cycles are still reported through `CYCLE_DETECTED` and
+`graph.cycleGroups`.
 
 ### `diagnostics`
 
