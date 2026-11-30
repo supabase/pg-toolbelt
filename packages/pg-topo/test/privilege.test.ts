@@ -270,3 +270,115 @@ describe("GRANT / REVOKE ON ALL … IN SCHEMA", () => {
     });
   }
 });
+
+describe("privilege statements in the cycle fallback", () => {
+  // plpgsql functions that call each other: valid SQL, but a reported cycle.
+  const isEven =
+    "create function app.is_even(n int) returns bool language plpgsql as $$ begin if n = 0 then return true; end if; return app.is_odd(n - 1); end $$;";
+  const isOdd =
+    "create function app.is_odd(n int) returns bool language plpgsql as $$ begin if n = 0 then return false; end if; return app.is_even(n - 1); end $$;";
+  const cycle = ["create schema app;", isEven, isOdd];
+  const cases = [
+    {
+      name: "revoke and grant on all functions follow the cyclic functions",
+      sql: [
+        ...cycle,
+        "revoke execute on all functions in schema app from public;",
+        "grant execute on all functions in schema app to anon;",
+      ],
+      order: [0, 1, 2, 3, 4],
+    },
+    {
+      name: "a bulk grant then a per-table revoke follow a view on the cycle",
+      sql: [
+        ...cycle,
+        "create table app.t(id int);",
+        "create view app.v as select app.is_even(2) as e;",
+        "grant select on all tables in schema app to anon;",
+        "revoke select on app.t from anon;",
+      ],
+      order: [0, 3, 1, 2, 4, 5, 6],
+    },
+    {
+      name: "a bulk revoke then a per-function grant keep their order",
+      sql: [
+        ...cycle,
+        "revoke execute on all functions in schema app from public;",
+        "grant execute on function app.is_even(int) to public;",
+      ],
+      order: [0, 1, 2, 3, 4],
+    },
+    {
+      name: "a per-function grant then a bulk revoke keep their order",
+      sql: [
+        ...cycle,
+        "grant execute on function app.is_even(int) to authenticated;",
+        "revoke select on all tables in schema app from anon;",
+      ],
+      order: [0, 1, 2, 3, 4],
+    },
+    {
+      name: "with ten or more inputs a revoke still follows its bulk grant",
+      sql: [
+        ...cycle,
+        "grant execute on all functions in schema app to anon;",
+        ...[1, 2, 3, 4, 5, 6].map((n) => `create table app.t${n}(id int);`),
+        "revoke execute on function app.is_odd(int) from anon;",
+      ],
+      order: [0, 4, 5, 6, 7, 8, 9, 1, 2, 3, 10],
+    },
+    {
+      name: "default privileges stay ahead of the functions they cover",
+      sql: [
+        ...cycle,
+        "alter default privileges in schema app grant execute on functions to anon;",
+        "grant execute on all functions in schema app to anon;",
+      ],
+      order: [0, 3, 1, 2, 4],
+    },
+    {
+      name: "a comment in the privileges phase is not moved",
+      sql: [...cycle, "comment on schema app is 'x';"],
+      order: [0, 3, 1, 2],
+    },
+    {
+      name: "input without a cycle keeps its order",
+      sql: [
+        "create schema app;",
+        "create table app.t(id int);",
+        "grant select on app.t to anon;",
+        "-- pg-topo:provides table:app.marker\ngrant select on app.t to authenticated;",
+        "-- pg-topo:requires table:app.marker\ncomment on table app.t is 'x';",
+      ],
+      order: [0, 1, 2, 3, 4],
+      cycle: false,
+    },
+    {
+      name: "a grant annotated into the bootstrap phase stays first",
+      sql: [
+        ...cycle,
+        "-- pg-topo:phase bootstrap\ngrant execute on all functions in schema app to anon;",
+      ],
+      order: [0, 3, 1, 2],
+    },
+    {
+      name: "a grant that provides what a view requires stays before it",
+      sql: [
+        ...cycle,
+        "-- pg-topo:provides table:app.marker\ngrant execute on all functions in schema app to anon;",
+        "-- pg-topo:requires table:app.marker\ncreate view app.w as select 1 as x;",
+      ],
+      order: [0, 3, 4, 1, 2],
+    },
+  ];
+
+  for (const { name, sql, order, cycle = true } of cases) {
+    test(name, async () => {
+      const result = await analyzeAndSort(sql);
+      expect({
+        ordered: result.ordered.map((node) => node.sql),
+        cycle: result.diagnostics.some(({ code }) => code === "CYCLE_DETECTED"),
+      }).toEqual({ ordered: order.map((index) => sql[index]), cycle });
+    });
+  }
+});
