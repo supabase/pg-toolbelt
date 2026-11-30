@@ -68,30 +68,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "alter-column-type--fk-retype-both-ends",
     { failure: 'foreign key constraint "t3_t2_id_fkey" cannot be implemented' },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/616 - the retype resets the column's collation to the type default.
-  [
-    "alter-column-type--collation-kept-on-retype",
-    {
-      failure: 'set column:public.t.c.collation: null -> "pg_catalog.\\"C\\""',
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/617 - the added default is set before the type exists and before the retype.
-  [
-    "alter-column-type--default-before-new-enum:forward",
-    { failure: 'type "public.color" does not exist' },
-  ],
-  [
-    "alter-column-type--default-before-new-domain:forward",
-    {
-      failure:
-        'column "c" is of type integer but default expression is of type text',
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/618 - ADD GENERATED AS IDENTITY runs before SET NOT NULL and the type change.
-  [
-    "identity-operations--add-identity-needs-not-null-and-type:forward",
-    { failure: "must be declared NOT NULL before identity can be added" },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/619 - the enum rebuild retypes the column while a policy still references it.
   [
     "type-ops--enum-remove-label-policy:forward",
