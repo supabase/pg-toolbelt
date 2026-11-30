@@ -21,6 +21,7 @@ import {
   addSchemaDependencyIfNeeded,
   arraySuffixFromTypeNameNode,
   constraintKeyColumns,
+  dependencyFromTypeNameNode,
   extractNameParts,
   extractStringValue,
   keyRefForTableColumns,
@@ -386,8 +387,11 @@ const extractCreateFunctionDependencies = (
       asRecord(parameterNode)?.FunctionParameter,
     );
     const argType = typeFromTypeNameNode(functionParameter?.argType);
-    if (argType) {
-      requires.push(argType);
+    const argDependency = dependencyFromTypeNameNode(
+      functionParameter?.argType,
+    );
+    if (argDependency) {
+      requires.push(argDependency);
     }
     // Callers name a function by its input arguments only. A procedure can
     // also be named with its output ones, so it keeps them.
@@ -418,9 +422,9 @@ const extractCreateFunctionDependencies = (
     }
   }
 
-  const returnType = typeFromTypeNameNode(statementNode.returnType);
-  if (returnType) {
-    requires.push(returnType);
+  const returnDependency = dependencyFromTypeNameNode(statementNode.returnType);
+  if (returnDependency) {
+    requires.push(returnDependency);
   }
 
   addRoutineBodyDependencies(statementNode, requires);
@@ -556,23 +560,52 @@ const extractPolicyDependencies = (
   return { provides, requires };
 };
 
+/** Each IN SCHEMA name is a required schema and is listed on the privilege. */
+const addSchemaRefs = (
+  names: string[],
+  requires: ObjectRef[],
+  schemas: string[],
+): void => {
+  for (const schemaName of names) {
+    const ref = createObjectRefFromAst("schema", schemaName);
+    requires.push(ref);
+    schemas.push(ref.name);
+  }
+};
+
 const extractGrantDependencies = (
   statementNode: Record<string, unknown>,
 ): ExtractDependenciesResult => {
   const provides: ObjectRef[] = [];
   const requires: ObjectRef[] = [];
+  const privilege = privilegeFromGrantAction(
+    statementNode.is_grant === true ? "grant" : "revoke",
+    statementNode,
+    [],
+    [],
+  );
 
-  const objectKind = objectKindFromObjType(statementNode.objtype);
-  const objects = Array.isArray(statementNode.objects)
-    ? statementNode.objects
-    : [];
-  for (const objectNode of objects) {
-    if (!objectKind) {
-      continue;
-    }
-    const objectRef = parseNamedObjectRef(objectNode, objectKind);
-    if (objectRef) {
-      requires.push(objectRef);
+  if (statementNode.targtype === "ACL_TARGET_ALL_IN_SCHEMA") {
+    // ON ALL … IN SCHEMA: `objects` holds schema names, not objects.
+    privilege.allInSchema = true;
+    addSchemaRefs(
+      extractNameParts(statementNode.objects),
+      requires,
+      privilege.schemas,
+    );
+  } else {
+    const objectKind = objectKindFromObjType(statementNode.objtype);
+    const objects = Array.isArray(statementNode.objects)
+      ? statementNode.objects
+      : [];
+    for (const objectNode of objects) {
+      if (!objectKind) {
+        continue;
+      }
+      const objectRef = parseNamedObjectRef(objectNode, objectKind);
+      if (objectRef) {
+        requires.push(objectRef);
+      }
     }
   }
 
@@ -580,17 +613,7 @@ const extractGrantDependencies = (
     requires.push(createObjectRefFromAst("role", roleName));
   }
 
-  const isGrant = statementNode.is_grant === true;
-  return {
-    provides,
-    requires,
-    privilege: privilegeFromGrantAction(
-      isGrant ? "grant" : "revoke",
-      statementNode,
-      [],
-      [],
-    ),
-  };
+  return { provides, requires, privilege };
 };
 
 const extractCommentDependencies = (
@@ -1088,12 +1111,7 @@ const extractAlterDefaultPrivilegesDependencies = (
 
     if (defElem.defname === "schemas") {
       const schemaItems = asRecord(asRecord(defElem.arg)?.List)?.items;
-      const names = extractNameParts(schemaItems);
-      for (const schemaName of names) {
-        const ref = createObjectRefFromAst("schema", schemaName);
-        requires.push(ref);
-        schemas.push(ref.name);
-      }
+      addSchemaRefs(extractNameParts(schemaItems), requires, schemas);
     }
   }
 
