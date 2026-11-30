@@ -560,35 +560,52 @@ const extractPolicyDependencies = (
   return { provides, requires };
 };
 
+/** Each IN SCHEMA name is a required schema and is listed on the privilege. */
+const addSchemaRefs = (
+  names: string[],
+  requires: ObjectRef[],
+  schemas: string[],
+): void => {
+  for (const schemaName of names) {
+    const ref = createObjectRefFromAst("schema", schemaName);
+    requires.push(ref);
+    schemas.push(ref.name);
+  }
+};
+
 const extractGrantDependencies = (
   statementNode: Record<string, unknown>,
 ): ExtractDependenciesResult => {
   const provides: ObjectRef[] = [];
   const requires: ObjectRef[] = [];
+  const privilege = privilegeFromGrantAction(
+    statementNode.is_grant === true ? "grant" : "revoke",
+    statementNode,
+    [],
+    [],
+  );
 
-  // ON ALL … IN SCHEMA: `objects` holds schema names, not objects.
-  const isAllInSchema = statementNode.targtype === "ACL_TARGET_ALL_IN_SCHEMA";
-  const schemas: string[] = [];
-  if (isAllInSchema) {
-    for (const schemaName of extractNameParts(statementNode.objects)) {
-      const ref = createObjectRefFromAst("schema", schemaName);
-      requires.push(ref);
-      schemas.push(ref.name);
-    }
-  }
-
-  const objectKind = objectKindFromObjType(statementNode.objtype);
-  const objects =
-    !isAllInSchema && Array.isArray(statementNode.objects)
+  if (statementNode.targtype === "ACL_TARGET_ALL_IN_SCHEMA") {
+    // ON ALL … IN SCHEMA: `objects` holds schema names, not objects.
+    privilege.allInSchema = true;
+    addSchemaRefs(
+      extractNameParts(statementNode.objects),
+      requires,
+      privilege.schemas,
+    );
+  } else {
+    const objectKind = objectKindFromObjType(statementNode.objtype);
+    const objects = Array.isArray(statementNode.objects)
       ? statementNode.objects
       : [];
-  for (const objectNode of objects) {
-    if (!objectKind) {
-      continue;
-    }
-    const objectRef = parseNamedObjectRef(objectNode, objectKind);
-    if (objectRef) {
-      requires.push(objectRef);
+    for (const objectNode of objects) {
+      if (!objectKind) {
+        continue;
+      }
+      const objectRef = parseNamedObjectRef(objectNode, objectKind);
+      if (objectRef) {
+        requires.push(objectRef);
+      }
     }
   }
 
@@ -596,17 +613,7 @@ const extractGrantDependencies = (
     requires.push(createObjectRefFromAst("role", roleName));
   }
 
-  const isGrant = statementNode.is_grant === true;
-  return {
-    provides,
-    requires,
-    privilege: privilegeFromGrantAction(
-      isGrant ? "grant" : "revoke",
-      statementNode,
-      [],
-      schemas,
-    ),
-  };
+  return { provides, requires, privilege };
 };
 
 const extractCommentDependencies = (
@@ -1104,12 +1111,7 @@ const extractAlterDefaultPrivilegesDependencies = (
 
     if (defElem.defname === "schemas") {
       const schemaItems = asRecord(asRecord(defElem.arg)?.List)?.items;
-      const names = extractNameParts(schemaItems);
-      for (const schemaName of names) {
-        const ref = createObjectRefFromAst("schema", schemaName);
-        requires.push(ref);
-        schemas.push(ref.name);
-      }
+      addSchemaRefs(extractNameParts(schemaItems), requires, schemas);
     }
   }
 
