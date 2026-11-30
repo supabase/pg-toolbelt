@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { loadCorpus } from "./corpus.ts";
+import { KEPT_TABLE_REBUILDS } from "./kept-table-rebuilds.ts";
 
 describe("loadCorpus direction-specific seeds", () => {
   test("loads seed-b.sql for the reverse direction", () => {
@@ -56,5 +57,17 @@ describe("loadCorpus rename modes", () => {
       isolatedCluster: true,
       renames: "auto",
     });
+  });
+});
+
+describe("kept-table rebuild allowlist", () => {
+  // the corpus only reports a stale entry when its case runs, so an entry for
+  // a renamed or deleted scenario would otherwise stay forever
+  test("every entry names a corpus scenario", () => {
+    const scenarios = new Set(loadCorpus().map((entry) => entry.name));
+    const unknown = Object.keys(KEPT_TABLE_REBUILDS).filter(
+      (key) => !scenarios.has(key.replace(/:(forward|reverse)$/, "")),
+    );
+    expect(unknown).toEqual([]);
   });
 });
