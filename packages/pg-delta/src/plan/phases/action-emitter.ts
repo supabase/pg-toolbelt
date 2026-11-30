@@ -34,10 +34,13 @@ import {
   type RulesForId,
 } from "../rules.ts";
 import {
+  aclFactsOf,
   columnAclIdsFor,
   defaultPrivilegeCreateActions,
+  grantActions,
   identitySequenceId,
   renderRevokeAllSql,
+  roleNameOf,
 } from "../rules/helpers.ts";
 import type { AcceptedRename } from "./change-set.ts";
 
@@ -531,6 +534,89 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     }
   }
 
+  // ALTER … OWNER TO on a kept object hands the previous owner's ACL entries to
+  // the new owner (aclnewowner). For those two roles, an add or a removal the
+  // hand-over already performs is skipped: the previous owner holds nothing
+  // afterwards, and the new owner holds both roles' source entries. A grant
+  // the hand-over takes away is issued again after the owner change (below).
+  const settledByOwnerTransfer = new Set<string>();
+  {
+    const previousOwnerOf = new Map<string, string>();
+    for (const delta of deltas) {
+      if (delta.verb !== "unlink" || delta.edge.kind !== "owner") continue;
+      const name = roleNameOf(delta.edge.to);
+      if (name !== undefined)
+        previousOwnerOf.set(encodeId(delta.edge.from), name);
+    }
+    const columnOf = (fact: Fact) =>
+      (fact.id as { column?: string }).column ?? "";
+    const sameGrant = (a: Fact | undefined, b: Fact | undefined): boolean => {
+      if (a === undefined || b === undefined) return a === b;
+      const set = (f: Fact, attr: string) =>
+        [...new Set((f.payload[attr] as string[] | undefined) ?? [])]
+          .sort()
+          .join(",");
+      return (
+        set(a, "privileges") === set(b, "privileges") &&
+        set(a, "grantable") === set(b, "grantable")
+      );
+    };
+    for (const delta of deltas) {
+      if (delta.verb !== "link" || delta.edge.kind !== "owner") continue;
+      const objId = delta.edge.from;
+      const objKey = encodeId(objId);
+      const previous = previousOwnerOf.get(objKey);
+      const next = roleNameOf(delta.edge.to);
+      if (previous === undefined || next === undefined) continue;
+      if (replaceIds.has(objKey) || !source.has(objId)) continue;
+      if (ruleFlag(objId.kind, "ownerAlterPrefix") === undefined) continue;
+      const handedOver = new Map<string, Fact>();
+      for (const fact of aclFactsOf(objId, previous, source)) {
+        const key = encodeId(fact.id);
+        if (removed.has(key)) settledByOwnerTransfer.add(key);
+        handedOver.set(columnOf(fact), fact);
+      }
+      const nextSource = new Map(
+        aclFactsOf(objId, next, source).map((f) => [columnOf(f), f]),
+      );
+      const nextDesired = new Map(
+        aclFactsOf(objId, next, projectedDesired).map((f) => [columnOf(f), f]),
+      );
+      for (const column of new Set([
+        ...handedOver.keys(),
+        ...nextSource.keys(),
+        ...nextDesired.keys(),
+      ])) {
+        const before = handedOver.get(column);
+        const own = nextSource.get(column);
+        const after: Fact | undefined =
+          before === undefined || own === undefined
+            ? (before ?? own)
+            : {
+                id: own.id,
+                payload: {
+                  privileges: [
+                    ...(before.payload["privileges"] as string[]),
+                    ...(own.payload["privileges"] as string[]),
+                  ],
+                  grantable: [
+                    ...((before.payload["grantable"] as string[]) ?? []),
+                    ...((own.payload["grantable"] as string[]) ?? []),
+                  ],
+                },
+              };
+        const wanted = nextDesired.get(column);
+        if (!sameGrant(after, wanted)) continue;
+        for (const fact of [own, wanted]) {
+          if (fact === undefined) continue;
+          const key = encodeId(fact.id);
+          if (added.has(key) || removed.has(key))
+            settledByOwnerTransfer.add(key);
+        }
+      }
+    }
+  }
+
   // creates — parents first, so a parent's delta-set inlining (e.g. a
   // partitioned table's columns rendered inside its CREATE, registered via
   // alsoProduces) is visible before its children are considered
@@ -547,6 +633,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     (a, b) => depthOf(a) - depthOf(b),
   )) {
     if (producerOf.has(encodeId(fact.id))) continue;
+    if (settledByOwnerTransfer.has(encodeId(fact.id))) continue;
     // EMISSION sees the PROJECTED plan target, not full `desired`: a child fact
     // whose own add delta was policy-filtered (a column's DEFAULT, a partitioned
     // table's column, a composite type's attribute, a publication's relation) is
@@ -566,7 +653,8 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
   // payload materialization (e.g. role GUC config) is each create rule's own
   // contract, pinned by its rule test.
   for (const fact of added.values()) {
-    if (!producerOf.has(encodeId(fact.id))) {
+    const key = encodeId(fact.id);
+    if (!producerOf.has(key) && !settledByOwnerTransfer.has(key)) {
       throw new Error(
         `emit invariant: added fact ${encodeId(fact.id)} (kind '${fact.id.kind}') ` +
           `is not materialized by any create action — its create rule must produce it`,
@@ -755,6 +843,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
   for (const [key, fact] of removed) {
     if (dropRootOf.get(key) !== key) continue; // suppressed
     if (replaceIds.has(key)) continue; // replace handles its own drop
+    if (settledByOwnerTransfer.has(key)) continue;
     // pass the resolved SOURCE view so a drop rule can read the fact's context
     // (e.g. DROP EXTENSION derives data-loss from its members' edges).
     const spec = rulesForId(fact.id).drop(fact, source, staysInPlace);
@@ -856,6 +945,28 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     // objKeys whose owner a link delta already (re-)established below, so the
     // replaced-fact pass does not emit a second ALTER … OWNER TO for them.
     const ownerEmitted = new Set<string>();
+    // ALTER … OWNER TO moves the previous owner's ACL entries to the new owner
+    // (aclnewowner), so a grant the desired state keeps for the previous owner
+    // is gone afterwards although its fact did not change. Grant it again;
+    // buildActionGraph orders it after the owner change. The REVOKE ALL that
+    // leads an acl create is left out: that role holds nothing on it by then.
+    const regrantToPreviousOwner = (objId: StableId, previous: string) => {
+      for (const fact of aclFactsOf(objId, previous, projectedDesired)) {
+        if (producerOf.has(encodeId(fact.id))) continue;
+        grantActions(fact, "grant")
+          .slice(1)
+          .forEach((spec, i) => {
+            pushAction("create", spec, {
+              subject: fact.id,
+              produces: i === 0 ? [fact.id] : [],
+              consumes: [
+                ...(i === 0 ? [] : [fact.id]),
+                ...(fact.parent !== undefined ? [fact.parent] : []),
+              ],
+            });
+          });
+      }
+    };
     for (const delta of deltas) {
       if (delta.verb !== "link" || delta.edge.kind !== "owner") continue;
       const objId = delta.edge.from;
@@ -909,6 +1020,10 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
         },
       );
       ownerEmitted.add(objKey);
+      const previousOwner =
+        oldRoleId === undefined ? undefined : roleNameOf(oldRoleId);
+      if (previousOwner !== undefined)
+        regrantToPreviousOwner(objId, previousOwner);
     }
 
     // Replaced facts (drop + recreate) revert to the applying role's ownership;

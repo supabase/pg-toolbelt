@@ -141,11 +141,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "collation-ops--icu-create:forward",
     { maxMajor: 14, failure: "expected a scalar, got null" },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/627 - an explicit grant to the previous owner is never issued after the owner change (ALTER ... OWNER TO moves the old owner's ACL entries)
-  [
-    "ownership--grant-to-previous-owner:forward",
-    { failure: "add acl:(function:public.f()).corpus_prev_owner" },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/639 - renaming a table and its column together renames only the table (forward)
   [
     "rename--table-and-column:forward",

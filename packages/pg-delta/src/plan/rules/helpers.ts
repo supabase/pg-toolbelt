@@ -213,6 +213,35 @@ export function renderRevokeAllSql(
   return `${revokeAll} ON ${grantTarget(target)} FROM ${from}`;
 }
 
+/** The (object, grantee) a grant belongs to, column grants included: the
+ *  entries `ALTER … OWNER TO` rewrites together (aclnewowner). Undefined for a
+ *  non-acl id. */
+export function aclSlotOf(id: StableId): string | undefined {
+  return id.kind === "acl" ? aclSlot(id.target, id.grantee) : undefined;
+}
+
+export function aclSlot(target: StableId, grantee: string): string {
+  return `${encodeId(target)}\0${grantee}`;
+}
+
+/** The role named by a role id, else undefined. */
+export function roleNameOf(id: StableId): string | undefined {
+  return id.kind === "role" ? id.name : undefined;
+}
+
+/** `grantee`'s object- and column-level acl facts on `target` in `view`. */
+export function aclFactsOf(
+  target: StableId,
+  grantee: string,
+  view: FactView,
+): Fact[] {
+  const objectAcl: StableId = { kind: "acl", target, grantee };
+  return [objectAcl, ...columnAclIdsFor(objectAcl, view)].flatMap((id) => {
+    const fact = view.get(id);
+    return fact === undefined ? [] : [fact];
+  });
+}
+
 /** Column-level acl ids of the same (target, grantee) as an object-level acl,
  *  collected across the given views — what `REVOKE ALL ON <rel> FROM <role>`
  *  wipes along with the object-level grant
