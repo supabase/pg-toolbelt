@@ -29,6 +29,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          # A manual run from a feature branch must still branch off main.
+          ref: main
           # The push below uses the app token; a persisted GITHUB_TOKEN header would win.
           persist-credentials: false
       - name: Setup

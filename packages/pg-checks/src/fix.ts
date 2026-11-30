@@ -120,9 +120,18 @@ export function fixesFor(
         typeof metadata["command"] === "string"
           ? metadata["command"].toUpperCase()
           : "";
-      const using = command === "INSERT" ? "" : " using (<condition>)";
+      // Rewrite only the clauses splinter flagged; ALTER POLICY leaves the other as is,
+      // so a flagged WITH CHECK (true) does not overwrite an ownership USING.
+      const flagged = (key: string) =>
+        typeof metadata[key] === "boolean" ? metadata[key] : true;
+      const using =
+        command === "INSERT" || !flagged("permissive_using")
+          ? ""
+          : " using (<condition>)";
       const check =
-        command === "SELECT" || command === "DELETE"
+        command === "SELECT" ||
+        command === "DELETE" ||
+        !flagged("permissive_with_check")
           ? ""
           : " with check (<condition>)";
       return [

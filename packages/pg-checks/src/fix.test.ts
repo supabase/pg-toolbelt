@@ -26,6 +26,23 @@ test("always-true policy fix keeps only the clauses the command allows", () => {
   }
 });
 
+test("always-true policy fix rewrites only the flagged clause", () => {
+  expect(
+    sqlOf({
+      command: "UPDATE",
+      permissive_using: false,
+      permissive_with_check: true,
+    }),
+  ).toBe("alter policy p on public.t with check (<condition>);");
+  expect(
+    sqlOf({
+      command: "ALL",
+      permissive_using: true,
+      permissive_with_check: false,
+    }),
+  ).toBe("alter policy p on public.t using (<condition>);");
+});
+
 test("reserved words and odd names are quoted", () => {
   expect(sqlOf({ name: "user", policy_name: "Order" })).toContain(
     'alter policy "Order" on public."user"',
