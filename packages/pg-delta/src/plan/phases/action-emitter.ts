@@ -599,16 +599,19 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     const fact = projectedDesired.getByEncoded(key);
     if (fact) hygieneTargets.push(fact);
   }
-  // owner is now an edge, not a payload field (move 2). Database-scope
-  // export/apply prunes the edge to the implicit default owner; hygiene falls
-  // back to that name so it still fires.
-  const ownerOf = (id: StableId): string | undefined => {
+  // Default privileges fire for the role that runs CREATE. Every create runs as
+  // the applier (the owner is set by a later ALTER … OWNER TO), so a known
+  // applier is that role. Without one (export, offline planning) fall back to
+  // the desired owner, or to the implicit default owner when database-scope
+  // projection pruned that edge.
+  const creatingRoleOf = (ownerOf: StableId): string | undefined => {
+    if (capability !== undefined) return capability.role;
     const ownerEdge = projectedDesired
-      .outgoingEdges(id)
+      .outgoingEdges(ownerOf)
       .find((e) => e.kind === "owner");
     return ownerEdge?.to.kind === "role"
       ? (ownerEdge.to as { kind: "role"; name: string }).name
-      : undefined;
+      : defaultOwner;
   };
   // `target` receives the default grants; `after` is the created fact whose
   // CREATE materializes it (the object itself, or the column for the backing
@@ -680,7 +683,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
         fact.id,
         objtype,
         (fact.id as { schema?: string }).schema ?? null,
-        ownerOf(fact.id) ?? defaultOwner,
+        creatingRoleOf(fact.id),
         fact.id,
       );
     }
@@ -694,7 +697,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
           sequence,
           "S",
           sequence.schema,
-          ownerOf(fact.parent) ?? defaultOwner,
+          creatingRoleOf(fact.parent),
           fact.id,
         );
       }
@@ -725,7 +728,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       sequence,
       "S",
       sequence.schema,
-      ownerOf(fact.parent) ?? defaultOwner,
+      creatingRoleOf(fact.parent),
       sequence,
     );
     // A grant on a standalone sequence of the same name (serial → identity)

@@ -146,11 +146,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "ownership--grant-to-previous-owner:forward",
     { failure: "add acl:(function:public.f()).corpus_prev_owner" },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/628 - the applying role's default privilege still grants the reader SELECT on a table created for another owner
-  [
-    "default-privileges-edge-case--new-table-for-other-owner:forward",
-    { failure: "remove acl:(table:public.t).corpus_dp_reader" },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/639 - renaming a table and its column together renames only the table (forward)
   [
     "rename--table-and-column:forward",
