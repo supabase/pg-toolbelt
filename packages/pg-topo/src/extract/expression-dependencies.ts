@@ -413,9 +413,12 @@ const addPlpgsqlRoutineBodyDependencies = (
   }
 };
 
+// Postgres resolves a plpgsql body only when the routine runs, so its
+// references go to `plpgsqlRequires`; a sql body is checked at CREATE time.
 export const addRoutineBodyDependencies = (
   statementNode: Record<string, unknown>,
   requires: ObjectRef[],
+  plpgsqlRequires: ObjectRef[] = requires,
 ): void => {
   const languageName = extractRoutineLanguage(statementNode);
   if (languageName !== "sql" && languageName !== "plpgsql") {
@@ -428,7 +431,7 @@ export const addRoutineBodyDependencies = (
       if (languageName === "sql") {
         addSqlRoutineBodyDependencies(bodyBlock, requires);
       } else {
-        addPlpgsqlRoutineBodyDependencies(bodyBlock, requires);
+        addPlpgsqlRoutineBodyDependencies(bodyBlock, plpgsqlRequires);
       }
     } catch {
       // Keep extraction resilient for bodies that are not parseable as SQL snippets.

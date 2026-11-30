@@ -369,8 +369,9 @@ export const topoSort = (
   // The Kahn prefix can emit an object GRANT / REVOKE before the objects in
   // the cyclic tail. Move the ones in the privileges phase that nothing
   // depends on to the end, in source order. One that cannot move also pins
-  // every object grant and revoke placed before it, so their relative order
-  // holds. ALTER DEFAULT PRIVILEGES stays put: it covers later objects only.
+  // every object grant and revoke on the same family of objects placed before
+  // it, so their relative order holds. ALTER DEFAULT PRIVILEGES stays put: it
+  // covers later objects only.
   const isGrantOrRevoke = (index: number): boolean => {
     const kind = nodes[index]?.privilege?.kind;
     return kind === "grant" || kind === "revoke";
@@ -379,14 +380,39 @@ export const topoSort = (
     isGrantOrRevoke(index) &&
     nodes[index]?.phase === "privileges" &&
     !edges.get(index)?.size;
-  let firstMovable = 0;
+  // ON TABLE can name a sequence, ON ROUTINE a function or procedure, and
+  // ON TYPE a domain; any other kind is treated as touching every family.
+  const family = (index: number): string => {
+    switch (nodes[index]?.privilege?.objectKind) {
+      case "tables":
+      case "sequences":
+        return "relations";
+      case "functions":
+      case "procedures":
+      case "routines":
+        return "routines";
+      case "types":
+      case "domain":
+        return "types";
+      default:
+        return "";
+    }
+  };
+  const firstMovable = new Map<string, number>();
   orderedIndices.forEach((index, position) => {
     if (isGrantOrRevoke(index) && !canMove(index)) {
-      firstMovable = position + 1;
+      firstMovable.set(family(index), position + 1);
     }
   });
+  const pinnedUntil = (index: number): number =>
+    family(index) === ""
+      ? Math.max(0, ...firstMovable.values())
+      : Math.max(
+          firstMovable.get(family(index)) ?? 0,
+          firstMovable.get("") ?? 0,
+        );
   const moves = (index: number, position: number): boolean =>
-    position >= firstMovable && canMove(index);
+    canMove(index) && position >= pinnedUntil(index);
   return {
     orderedIndices: [
       ...orderedIndices.filter((index, position) => !moves(index, position)),

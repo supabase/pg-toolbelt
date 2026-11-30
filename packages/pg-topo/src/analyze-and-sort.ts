@@ -140,6 +140,7 @@ export const analyzeAndSort = async (
   }
 
   const statementNodes: StatementNode[] = [];
+  const runtimeRequireKeys: Set<string>[] = [];
   for (const parsedStatement of parsedStatements) {
     const statementClass = classifyStatement(parsedStatement.ast);
     if (statementClass === "UNKNOWN") {
@@ -156,6 +157,9 @@ export const analyzeAndSort = async (
       parsedStatement.annotations,
     );
 
+    runtimeRequireKeys.push(
+      new Set((extraction.runtimeRequires ?? []).map(objectRefKey)),
+    );
     statementNodes.push({
       id: parsedStatement.id,
       sql: parsedStatement.sql,
@@ -172,7 +176,11 @@ export const analyzeAndSort = async (
     });
   }
 
-  const graphState = buildGraph(statementNodes, options?.externalProviders);
+  const graphState = buildGraph(
+    statementNodes,
+    options?.externalProviders,
+    runtimeRequireKeys,
+  );
   diagnostics.push(...graphState.diagnostics);
 
   const topoResult = topoSort(statementNodes, graphState.edges);

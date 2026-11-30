@@ -65,6 +65,44 @@ const hasPathTo = (
   return false;
 };
 
+// Kahn's count over `edges` plus `extraEdges`: true when they form a cycle.
+const isCyclic = (
+  nodeCount: number,
+  edges: Map<number, Set<number>>,
+  extraEdges: Array<[number, number, unknown]>,
+): boolean => {
+  const targets = new Map<number, number[]>();
+  const indegree = Array.from({ length: nodeCount }, () => 0);
+  const link = (fromIndex: number, toIndex: number): void => {
+    const fromTargets = targets.get(fromIndex) ?? [];
+    fromTargets.push(toIndex);
+    targets.set(fromIndex, fromTargets);
+    indegree[toIndex] = (indegree[toIndex] ?? 0) + 1;
+  };
+  for (const [fromIndex, toIndices] of edges) {
+    for (const toIndex of toIndices) {
+      link(fromIndex, toIndex);
+    }
+  }
+  for (const [fromIndex, toIndex] of extraEdges) {
+    link(fromIndex, toIndex);
+  }
+  const ready = indegree.flatMap((count, index) =>
+    count === 0 ? [index] : [],
+  );
+  let drained = 0;
+  for (let index = ready.pop(); index !== undefined; index = ready.pop()) {
+    drained += 1;
+    for (const toIndex of targets.get(index) ?? []) {
+      indegree[toIndex] = (indegree[toIndex] ?? 0) - 1;
+      if (indegree[toIndex] === 0) {
+        ready.push(toIndex);
+      }
+    }
+  }
+  return drained < nodeCount;
+};
+
 const sqlExcerpt = (sql: string, maxLength = 80): string => {
   const firstLine = sql.split("\n")[0] ?? sql;
   return firstLine.length > maxLength
@@ -178,6 +216,7 @@ const producerIndicesForRequirement = (
 export const buildGraph = (
   nodes: StatementNode[],
   externalProviders?: ObjectRef[],
+  runtimeRequireKeys: Set<string>[] = [],
 ): GraphState => {
   const diagnostics: Diagnostic[] = [];
   const producersByKey = new Map<string, number[]>();
@@ -253,6 +292,10 @@ export const buildGraph = (
     }
   }
 
+  // Postgres resolves a plpgsql body only when the routine runs, so an edge
+  // the body needs is added last, and only when it closes no cycle; edges
+  // that follow source order go first.
+  const runtimeEdges: Array<[number, number, EdgeMetadata]> = [];
   for (
     let consumerIndex = 0;
     consumerIndex < nodes.length;
@@ -268,6 +311,13 @@ export const buildGraph = (
       }
 
       const requiredKey = objectRefKey(requiredRef);
+      const link = (producerIndex: number, metadata: EdgeMetadata): void => {
+        if (runtimeRequireKeys[consumerIndex]?.has(requiredKey)) {
+          runtimeEdges.push([producerIndex, consumerIndex, metadata]);
+        } else {
+          addEdge(graphState, producerIndex, consumerIndex, metadata);
+        }
+      };
       const producerIndices = producersByKey.get(requiredKey) ?? [];
 
       if (producerIndices.length === 1) {
@@ -276,7 +326,7 @@ export const buildGraph = (
           typeof producerIndex === "number" &&
           producerIndex !== consumerIndex
         ) {
-          addEdge(graphState, producerIndex, consumerIndex, {
+          link(producerIndex, {
             reason: "requires",
             objectRef: requiredRef,
           });
@@ -290,7 +340,7 @@ export const buildGraph = (
             (producerIndex) => producerIndex !== consumerIndex,
           );
           for (const producerIndex of uniqueProducerIndices) {
-            addEdge(graphState, producerIndex, consumerIndex, {
+            link(producerIndex, {
               reason: "requires_constraint_key",
               objectRef: requiredRef,
             });
@@ -327,7 +377,7 @@ export const buildGraph = (
         if (typeof producerIndex !== "number") {
           continue;
         }
-        addEdge(graphState, producerIndex, consumerIndex, {
+        link(producerIndex, {
           reason: "requires_compatible",
           objectRef: requiredRef,
         });
@@ -380,7 +430,7 @@ export const buildGraph = (
             });
             continue;
           }
-          addEdge(graphState, producerIndex, consumerIndex, {
+          link(producerIndex, {
             reason: "requires_compatible",
             objectRef: requiredRef,
           });
@@ -413,6 +463,20 @@ export const buildGraph = (
           candidateObjectKeys,
         },
       });
+    }
+  }
+
+  const closesCycle = isCyclic(nodes.length, edges, runtimeEdges)
+    ? (producerIndex: number, consumerIndex: number) =>
+        hasPathTo(edges, consumerIndex, producerIndex)
+    : () => false;
+  runtimeEdges.sort(
+    ([leftFrom, leftTo], [rightFrom, rightTo]) =>
+      Number(leftFrom > leftTo) - Number(rightFrom > rightTo),
+  );
+  for (const [producerIndex, consumerIndex, metadata] of runtimeEdges) {
+    if (!closesCycle(producerIndex, consumerIndex)) {
+      addEdge(graphState, producerIndex, consumerIndex, metadata);
     }
   }
 
