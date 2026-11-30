@@ -147,10 +147,12 @@ For `analyzeAndSortFromFiles`, `filePath` is the relative path to the source `.s
 `ordered` is a **total order**: it always contains every successfully parsed
 statement exactly once. It begins with the maximal acyclic prefix that can be
 topologically drained. The residual cycle components and any descendants they
-block follow in condensation-DAG order. Tie-breaks between ready components and
-the order within each cycle are deterministic; the order within a cycle is not
-a topological order. Cycles are still reported through `CYCLE_DETECTED` and
-`graph.cycleGroups`.
+block follow in condensation-DAG order. `GRANT` / `REVOKE` statements in the
+`privileges` phase that nothing depends on come last, after that tail, in
+source order, so `ON ALL … IN SCHEMA` still covers the objects in a cycle.
+Tie-breaks between ready components and the order within each cycle are
+deterministic; the order within a cycle is not a topological order. Cycles
+are still reported through `CYCLE_DETECTED` and `graph.cycleGroups`.
 
 ### `diagnostics`
 

@@ -2432,27 +2432,22 @@ updated.
 PR #680 makes `GRANT` / `REVOKE … ON ALL … IN SCHEMA` depend on its schemas
 and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
 
-- **Deferred — tie the grant to the objects it covers** (Coly010). pg-topo
-  infers no dependency from the grant to the same-schema objects it covers. The
-  default `privileges` phase puts it after them, but an annotation or a cycle
-  can put it first. A false cycle is enough: two plpgsql functions that call
-  each other (`app.is_even` / `app.is_odd`) are valid SQL, but pg-topo reports
-  `CYCLE_DETECTED` and its cycles-last fallback puts
-  `revoke execute on all functions in schema app from public;` and
-  `grant execute on all functions in schema app to r;` before both functions.
-  Applied in that order on Postgres 17, both statements match no function:
-  `r` gets no grant of its own and PUBLIC keeps EXECUTE. Same on main and
-  1.0.0-alpha.8. Callers must handle `CYCLE_DETECTED` before running `ordered`.
-  The Supabase CLI's declarative sync does not use this fallback (it loads files
-  in input or manifest order and retries failures), so the CLI is not affected.
-  Coly's own example (`app.u` and `app.v` referencing each other inline) cannot
-  be created in any order. A fix needs its own design: Postgres applies the
-  grant only to objects that exist when it runs, so new edges can change which
-  objects it covers; "tables" spans views, partitions and foreign tables,
-  "routines" spans functions and procedures, and `serial` sequences are
-  provided only through an annotation; a grant with a `-- pg-topo:provides`
-  annotation can already have dependents, so new edges must not close a cycle.
-  The false cycle from plpgsql body references is the larger gap.
+- **Tie the grant to the objects it covers** (Coly010) — ✅ fixed for the
+  cycles-last fallback, the rest deferred. pg-topo infers no dependency from
+  the grant to the same-schema objects it covers; the default `privileges`
+  phase puts it after them. The fallback now does too: grants and revokes
+  in that phase that nothing depends on go after the cyclic tail, so
+  `revoke execute on all functions in schema app from public;` no longer runs
+  before two plpgsql functions that call each other (`app.is_even` /
+  `app.is_odd`). Still open: an annotation (`-- pg-topo:phase …`, or a
+  `-- pg-topo:provides` that another statement requires) decides where the
+  grant goes; in a table⇄function cycle (a column default or CHECK calling a
+  plpgsql function that reads the table) the table comes first and fails, and
+  a retry creates it after the grants, so `on all tables` misses it; and the
+  false cycle from plpgsql body references is the larger gap. Callers must
+  still handle `CYCLE_DETECTED` before running `ordered`; the Supabase CLI's
+  declarative sync does not use this fallback. Coly's own example (`app.u`
+  and `app.v` referencing each other inline) cannot be created in any order.
 - **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
   the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
   `create schema authorization app` does not provide `schema:app`, external

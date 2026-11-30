@@ -366,5 +366,26 @@ export const topoSort = (
     }
   }
 
-  return { orderedIndices, cycleGroups };
+  // The Kahn prefix can emit a privileges-phase GRANT / REVOKE before the
+  // objects in the cyclic tail. Move the ones nothing depends on to the end,
+  // in source order, so ON ALL … IN SCHEMA still covers those objects.
+  // ALTER DEFAULT PRIVILEGES stays put: it only covers objects created later.
+  const isTrailingPrivilege = (index: number): boolean => {
+    const node = nodes[index];
+    return (
+      (node?.privilege?.kind === "grant" ||
+        node?.privilege?.kind === "revoke") &&
+      node.phase === "privileges" &&
+      !edges.get(index)?.size
+    );
+  };
+  return {
+    orderedIndices: [
+      ...orderedIndices.filter((index) => !isTrailingPrivilege(index)),
+      ...orderedIndices
+        .filter(isTrailingPrivilege)
+        .sort((left, right) => left - right),
+    ],
+    cycleGroups,
+  };
 };
