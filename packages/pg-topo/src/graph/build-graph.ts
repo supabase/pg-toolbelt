@@ -15,7 +15,7 @@ export type EdgeMetadata = {
   objectRef?: ObjectRef;
 };
 
-export type GraphState = {
+type GraphState = {
   edges: Map<number, Set<number>>;
   edgeMetadata: Map<string, EdgeMetadata>;
   producersByKey: Map<string, number[]>;
@@ -65,42 +65,43 @@ const hasPathTo = (
   return false;
 };
 
-// Kahn's count over `edges` plus `extraEdges`: true when they form a cycle.
-const isCyclic = (
+// Nodes Kahn's algorithm leaves undrained in both directions: every node on
+// a cycle is among them, so a node outside cannot close one.
+const cycleCandidates = (
   nodeCount: number,
   edges: Map<number, Set<number>>,
-  extraEdges: Array<[number, number, unknown]>,
-): boolean => {
-  const targets = new Map<number, number[]>();
-  const indegree = Array.from({ length: nodeCount }, () => 0);
-  const link = (fromIndex: number, toIndex: number): void => {
-    const fromTargets = targets.get(fromIndex) ?? [];
-    fromTargets.push(toIndex);
-    targets.set(fromIndex, fromTargets);
-    indegree[toIndex] = (indegree[toIndex] ?? 0) + 1;
-  };
+): Set<number> => {
+  const reversed = new Map<number, Set<number>>();
   for (const [fromIndex, toIndices] of edges) {
     for (const toIndex of toIndices) {
-      link(fromIndex, toIndex);
+      reversed.set(
+        toIndex,
+        (reversed.get(toIndex) ?? new Set()).add(fromIndex),
+      );
     }
   }
-  for (const [fromIndex, toIndex] of extraEdges) {
-    link(fromIndex, toIndex);
-  }
-  const ready = indegree.flatMap((count, index) =>
-    count === 0 ? [index] : [],
-  );
-  let drained = 0;
-  for (let index = ready.pop(); index !== undefined; index = ready.pop()) {
-    drained += 1;
-    for (const toIndex of targets.get(index) ?? []) {
-      indegree[toIndex] = (indegree[toIndex] ?? 0) - 1;
-      if (indegree[toIndex] === 0) {
-        ready.push(toIndex);
+  const undrained = (targets: Map<number, Set<number>>): number[] => {
+    const indegree = Array.from({ length: nodeCount }, () => 0);
+    for (const toIndices of targets.values()) {
+      for (const toIndex of toIndices) {
+        indegree[toIndex] = (indegree[toIndex] ?? 0) + 1;
       }
     }
-  }
-  return drained < nodeCount;
+    const ready = indegree.flatMap((count, index) =>
+      count === 0 ? [index] : [],
+    );
+    for (let index = ready.pop(); index !== undefined; index = ready.pop()) {
+      for (const toIndex of targets.get(index) ?? []) {
+        indegree[toIndex] = (indegree[toIndex] ?? 0) - 1;
+        if (indegree[toIndex] === 0) {
+          ready.push(toIndex);
+        }
+      }
+    }
+    return indegree.flatMap((count, index) => (count > 0 ? [index] : []));
+  };
+  const backward = new Set(undrained(reversed));
+  return new Set(undrained(edges).filter((index) => backward.has(index)));
 };
 
 const sqlExcerpt = (sql: string, maxLength = 80): string => {
@@ -217,6 +218,7 @@ export const buildGraph = (
   nodes: StatementNode[],
   externalProviders?: ObjectRef[],
   runtimeRequireKeys: Set<string>[] = [],
+  populatedIndices: ReadonlySet<number> = new Set(),
 ): GraphState => {
   const diagnostics: Diagnostic[] = [];
   const producersByKey = new Map<string, number[]>();
@@ -296,6 +298,8 @@ export const buildGraph = (
   // the body needs is added last, and only when it closes no cycle; edges
   // that follow source order go first.
   const runtimeEdges: Array<[number, number, EdgeMetadata]> = [];
+  // Every edge, runtime ones included, for the overload and cycle checks.
+  const allEdges = new Map<number, Set<number>>();
   for (
     let consumerIndex = 0;
     consumerIndex < nodes.length;
@@ -312,6 +316,10 @@ export const buildGraph = (
 
       const requiredKey = objectRefKey(requiredRef);
       const link = (producerIndex: number, metadata: EdgeMetadata): void => {
+        allEdges.set(
+          producerIndex,
+          (allEdges.get(producerIndex) ?? new Set()).add(consumerIndex),
+        );
         if (runtimeRequireKeys[consumerIndex]?.has(requiredKey)) {
           runtimeEdges.push([producerIndex, consumerIndex, metadata]);
         } else {
@@ -402,7 +410,7 @@ export const buildGraph = (
           if (typeof producerIndex !== "number") {
             continue;
           }
-          if (hasPathTo(graphState.edges, consumerIndex, producerIndex)) {
+          if (hasPathTo(allEdges, consumerIndex, producerIndex)) {
             const producerNode = nodes[producerIndex];
             const producerLabel = producerNode
               ? statementLabel(producerNode)
@@ -466,10 +474,21 @@ export const buildGraph = (
     }
   }
 
-  const closesCycle = isCyclic(nodes.length, edges, runtimeEdges)
-    ? (producerIndex: number, consumerIndex: number) =>
-        hasPathTo(edges, consumerIndex, producerIndex)
-    : () => false;
+  // A populated CREATE TABLE AS or materialized view runs its query, and
+  // the routines it calls, at CREATE: a cycle through one keeps every edge.
+  const onCycle = cycleCandidates(nodes.length, allEdges);
+  const keepAll = [...populatedIndices].some(
+    (index) =>
+      onCycle.has(index) &&
+      [...(allEdges.get(index) ?? [])].some((next) =>
+        hasPathTo(allEdges, next, index),
+      ),
+  );
+  const closesCycle = (producerIndex: number, consumerIndex: number) =>
+    !keepAll &&
+    onCycle.has(producerIndex) &&
+    onCycle.has(consumerIndex) &&
+    hasPathTo(edges, consumerIndex, producerIndex);
   runtimeEdges.sort(
     ([leftFrom, leftTo], [rightFrom, rightTo]) =>
       Number(leftFrom > leftTo) - Number(rightFrom > rightTo),

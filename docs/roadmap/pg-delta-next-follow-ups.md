@@ -2433,30 +2433,33 @@ PR #680 makes `GRANT` / `REVOKE … ON ALL … IN SCHEMA` depend on its schemas
 and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
 
 - **Tie the grant to the objects it covers** (Coly010) — ✅ fixed for the
-  cycles-last fallback, the rest deferred. pg-topo infers no dependency from
-  the grant to the same-schema objects it covers; the default `privileges`
-  phase usually puts it after them. The fallback now does too: object grants
-  and revokes in that phase that nothing depends on go after the cyclic tail,
-  unless one on the same family of objects (tables and sequences, routines, or
-  types and domains; other kinds count as every family) that cannot move comes
-  after them. References inside a plpgsql function or procedure body no longer
-  form cycles, since Postgres resolves them only when the routine runs: plpgsql
-  `app.is_even` / `app.is_odd` calling each other, or a column default or CHECK
-  calling a plpgsql function that reads the table, now sort with no cycle, and
-  `revoke execute on all functions in schema app from public;` or `grant select
-  on all tables in schema app` runs after the objects it covers. By design: a
-  phase annotation out of `privileges`, or a `-- pg-topo:provides` that another
-  statement requires, keeps that grant, and same-family grants placed before
-  it, in fallback order. Still open: `language sql` bodies that call each other
-  or read a later table still form a cycle, which Postgres accepts only with
-  `check_function_bodies = off` (pg-delta's loader sets it); and `begin atomic`
-  bodies and `%TYPE` / `%ROWTYPE` declarations, which Postgres resolves at
-  `CREATE`, must stay hard dependencies once pg-topo extracts them. Callers
-  must still handle `CYCLE_DETECTED` before running `ordered`; the Supabase
-  CLI's declarative sync starts in input or manifest order and uses pg-topo's
-  statement order only for load hints and diagnostics. Coly's own example
-  (`app.u` and `app.v` referencing each other inline) cannot be created in any
-  order.
+  cycles-last fallback, the rest deferred. pg-topo infers no dependency from the
+  grant to the same-schema objects it covers; the default `privileges` phase
+  usually puts it after them. The fallback now does too: object grants and
+  revokes in that phase that nothing depends on go after the cyclic tail, unless
+  one on the same family of objects (tables and sequences, routines, or types
+  and domains; other kinds count as every family) that cannot move comes after
+  them. References found only inside a plpgsql function or procedure body no
+  longer form cycles, since Postgres resolves them only when the routine runs (a
+  cycle through a populated `CREATE TABLE AS` or materialized view keeps them,
+  since it runs the routines it calls at `CREATE`): plpgsql `app.is_even` /
+  `app.is_odd` calling each other, or a column default or CHECK calling a
+  plpgsql function that reads the table, now sort with no cycle, and `revoke
+  execute on all functions in schema app from public;` or `grant select on all
+  tables in schema app` runs after the objects it covers. By design: a phase
+  annotation out of `privileges`, or a `-- pg-topo:provides` that another
+  statement requires, keeps that grant, and same-family grants placed before it,
+  in fallback order. Still open: `language sql` bodies that call each other, or
+  read a table whose default or CHECK calls them, still form a cycle, which
+  Postgres accepts only with `check_function_bodies = off` (pg-delta's loader
+  sets it); and `begin atomic` bodies and declared variable types, including
+  `%TYPE` / `%ROWTYPE`, which Postgres resolves at `CREATE` (declared types only
+  with `check_function_bodies` on), must stay hard dependencies once pg-topo
+  extracts them. Callers must still handle `CYCLE_DETECTED` before running
+  `ordered`; the Supabase CLI's declarative sync starts in input or manifest
+  order and uses pg-topo's statement order only for load hints and diagnostics.
+  Coly's own example (`app.u` and `app.v` referencing each other inline) cannot
+  be created in any order.
 - **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
   the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
   `create schema authorization app` does not provide `schema:app`, external

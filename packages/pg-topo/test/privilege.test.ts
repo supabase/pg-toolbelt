@@ -397,6 +397,44 @@ describe("privilege statements in the cycle fallback", () => {
       ],
       order: [0, 3, 4, 1, 2],
     },
+    ...[
+      [
+        "sequence revoke holds a bulk table grant",
+        "create sequence app.s;",
+        "grant select on all tables in schema app to anon;",
+        "revoke usage on sequence app.s from anon;",
+      ],
+      [
+        "procedure revoke holds a revoke on all functions",
+        "create procedure app.p() language sql as $$ select 1 $$;",
+        "revoke execute on all functions in schema app from public;",
+        "revoke execute on procedure app.p() from anon;",
+      ],
+      [
+        "domain revoke holds a type grant",
+        "create domain app.d as int;",
+        "grant usage on type app.d to anon;",
+        "revoke usage on domain app.d from anon;",
+      ],
+      [
+        "schema grant holds a revoke on all functions",
+        "create table app.t(id int);",
+        "revoke execute on all functions in schema app from public;",
+        "grant usage on schema app to anon;",
+      ],
+    ].map(([name, object, movable, pinned]) => ({
+      name: `a pinned ${name}`,
+      sql: [
+        "create schema app;",
+        object,
+        cycle[1],
+        cycle[2],
+        movable,
+        `-- pg-topo:provides table:app.marker\n${pinned}`,
+        "-- pg-topo:requires table:app.marker\ncreate view app.v as select app.is_even(2) as e;",
+      ],
+      order: [0, 1, 4, 5, 2, 3, 6],
+    })),
   ];
 
   for (const { name, sql, order, cycle = true } of cases) {
@@ -453,18 +491,48 @@ describe("plpgsql body references", () => {
       ],
       order: [0, 3, 1, 2],
     },
+    {
+      name: "an ambiguous overload call skips the edge a plpgsql overload closes",
+      sql: [
+        "create schema app;",
+        "create table app.items(val int);",
+        "create function app.process(a int) returns int language sql as $$ select a $$;",
+        "create function app.process(a int, b text) returns int language plpgsql as $$ begin return (select result from app.summary limit 1); end $$;",
+        "create view app.summary as select app.process(val) as result from app.items;",
+      ],
+      order: [0, 1, 2, 4, 3],
+      diagnostics: ["CYCLE_EDGE_SKIPPED"],
+    },
+    {
+      name: "an annotated body reference still forms a cycle",
+      sql: [
+        "create schema app;",
+        "-- pg-topo:requires table:app.codes\ncreate function app.next_code() returns int language plpgsql as $$ begin return (select count(*) + 1 from app.codes); end $$;",
+        "create table app.codes(code int default app.next_code());",
+      ],
+      order: [0, 2, 1],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "a populated materialized view keeps the cycle through what it runs",
+      sql: [
+        "create schema app;",
+        "create materialized view app.m as select app.f() as i;",
+        "create function app.g(reuse bool) returns int language plpgsql as $$ begin if reuse then return (select i from app.m); end if; return 42; end $$;",
+        "create function app.f() returns int language plpgsql as $$ begin return app.g(false); end $$;",
+      ],
+      order: [0, 2, 3, 1],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
   ];
 
-  for (const { name, sql, order } of cases) {
+  for (const { name, sql, order, diagnostics = [] } of cases) {
     test(name, async () => {
       const result = await analyzeAndSort(sql);
       expect({
         ordered: result.ordered.map((node) => node.sql),
         diagnostics: result.diagnostics.map(({ code }) => code),
-      }).toEqual({
-        ordered: order.map((index) => sql[index]),
-        diagnostics: [],
-      });
+      }).toEqual({ ordered: order.map((index) => sql[index]), diagnostics });
     });
   }
 });

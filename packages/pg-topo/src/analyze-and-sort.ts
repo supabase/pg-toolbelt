@@ -16,6 +16,7 @@ import type {
   GraphReport,
   StatementNode,
 } from "./model/types.ts";
+import { asRecord } from "./utils/ast.ts";
 
 const dedupeDiagnostics = (diagnostics: Diagnostic[]): Diagnostic[] => {
   const map = new Map<string, Diagnostic>();
@@ -141,8 +142,13 @@ export const analyzeAndSort = async (
 
   const statementNodes: StatementNode[] = [];
   const runtimeRequireKeys: Set<string>[] = [];
+  const populatedIndices = new Set<number>();
   for (const parsedStatement of parsedStatements) {
     const statementClass = classifyStatement(parsedStatement.ast);
+    const createAs = asRecord(asRecord(parsedStatement.ast)?.CreateTableAsStmt);
+    if (createAs && !asRecord(createAs.into)?.skipData) {
+      populatedIndices.add(statementNodes.length);
+    }
     if (statementClass === "UNKNOWN") {
       diagnostics.push({
         code: "UNKNOWN_STATEMENT_CLASS",
@@ -180,6 +186,7 @@ export const analyzeAndSort = async (
     statementNodes,
     options?.externalProviders,
     runtimeRequireKeys,
+    populatedIndices,
   );
   diagnostics.push(...graphState.diagnostics);
 
