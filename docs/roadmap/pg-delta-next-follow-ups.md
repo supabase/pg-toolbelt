@@ -2426,3 +2426,28 @@ updated.
 - **Not covered by a scenario.** A redeclared generated column (PG 14 and 15
   reject a child generation expression on an inherited generated column), and
   a partition with its own generation expression.
+
+## PR #680 review triage — pg-topo `grant … on all … in schema`
+
+PR #680 makes `GRANT` / `REVOKE … ON ALL … IN SCHEMA` depend on its schemas
+and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
+
+- **Deferred — tie the grant to the objects it covers** (Coly010). The grant
+  only sorts after same-schema tables through the `privileges` phase weight, so
+  inside a dependency cycle it can land before some of them:
+  `create schema app; grant select on all tables in schema app to anon;
+  create table app.t(id int); create table app.u(id int references app.v);
+  create table app.v(id int primary key references app.u);` sorts as schema,
+  t, grant, u, v (with `CYCLE_DETECTED`), so u and v miss the grant. Without
+  the cycle the grant already sorts last. A fix needs its own design:
+  Postgres applies the grant only to objects that exist when it runs, so
+  requiring every same-schema object changes what it covers, and "tables"
+  spans views, partitions and foreign tables, "routines" spans functions and
+  procedures, and `serial` sequences are never provided. Nothing requires a
+  grant, so a post-pass adding these edges cannot create a new cycle.
+- **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
+  the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
+  `create schema authorization app` does not provide `schema:app`, external
+  schema providers match case-insensitively, and `" app "` is trimmed to
+  `app`. Each behaves the same for `grant usage on schema` and `alter default
+  privileges` on main.
