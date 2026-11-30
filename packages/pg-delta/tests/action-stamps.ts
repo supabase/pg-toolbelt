@@ -220,6 +220,22 @@ function stampViolations(action: Action, ctx: PlanContext): string[] {
         }
         break;
       }
+      case "dependency":
+        expect(
+          inSource(subject) && desired.has(subject),
+          "migrated subject must exist in both states",
+        );
+        expect(
+          inSource(change.on) && desired.has(change.on),
+          "migrated-across dependency must exist in both states",
+        );
+        expect(
+          source
+            .outgoingEdges(subject)
+            .some((e) => encodeId(e.to) === encodeId(change.on)),
+          "subject does not depend on the migrated-across dependency",
+        );
+        break;
       case "defaultPrivileges":
         expect(
           subject.kind === "acl" || subject.kind === "defaultPrivilege",

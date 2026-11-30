@@ -12,8 +12,14 @@ import type { Delta } from "../../core/diff.ts";
 import type { Fact, FactBase } from "../../core/fact.ts";
 import { encodeId, encodeIdMemo, type StableId } from "../../core/stable-id.ts";
 import { stronglyConnectedComponents } from "../graph.ts";
-import { cascadesToChildren, isRebuildable } from "../rule-flags.ts";
+import { cascadesToChildren } from "../rule-flags.ts";
 import type { ReplaceRootChange, RulesForId } from "../rules.ts";
+import {
+  type DependencyTransition,
+  DependentRefusedError,
+  reactionFor,
+  type Refusal,
+} from "../rules/dependent-reactions.ts";
 
 export interface ReplacementExpansionInput {
   /** removed / added facts keyed by encoded id (ordinary rename cancellation
@@ -37,6 +43,12 @@ export interface ReplacementExpansion {
   replaceIds: Set<string>;
   /** encoded id → encoded id of the drop action that subsumes it (suppression) */
   dropRootOf: Map<string, string>;
+  /** encoded id of a surviving fact → the facts it is migrated across
+   *  (`migrateAcross`, rendered by its own rule) */
+  migrations: Map<string, Fact[]>;
+  /** encoded ids an in-place alter re-creates (an enum value-set rebuild):
+   *  their satellites must be replayed, as under a replace */
+  recreatedInPlace: Set<string>;
 }
 
 /**
@@ -59,11 +71,10 @@ export function expandReplacements(
 
   // ── classify set-deltas: in-place alter vs replace ────────────────────
   const replaceIds = new Set<string>();
-  // alters that invalidate dependents (e.g. an enum value-set replacement, or an
-  // ALTER COLUMN TYPE that views/policies reference) seed the forced-rebuild
-  // pass without replacing the fact itself. The value is the set of dependent
-  // kinds to rebuild (null = all rebuildable kinds).
-  const rebuildSeeds = new Map<string, ReadonlySet<string> | null>();
+  // alters that change the fact under its dependents (an enum value-set
+  // rebuild, an ALTER COLUMN TYPE) seed the dependent walk without replacing
+  // the fact itself
+  const transitionOf = new Map<string, DependencyTransition>();
   for (const [key, sets] of setsByFact) {
     const fact = desired.get(sets[0]!.id) as Fact;
     const rules = rulesForId(fact.id);
@@ -96,11 +107,15 @@ export function expandReplacements(
         replaceIds.add(key);
         continue;
       }
-      const rebuild = attrRule.rebuildsDependents?.(s.from, s.to);
-      if (rebuild === true) rebuildSeeds.set(key, null);
-      else if (Array.isArray(rebuild)) rebuildSeeds.set(key, new Set(rebuild));
+      const transition = attrRule.dependentTransition?.(s.from, s.to);
+      if (transition !== undefined) transitionOf.set(key, transition);
     }
   }
+  const recreatedInPlace = new Set(
+    [...transitionOf]
+      .filter(([, transition]) => transition === "recreatedInPlace")
+      .map(([key]) => key),
+  );
 
   // Some changes can't be applied to a fact on its own (a partition key
   // column can't be retyped or dropped). Its rule names an ancestor to replace
@@ -168,23 +183,21 @@ export function expandReplacements(
     }
   }
 
-  // ── forced dependent rebuild (the clean expand-replace, §3.4) ─────────
-  // A surviving dependent of something this plan destroys must be dropped and
-  // recreated from the desired state — recursively. Which kinds are rebuildable
-  // is declared per-kind in the rule table (`rebuildable`).
+  // ── dependent walk (the clean expand-replace, §3.4) ───────────────────
+  // Every surviving dependent of something this plan destroys, re-creates in
+  // place, or retypes gets the reaction `rules/dependent-reactions` declares —
+  // recursively: a rebuilt dependent is destroyed in turn, a migrated column
+  // is retyped in turn. A dependent with no reaction is refused here instead
+  // of failing the DROP at apply.
+  const migrations = new Map<string, Fact[]>();
   {
-    // `fullDestroy` ids rebuild EVERY rebuildable dependent; `rebuildSeeds` (an
-    // in-place alter that invalidates only some dependent kinds) rebuild only
-    // their declared kinds. Once a dependent is rebuilt it joins `fullDestroy`,
-    // so its own subtree rebuilds completely.
     const fullDestroy = new Set([...removed.keys(), ...replaceIds]);
-    const targets = new Set([...fullDestroy, ...rebuildSeeds.keys()]);
-    // Reverse-dependency reachability from the initial targets, instead of
-    // rescanning every source edge each fixpoint round (O(reachable) vs
-    // O(edges × rounds)). Same checks/precedence as the fixpoint: a dependent of
-    // a destroyed/replaced fact (or a kind-restricted seed) that is rebuildable
-    // and survives in `desired` is replaced, and itself becomes a full-destroy
-    // target so its own subtree rebuilds.
+    const targets = new Set([...fullDestroy, ...transitionOf.keys()]);
+    const isRetyped = (key: string): boolean =>
+      transitionOf.get(key) === "retyped";
+    const refusals: Refusal[] = [];
+    // Reverse-dependency reachability from the initial targets (O(reachable),
+    // not O(edges × rounds)).
     const worklist = [...targets];
     while (worklist.length > 0) {
       const toKey = worklist.pop() as string;
@@ -230,18 +243,49 @@ export function expandReplacements(
           worklist.push(fromKey);
           continue;
         }
-        if (!isRebuildable(dependent.id.kind)) continue;
-        // reached only via a kind-restricted seed: honor the allowed kinds
-        if (!fullDestroy.has(toKey)) {
-          const allowed = rebuildSeeds.get(toKey);
-          if (allowed && !allowed.has(dependent.id.kind)) continue;
+        if (toFact === undefined) continue;
+        // a child of a destroyed fact is destroyed with it
+        const transition = fullDestroy.has(toKey)
+          ? "replaced"
+          : (transitionOf.get(toKey) ?? "replaced");
+        const reaction = reactionFor({
+          dependent,
+          dependency: toFact,
+          edge,
+          transition,
+          isRetyped,
+          source,
+        });
+        if (reaction.kind === "postgresHandles") continue;
+        if (reaction.kind === "rebuild") {
+          replaceIds.add(fromKey);
+          fullDestroy.add(fromKey);
+          targets.add(fromKey);
+          worklist.push(fromKey);
+          continue;
         }
-        replaceIds.add(fromKey);
-        fullDestroy.add(fromKey);
+        // Migrating or refusing only matters while the desired dependent still
+        // depends on the (surviving) dependency; otherwise its own delta moves
+        // it off, and the action graph orders that.
+        const keepsDependency = desired
+          .outgoingEdges(edge.from)
+          .some((e) => e.kind === edge.kind && encodeId(e.to) === toKey);
+        if (!keepsDependency || !desired.has(toFact.id)) continue;
+        if (reaction.kind === "refuse") {
+          refusals.push({ dependent: fromKey, dependency: toKey, transition });
+          continue;
+        }
+        if (reaction.renderedBy === "dependent") {
+          const list = migrations.get(fromKey) ?? [];
+          list.push(toFact);
+          migrations.set(fromKey, list);
+        }
+        transitionOf.set(fromKey, "retyped");
         targets.add(fromKey);
         worklist.push(fromKey);
       }
     }
+    if (refusals.length > 0) throw new DependentRefusedError(refusals);
     // ── survivors wiped as a side effect of a create / drop of this plan ───
     // (`implicitlyDestroys`, e.g. an object-level REVOKE ALL and the grantee's
     // column acls): a wiped fact that survives unchanged into the projected
@@ -416,5 +460,7 @@ export function expandReplacements(
     bridged = findBridgedChildren(dropRootOf, unfolded);
   }
 
-  return { replaceIds, dropRootOf };
+  // a replace re-creates the fact (and its satellites) itself
+  for (const key of replaceIds) recreatedInPlace.delete(key);
+  return { replaceIds, dropRootOf, migrations, recreatedInPlace };
 }
