@@ -148,11 +148,11 @@ For `analyzeAndSortFromFiles`, `filePath` is the relative path to the source `.s
 statement exactly once. Without a cycle it is a topological order. With one,
 the fallback drains the acyclic prefix and appends the residual cycle
 components and any descendants they block in condensation-DAG order. It then
-moves `GRANT` / `REVOKE` statements in the `privileges` phase that nothing
-depends on to the end in source order, unless a grant or revoke that cannot
-move comes after them. Tie-breaks between ready components and the order within
-each cycle are deterministic; the order within a cycle is not a topological
-order. Cycles are still reported through `CYCLE_DETECTED` and
+moves object `GRANT` / `REVOKE` statements in the `privileges` phase that
+nothing depends on to the end in source order, unless an object grant or revoke
+that cannot move comes after them. Tie-breaks between ready components and the
+order within each cycle are deterministic; the order within a cycle is not a
+topological order. Cycles are still reported through `CYCLE_DETECTED` and
 `graph.cycleGroups`.
 
 ### `diagnostics`
