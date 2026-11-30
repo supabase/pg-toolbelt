@@ -272,11 +272,12 @@ describe("GRANT / REVOKE ON ALL … IN SCHEMA", () => {
 });
 
 describe("privilege statements in the cycle fallback", () => {
-  // plpgsql functions that call each other: valid SQL, but a reported cycle.
+  // sql functions that call each other: a cycle Postgres accepts only with
+  // check_function_bodies off (as in a pg_dump script).
   const isEven =
-    "create function app.is_even(n int) returns bool language plpgsql as $$ begin if n = 0 then return true; end if; return app.is_odd(n - 1); end $$;";
+    "create function app.is_even(n int) returns bool language sql as $$ select n = 0 or app.is_odd(n - 1) $$;";
   const isOdd =
-    "create function app.is_odd(n int) returns bool language plpgsql as $$ begin if n = 0 then return false; end if; return app.is_even(n - 1); end $$;";
+    "create function app.is_odd(n int) returns bool language sql as $$ select n <> 0 and app.is_even(n - 1) $$;";
   const cycle = ["create schema app;", isEven, isOdd];
   const cases = [
     {
@@ -367,6 +368,19 @@ describe("privilege statements in the cycle fallback", () => {
       order: [0, 1, 4, 5, 2, 3, 6],
     },
     {
+      name: "a revoke on all functions follows past a pinned per-table revoke",
+      sql: [
+        "create schema app;",
+        "create table app.t(id int);",
+        cycle[1],
+        cycle[2],
+        "revoke execute on all functions in schema app from public;",
+        "-- pg-topo:provides table:app.marker\nrevoke select on app.t from anon;",
+        "-- pg-topo:requires table:app.marker\ncreate view app.v as select app.is_even(2) as e;",
+      ],
+      order: [0, 1, 5, 2, 3, 6, 4],
+    },
+    {
       name: "a grant annotated into the bootstrap phase stays first",
       sql: [
         ...cycle,
@@ -392,6 +406,65 @@ describe("privilege statements in the cycle fallback", () => {
         ordered: result.ordered.map((node) => node.sql),
         cycle: result.diagnostics.some(({ code }) => code === "CYCLE_DETECTED"),
       }).toEqual({ ordered: order.map((index) => sql[index]), cycle });
+    });
+  }
+});
+
+describe("plpgsql body references", () => {
+  // Postgres resolves a plpgsql body only when the routine runs.
+  const cases = [
+    {
+      name: "plpgsql functions that call each other are not a cycle",
+      sql: [
+        "create schema app;",
+        "create function app.is_even(n int) returns bool language plpgsql as $$ begin return n = 0 or app.is_odd(n - 1); end $$;",
+        "create function app.is_odd(n int) returns bool language plpgsql as $$ begin return n <> 0 and app.is_even(n - 1); end $$;",
+        "revoke execute on all functions in schema app from public;",
+      ],
+      order: [0, 1, 2, 3],
+    },
+    {
+      name: "a column default calls a plpgsql function that reads the table",
+      sql: [
+        "create schema app;",
+        "create function app.next_code() returns int language plpgsql as $$ begin return (select count(*) + 1 from app.codes); end $$;",
+        "create table app.codes(code int default app.next_code());",
+        "grant select on all tables in schema app to anon;",
+      ],
+      order: [0, 1, 2, 3],
+    },
+    {
+      name: "a CHECK calls a plpgsql function that reads the table",
+      sql: [
+        "create schema app;",
+        "create table app.items(id int check (app.ok(id)));",
+        "create function app.ok(i int) returns bool language plpgsql as $$ begin return not exists (select 1 from app.items where id = i); end $$;",
+        "grant select on all tables in schema app to anon;",
+      ],
+      order: [0, 2, 1, 3],
+    },
+    {
+      name: "a plpgsql body still orders a call after the table it reads",
+      sql: [
+        "create schema app;",
+        "create function app.f() returns bigint language plpgsql as $$ begin return (select count(*) from app.t); end $$;",
+        "select app.f();",
+        "create table app.t(id int);",
+      ],
+      order: [0, 3, 1, 2],
+    },
+  ];
+
+  for (const { name, sql, order } of cases) {
+    test(name, async () => {
+      const result = await analyzeAndSort(sql);
+      expect({
+        ordered: result.ordered.map((node) => node.sql),
+        diagnostics: result.diagnostics.map(({ code }) => code),
+      }).toEqual({
+        ordered: order.map((index) => sql[index]),
+        diagnostics: [],
+      });
     });
   }
 });
