@@ -2426,3 +2426,36 @@ updated.
 - **Not covered by a scenario.** A redeclared generated column (PG 14 and 15
   reject a child generation expression on an inherited generated column), and
   a partition with its own generation expression.
+
+## PR #680 review triage — pg-topo `grant … on all … in schema`
+
+PR #680 makes `GRANT` / `REVOKE … ON ALL … IN SCHEMA` depend on its schemas
+and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
+
+- **Deferred — tie the grant to the objects it covers** (Coly010). pg-topo
+  infers no dependency from the grant to the same-schema objects it covers. The
+  default `privileges` phase puts it after them, but an annotation or a cycle
+  can put it first. A false cycle is enough: two plpgsql functions that call
+  each other (`app.is_even` / `app.is_odd`) are valid SQL, but pg-topo reports
+  `CYCLE_DETECTED` and its cycles-last fallback puts
+  `revoke execute on all functions in schema app from public;` and
+  `grant execute on all functions in schema app to r;` before both functions.
+  Applied in that order on Postgres 17, both statements match no function:
+  `r` gets no grant of its own and PUBLIC keeps EXECUTE. Same on main and
+  1.0.0-alpha.8. Callers must handle `CYCLE_DETECTED` before running `ordered`.
+  The Supabase CLI's declarative sync does not use this fallback (it loads files
+  in input or manifest order and retries failures), so the CLI is not affected.
+  Coly's own example (`app.u` and `app.v` referencing each other inline) cannot
+  be created in any order. A fix needs its own design: Postgres applies the
+  grant only to objects that exist when it runs, so new edges can change which
+  objects it covers; "tables" spans views, partitions and foreign tables,
+  "routines" spans functions and procedures, and `serial` sequences are
+  provided only through an annotation; a grant with a `-- pg-topo:provides`
+  annotation can already have dependents, so new edges must not close a cycle.
+  The false cycle from plpgsql body references is the larger gap.
+- **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
+  the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
+  `create schema authorization app` does not provide `schema:app`, external
+  schema providers match case-insensitively, and `" app "` is trimmed to
+  `app`. Each behaves the same for `grant usage on schema` and `alter default
+  privileges` on main.
