@@ -269,14 +269,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "table-ops--inherits-parent-drop-not-null:forward",
     { maxMajor: 17, failure: "set column:s.c.a.notNull: false -> true" },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/624 - the column REVOKE is ordered both before the DROP and after ADD COLUMN.
-  [
-    "partitioned-table-operations--partitioned-to-plain-column-grant:forward",
-    {
-      failure:
-        /dependency cycle among(?=[\s\S]*DROP TABLE "public"\."t")(?=[\s\S]*REVOKE ALL \("a"\) ON TABLE "public"\."t")(?=[\s\S]*ADD COLUMN "a")/,
-    },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/625 - ADD/DROP TABLE p also covers its inheritance child, which is then planned again.
   [
     "publication-operations--inheritance-children-membership:forward",

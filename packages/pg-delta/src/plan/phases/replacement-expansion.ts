@@ -290,6 +290,17 @@ export function expandReplacements(
     const fact = source.getByEncoded(key);
     if (fact !== undefined) redirectFacts.push(fact);
   }
+  // A surviving parent can still die with a replaced ancestor whose DROP
+  // cascades down to it (a column-level grant under a kept column of a replaced
+  // table); its removed children then fold into that ancestor's DROP too.
+  const replacedAncestorOf = (id: StableId): Fact | undefined => {
+    let at = source.get(id);
+    while (at?.parent !== undefined && cascadesToChildren(at.parent.kind)) {
+      if (replaceIds.has(encodeId(at.parent))) return source.get(at.parent);
+      at = source.get(at.parent);
+    }
+    return undefined;
+  };
   const computeDropRoots = (
     unfolded: ReadonlySet<string>,
   ): Map<string, string> => {
@@ -312,6 +323,9 @@ export function expandReplacements(
           root = findDropRoot(
             removed.get(encodeId(parent)) ?? (source.get(parent) as Fact),
           );
+        } else if (cascades) {
+          const ancestor = replacedAncestorOf(parent);
+          if (ancestor !== undefined) root = findDropRoot(ancestor);
         }
       }
       dropRootOf.set(key, root);
