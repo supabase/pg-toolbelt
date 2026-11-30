@@ -68,8 +68,8 @@ export type PrivilegeTarget = {
   isGrant: boolean;
   /** FOR ROLE on ALTER DEFAULT PRIVILEGES. Empty when omitted, and on GrantStmt. */
   grantors: string[];
-  /** IN SCHEMA on ALTER DEFAULT PRIVILEGES. Empty when omitted, and on GrantStmt
-   *  (including `ON ALL … IN SCHEMA`, which is not this field). */
+  /** IN SCHEMA on ALTER DEFAULT PRIVILEGES or GRANT / REVOKE ON ALL … IN
+   *  SCHEMA. Empty otherwise, so for grant / revoke non-empty means ON ALL. */
   schemas: string[];
   /** TO / FROM roles. */
   grantees: string[];

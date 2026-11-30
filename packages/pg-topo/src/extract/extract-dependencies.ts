@@ -566,10 +566,22 @@ const extractGrantDependencies = (
   const provides: ObjectRef[] = [];
   const requires: ObjectRef[] = [];
 
+  // ON ALL … IN SCHEMA: `objects` holds schema names, not objects.
+  const isAllInSchema = statementNode.targtype === "ACL_TARGET_ALL_IN_SCHEMA";
+  const schemas: string[] = [];
+  if (isAllInSchema) {
+    for (const schemaName of extractNameParts(statementNode.objects)) {
+      const ref = createObjectRefFromAst("schema", schemaName);
+      requires.push(ref);
+      schemas.push(ref.name);
+    }
+  }
+
   const objectKind = objectKindFromObjType(statementNode.objtype);
-  const objects = Array.isArray(statementNode.objects)
-    ? statementNode.objects
-    : [];
+  const objects =
+    !isAllInSchema && Array.isArray(statementNode.objects)
+      ? statementNode.objects
+      : [];
   for (const objectNode of objects) {
     if (!objectKind) {
       continue;
@@ -592,7 +604,7 @@ const extractGrantDependencies = (
       isGrant ? "grant" : "revoke",
       statementNode,
       [],
-      [],
+      schemas,
     ),
   };
 };
