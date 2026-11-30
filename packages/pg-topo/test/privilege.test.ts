@@ -171,3 +171,60 @@ alter default privileges for role postgres in schema public
     expect(node?.provides).toEqual([]);
   });
 });
+
+describe("GRANT / REVOKE ON ALL … IN SCHEMA", () => {
+  const inputIndex = (id: { filePath: string }) =>
+    id.filePath.replace(/\D/g, "");
+  const cases = [
+    {
+      name: "grant listed before its schemas requires each of them",
+      sql: [
+        "grant select on all tables in schema app, other to authenticated;",
+        "create schema app;",
+        "create schema other;",
+      ],
+      requires: ["schema:app", "schema:other", "role:authenticated"],
+      edges: ["1 -> 0", "2 -> 0"],
+      privilege: { kind: "grant", schemas: ["app", "other"] },
+    },
+    {
+      name: "revoke on all routines keeps a quoted schema name",
+      sql: [
+        'create schema "App";',
+        'revoke all on all routines in schema "App" from anon;',
+      ],
+      requires: ["schema:App", "role:anon"],
+      edges: ["0 -> 1"],
+      privilege: { kind: "revoke", schemas: ["App"], objectKind: "routines" },
+    },
+    {
+      name: "in schema public needs no table named public",
+      sql: ["grant select on all tables in schema public to anon;"],
+      requires: ["schema:public", "role:anon"],
+      edges: [],
+      privilege: { kind: "grant", schemas: ["public"] },
+    },
+    {
+      name: "a per-object grant on a schema keeps schemas empty",
+      sql: ["create schema app;", "grant usage on schema app to anon;"],
+      requires: ["schema:app", "role:anon"],
+      edges: ["0 -> 1"],
+      privilege: { kind: "grant", schemas: [] },
+    },
+  ];
+
+  for (const { name, sql, ...expected } of cases) {
+    test(name, async () => {
+      const result = await analyzeAndSort(sql);
+      const node = result.ordered.find((n) => n.privilege);
+      expect({
+        diagnostics: result.diagnostics,
+        requires: node?.requires.map((ref) => `${ref.kind}:${ref.name}`),
+        edges: result.graph.edges.map(
+          (edge) => `${inputIndex(edge.from)} -> ${inputIndex(edge.to)}`,
+        ),
+        privilege: node?.privilege,
+      }).toMatchObject({ diagnostics: [], ...expected });
+    });
+  }
+});
