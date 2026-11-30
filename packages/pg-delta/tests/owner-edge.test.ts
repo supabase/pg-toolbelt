@@ -109,7 +109,11 @@ describe("owner edge: owner change emits ALTER OWNER TO", () => {
     // ALTER VIEW … OWNER TO carries the sequence; it gets no statement of its own
     expect(
       thePlan.actions.map((a) => a.sql).filter((sql) => /OWNER TO/.test(sql)),
-    ).toEqual(['ALTER VIEW "s"."v" OWNER TO "ownedge_r2"']);
+    ).toMatchInlineSnapshot(`
+      [
+        "ALTER VIEW "s"."v" OWNER TO "ownedge_r2"",
+      ]
+    `);
 
     const clone = await srcDb.clone();
     dbs.push(clone);
