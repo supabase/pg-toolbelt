@@ -83,6 +83,16 @@ export const KEPT_TABLE_REBUILDS: Readonly<
       "DROP COLUMN on the root recurses into a sub-partition keyed on it and Postgres rejects it; the root is replaced",
     tables: ["table:test_schema.events_eu"],
   },
+  "partitioned-table-operations--move-partition-sibling-fk:forward": {
+    reason:
+      "partitionBound is a replace rule; in-place ATTACH/DETACH PARTITION is not implemented (#626)",
+    tables: ["table:s.t_a"],
+  },
+  "partitioned-table-operations--move-partition-sibling-fk:reverse": {
+    reason:
+      "partitionBound is a replace rule; in-place ATTACH/DETACH PARTITION is not implemented (#626)",
+    tables: ["table:s.t_a"],
+  },
   "partitioned-table-operations--partition-dependents:forward": {
     reason:
       "partitionBound is a replace rule; in-place ATTACH/DETACH PARTITION is not implemented",
@@ -115,6 +125,11 @@ export const KEPT_TABLE_REBUILDS: Readonly<
         "retyping a column used only in the partition key expression still replaces the table",
       tables: ["table:test_schema.accounts"],
     },
+  "partitioned-table-operations--partitioned-to-plain-column-grant:reverse": {
+    reason:
+      "heap<->partitioned conversion has no in-place form; partitionKey is a replace rule",
+    tables: ["table:public.t"],
+  },
   "partitioned-table-operations--repartition-key-identity-sequence-hygiene:forward":
     {
       reason: "partition key change is a replace rule",
@@ -174,6 +189,21 @@ export const KEPT_TABLE_REBUILDS: Readonly<
     reason:
       "partitionBound/parentTable are replace rules; in-place DETACH PARTITION is not implemented",
     tables: ["table:test_schema.events_2025"],
+  },
+  "table-ops--inherits-join-leave-parent:forward": {
+    reason:
+      "leaving an inheritance parent drops and re-creates the child instead of NO INHERIT (#634)",
+    tables: ["table:s.c"],
+  },
+  "table-ops--inherits-join-leave-parent:reverse": {
+    reason:
+      "joining an inheritance parent drops and re-creates the child instead of INHERIT (#634)",
+    tables: ["table:s.c"],
+  },
+  "table-ops--inherits-parent-to-partitioned-fk-to-child:reverse": {
+    reason:
+      "heap<->partitioned conversion replaces the parent; the child joining it is dropped and re-created instead of INHERIT (#634)",
+    tables: ["table:s.c", "table:s.p"],
   },
   "view-operations--rebuild-on-partition-key-replace:forward": {
     reason:
