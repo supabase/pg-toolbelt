@@ -264,25 +264,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "table-ops--inherits-redeclared-column-retype",
     { failure: 'cannot alter inherited column "x"' },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/625 - ADD/DROP TABLE p also covers its inheritance child, which is then planned again.
-  [
-    "publication-operations--inheritance-children-membership:forward",
-    { failure: 'relation "c" is already member of publication "pub_inh"' },
-  ],
-  [
-    "publication-operations--inheritance-children-membership:reverse",
-    { failure: 'relation "c" is not part of the publication' },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/625 - DROP TABLE p also removes c, which the plan never re-adds.
-  [
-    "publication-operations--inheritance-membership-moves-to-child:forward",
-    { failure: "add publicationRel:pub_inh.s.c" },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/625 - ADD TABLE p fails because c is already a member.
-  [
-    "publication-operations--inheritance-membership-moves-to-child:reverse",
-    { failure: 'relation "c" is already member of publication "pub_inh"' },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/638 - the attached partition index is dropped on its own, which PostgreSQL refuses.
   [
     "partitioned-table-operations--partition-index-rename",
