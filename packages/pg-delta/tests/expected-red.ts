@@ -314,18 +314,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
         /dependency cycle among(?=[\s\S]*DROP TABLE "s"\."c")(?=[\s\S]*DROP TABLE "s"\."p")(?=[\s\S]*ADD CONSTRAINT "p_fk" FOREIGN KEY)/,
     },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/633 - the proof's count(*) on a parent includes its children's rows.
-  [
-    "table-ops--inherits-drop-child-keeps-parent-rows:forward",
-    { failure: '"s"."p": 2 -> 1 rows' },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/633 - the proof's count(*) on a parent includes its children's rows, so
-  // leaving the parent reads as 2 -> 1 even in place. #634 (the drop and re-create of the child) is pinned in
-  // corpus/table-ops--inherits-join-leave-parent/budget.json.
-  [
-    "table-ops--inherits-join-leave-parent:forward",
-    { failure: '"s"."p": 2 -> 1 rows' },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/638 - the attached partition index is dropped on its own, which PostgreSQL refuses.
   [
     "partitioned-table-operations--partition-index-rename",

@@ -277,12 +277,16 @@ async function tableStats(pool: Pool): Promise<Map<string, TableStat>> {
     ORDER BY 1, 2`);
   const stats = new Map<string, TableStat>();
   if (rels.rows.length === 0) return stats;
+  // An inheritance parent's scan includes its children's rows, so a child that
+  // is dropped or leaves the hierarchy would read as rows lost on the parent.
+  const from = (r: { schema: string; name: string; relkind: string }) =>
+    `${r.relkind === "r" ? "ONLY " : ""}${qte(r.schema)}.${qte(r.name)}`;
   // a single wide SELECT of all counts avoids the per-table N+1
   const counts = rels.rows
     .map((r, i) =>
       r.relkind === "m" && !r.relispopulated
         ? `0::bigint AS c${i}`
-        : `(SELECT count(*) FROM ${qte(r.schema)}.${qte(r.name)}) AS c${i}`,
+        : `(SELECT count(*) FROM ${from(r)}) AS c${i}`,
     )
     .join(", ");
   const countRow = (await pool.query(`SELECT ${counts}`)).rows[0] as Record<
@@ -308,7 +312,7 @@ async function tableStats(pool: Pool): Promise<Map<string, TableStat>> {
       .map(
         (r, i) =>
           `(SELECT md5(coalesce(string_agg(x, E'\\n'), '')) ` +
-          `FROM (SELECT t::text AS x FROM ${qte(r.schema)}.${qte(r.name)} t ORDER BY 1) q) AS f${i}`,
+          `FROM (SELECT t::text AS x FROM ${from(r)} t ORDER BY 1) q) AS f${i}`,
       )
       .join(", ");
     const fpRow = (await pool.query(`SELECT ${fps}`)).rows[0] as Record<
