@@ -4,7 +4,11 @@ import {
   statementClassAstNode,
 } from "./classify/classify-statement.ts";
 import { extractDependencies } from "./extract/extract-dependencies.ts";
-import { buildGraph, type EdgeMetadata } from "./graph/build-graph.ts";
+import {
+  type BindingInput,
+  buildGraph,
+  type EdgeMetadata,
+} from "./graph/build-graph.ts";
 import { compareStatementIndices, topoSort } from "./graph/topo-sort.ts";
 import { type ParsedStatement, parseSqlContent } from "./ingest/parse.ts";
 import { objectRefKey } from "./model/object-ref.ts";
@@ -140,6 +144,7 @@ export const analyzeAndSort = async (
   }
 
   const statementNodes: StatementNode[] = [];
+  const binding: BindingInput = { declarations: [], references: [] };
   for (const parsedStatement of parsedStatements) {
     const statementClass = classifyStatement(parsedStatement.ast);
     if (statementClass === "UNKNOWN") {
@@ -156,6 +161,8 @@ export const analyzeAndSort = async (
       parsedStatement.annotations,
     );
 
+    binding.declarations.push(extraction.declarations);
+    binding.references.push(extraction.references);
     statementNodes.push({
       id: parsedStatement.id,
       sql: parsedStatement.sql,
@@ -172,7 +179,11 @@ export const analyzeAndSort = async (
     });
   }
 
-  const graphState = buildGraph(statementNodes, options?.externalProviders);
+  const graphState = buildGraph(
+    statementNodes,
+    options?.externalProviders,
+    binding,
+  );
   diagnostics.push(...graphState.diagnostics);
 
   const topoResult = topoSort(statementNodes, graphState.edges);

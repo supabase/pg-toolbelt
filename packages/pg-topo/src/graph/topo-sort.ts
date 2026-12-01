@@ -106,19 +106,71 @@ export const compareStatementIndices = (
   return left.statementClass.localeCompare(right.statementClass);
 };
 
-const insertSorted = (
-  queue: number[],
-  value: number,
-  nodes: StatementNode[],
-): void => {
-  let insertIndex = queue.findIndex(
-    (existingValue) => compareStatementIndices(value, existingValue, nodes) < 0,
-  );
-  if (insertIndex < 0) {
-    insertIndex = queue.length;
+/** Min-heap on compareStatementIndices, which is a total order. */
+class ReadyHeap {
+  private readonly items: number[] = [];
+
+  constructor(private readonly nodes: StatementNode[]) {}
+
+  get size(): number {
+    return this.items.length;
   }
-  queue.splice(insertIndex, 0, value);
-};
+
+  private less(left: number, right: number): boolean {
+    return (
+      compareStatementIndices(
+        this.items[left] as number,
+        this.items[right] as number,
+        this.nodes,
+      ) < 0
+    );
+  }
+
+  private swap(left: number, right: number): void {
+    const value = this.items[left] as number;
+    this.items[left] = this.items[right] as number;
+    this.items[right] = value;
+  }
+
+  push(value: number): void {
+    this.items.push(value);
+    let child = this.items.length - 1;
+    while (child > 0) {
+      const parent = (child - 1) >> 1;
+      if (!this.less(child, parent)) {
+        break;
+      }
+      this.swap(child, parent);
+      child = parent;
+    }
+  }
+
+  pop(): number {
+    const top = this.items[0] as number;
+    const last = this.items.pop() as number;
+    if (this.items.length > 0) {
+      this.items[0] = last;
+      let parent = 0;
+      for (;;) {
+        const left = parent * 2 + 1;
+        const right = left + 1;
+        let smallest = parent;
+        if (left < this.items.length && this.less(left, smallest)) {
+          smallest = left;
+        }
+        if (right < this.items.length && this.less(right, smallest)) {
+          smallest = right;
+        }
+        if (smallest === parent) {
+          break;
+        }
+        this.swap(parent, smallest);
+        parent = smallest;
+      }
+    }
+    return top;
+  }
+}
 
 const stronglyConnectedComponents = (
   edges: Map<number, Set<number>>,
@@ -205,17 +257,16 @@ export const topoSort = (
     }
   }
 
-  const queue: number[] = [];
+  const queue = new ReadyHeap(nodes);
   for (let nodeIndex = 0; nodeIndex < nodes.length; nodeIndex += 1) {
     if ((indegree[nodeIndex] ?? 0) === 0) {
       queue.push(nodeIndex);
     }
   }
-  queue.sort((left, right) => compareStatementIndices(left, right, nodes));
 
   const orderedIndices: number[] = [];
-  while (queue.length > 0) {
-    const current = queue.shift() as number;
+  while (queue.size > 0) {
+    const current = queue.pop();
     orderedIndices.push(current);
 
     const neighbors = [...(edges.get(current) ?? new Set<number>())];
@@ -228,7 +279,7 @@ export const topoSort = (
       }
       indegree[next] = (indegree[next] ?? 0) - 1;
       if ((indegree[next] ?? 0) === 0) {
-        insertSorted(queue, next, nodes);
+        queue.push(next);
       }
     }
   }

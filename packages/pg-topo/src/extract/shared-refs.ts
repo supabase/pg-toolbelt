@@ -2,7 +2,9 @@ import {
   createObjectRefFromAst,
   DEFAULT_SCHEMA,
   isBuiltInTypeName,
+  isSchemalessKind,
 } from "../model/object-ref.ts";
+import { type TypeKey, withMeta } from "../model/ref-meta.ts";
 import type { ObjectRef } from "../model/types.ts";
 import { asRecord } from "../utils/ast.ts";
 
@@ -108,10 +110,13 @@ export const objectFromNameParts = (
       return null;
     }
 
-    return createObjectRefFromAst(
-      kind,
-      `${relationName}.${objectName}`,
-      parts.at(-3) ?? fallbackSchema,
+    return withMeta(
+      createObjectRefFromAst(
+        kind,
+        `${relationName}.${objectName}`,
+        parts.at(-3) ?? fallbackSchema,
+      ),
+      { unqualified: parts.length < 3 },
     );
   }
 
@@ -120,19 +125,12 @@ export const objectFromNameParts = (
     if (!first) {
       return null;
     }
-    if (
-      kind === "schema" ||
-      kind === "language" ||
-      kind === "extension" ||
-      kind === "foreign_data_wrapper" ||
-      kind === "foreign_server" ||
-      kind === "publication" ||
-      kind === "subscription" ||
-      kind === "role"
-    ) {
+    if (isSchemalessKind(kind)) {
       return createObjectRefFromAst(kind, first);
     }
-    return createObjectRefFromAst(kind, first, fallbackSchema);
+    return withMeta(createObjectRefFromAst(kind, first, fallbackSchema), {
+      unqualified: true,
+    });
   }
 
   return createObjectRefFromAst(
@@ -193,11 +191,26 @@ export const relationFromRangeVarNode = (
     return null;
   }
 
-  const schema =
-    typeof rangeVar.schemaname === "string"
-      ? rangeVar.schemaname
-      : DEFAULT_SCHEMA;
-  return createObjectRefFromAst(kind, relname, schema);
+  if (typeof rangeVar.schemaname === "string") {
+    return createObjectRefFromAst(kind, relname, rangeVar.schemaname);
+  }
+  return withMeta(createObjectRefFromAst(kind, relname, DEFAULT_SCHEMA), {
+    unqualified: true,
+  });
+};
+
+export const typeKeyFromTypeNameNode = (
+  typeNameNode: unknown,
+): TypeKey | null => {
+  const typeRef = typeFromTypeNameNode(typeNameNode);
+  if (!typeRef) {
+    return null;
+  }
+  return {
+    schema: typeRef.schema,
+    name: typeRef.name,
+    array: arraySuffixFromTypeNameNode(typeNameNode) === "[]",
+  };
 };
 
 const stringValuesFromNodeArray = (nodes: unknown): string[] => {
@@ -307,19 +320,13 @@ export const parseNamedObjectRef = (
 
   const directStringValue = extractStringValue(nodeRecord);
   if (directStringValue) {
-    if (
-      kind === "schema" ||
-      kind === "language" ||
-      kind === "extension" ||
-      kind === "foreign_data_wrapper" ||
-      kind === "foreign_server" ||
-      kind === "publication" ||
-      kind === "subscription" ||
-      kind === "role"
-    ) {
+    if (isSchemalessKind(kind)) {
       return createObjectRefFromAst(kind, directStringValue);
     }
-    return createObjectRefFromAst(kind, directStringValue, DEFAULT_SCHEMA);
+    return withMeta(
+      createObjectRefFromAst(kind, directStringValue, DEFAULT_SCHEMA),
+      { unqualified: true },
+    );
   }
 
   const listNode = asRecord(nodeRecord.List);
@@ -360,11 +367,17 @@ export const parseNamedObjectRef = (
         : typeRef.name;
     });
 
-    return createObjectRefFromAst(
-      kind,
-      baseRef.name,
-      baseRef.schema,
-      `(${signatureParts.join(",")})`,
+    return withMeta(
+      createObjectRefFromAst(
+        kind,
+        baseRef.name,
+        baseRef.schema,
+        `(${signatureParts.join(",")})`,
+      ),
+      {
+        unqualified: nameParts.length === 1,
+        argTypes: args.map(typeKeyFromTypeNameNode),
+      },
     );
   }
 

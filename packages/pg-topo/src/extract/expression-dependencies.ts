@@ -8,11 +8,11 @@ import {
   walk as walkPlpgsqlAst,
 } from "plpgsql-parser";
 import {
-  createObjectRef,
   createObjectRefFromAst,
   DEFAULT_SCHEMA,
   splitQualifiedName,
 } from "../model/object-ref.ts";
+import { type CallShape, metaOf, withMeta } from "../model/ref-meta.ts";
 import type { ObjectRef } from "../model/types.ts";
 import { asRecord } from "../utils/ast.ts";
 import {
@@ -22,10 +22,37 @@ import {
   objectFromNameParts,
   relationFromRangeVarNode,
   typeFromTypeNameNode,
+  typeKeyFromTypeNameNode,
 } from "./shared-refs.ts";
 
 type ExpressionDependencyOptions = {
-  qualifiedOnly: boolean;
+  inBody: boolean;
+  /** CTE names in the body: an unqualified name matching one is not a table. */
+  cteNames?: Set<string>;
+};
+
+const collectCteNames = (
+  node: unknown,
+  names = new Set<string>(),
+): Set<string> => {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectCteNames(item, names);
+    }
+    return names;
+  }
+  const record = asRecord(node);
+  if (!record) {
+    return names;
+  }
+  const cte = asRecord(record.CommonTableExpr);
+  if (typeof cte?.ctename === "string") {
+    names.add(cte.ctename);
+  }
+  for (const value of Object.values(record)) {
+    collectCteNames(value, names);
+  }
+  return names;
 };
 
 const signaturePartFromTypeRef = (typeRef: ObjectRef): string =>
@@ -167,48 +194,57 @@ const inferFunctionCallSignature = (
   return `(${signatureParts.join(",")})`;
 };
 
+const callShape = (functionCallNode: Record<string, unknown>): CallShape => {
+  const args = Array.isArray(functionCallNode.args)
+    ? functionCallNode.args
+    : [];
+  let named = false;
+  const castTypes = args.map((argNode) => {
+    if (asRecord(asRecord(argNode)?.NamedArgExpr)) {
+      named = true;
+      return null;
+    }
+    const typeCastNode = typeCastNodeFromExpression(argNode);
+    return typeCastNode ? typeKeyFromTypeNameNode(typeCastNode.typeName) : null;
+  });
+  return {
+    argc: args.length,
+    castTypes,
+    named,
+    variadic: functionCallNode.func_variadic === true,
+  };
+};
+
 const createSqlDependencyVisitor = (
   requires: ObjectRef[],
   options: ExpressionDependencyOptions,
 ): SqlAstVisitor => ({
   RangeVar: (path) => {
-    const rangeVarRecord = asRecord(path.node);
+    const tableRef = relationFromRangeVarNode(asRecord(path.node), "table");
     if (
-      options.qualifiedOnly &&
-      typeof rangeVarRecord?.schemaname !== "string"
+      tableRef &&
+      metaOf(tableRef).unqualified &&
+      options.cteNames?.has(tableRef.name)
     ) {
       return;
     }
-    const tableRef = relationFromRangeVarNode(rangeVarRecord, "table");
     if (tableRef) {
-      requires.push(tableRef);
+      requires.push(
+        options.inBody ? withMeta(tableRef, { inBody: true }) : tableRef,
+      );
     }
   },
   TypeName: (path) => {
-    const typeNameRecord = asRecord(path.node);
-    if (options.qualifiedOnly) {
-      const nameParts = extractNameParts(typeNameRecord?.names);
-      if (nameParts.length < 2) {
-        return;
-      }
-      const typeRef = objectFromNameParts("type", nameParts, undefined);
-      if (typeRef) {
-        requires.push(typeRef);
-      }
-      return;
-    }
-
-    const typeRef = typeFromTypeNameNode(typeNameRecord);
+    const typeRef = typeFromTypeNameNode(asRecord(path.node));
     if (typeRef) {
-      requires.push(typeRef);
+      requires.push(
+        options.inBody ? withMeta(typeRef, { inBody: true }) : typeRef,
+      );
     }
   },
   FuncCall: (path) => {
     const functionCallRecord = asRecord(path.node);
     const nameParts = extractNameParts(functionCallRecord?.funcname);
-    if (options.qualifiedOnly && nameParts.length < 2) {
-      return;
-    }
 
     const functionRefBase = objectFromNameParts("function", nameParts);
     if (functionRefBase) {
@@ -216,16 +252,23 @@ const createSqlDependencyVisitor = (
         functionCallRecord ?? {},
       );
       requires.push(
-        createObjectRefFromAst(
-          "function",
-          functionRefBase.name,
-          functionRefBase.schema,
-          functionSignature,
+        withMeta(
+          createObjectRefFromAst(
+            "function",
+            functionRefBase.name,
+            functionRefBase.schema,
+            functionSignature,
+          ),
+          {
+            unqualified: metaOf(functionRefBase).unqualified,
+            inBody: options.inBody,
+            call: callShape(functionCallRecord ?? {}),
+          },
         ),
       );
     }
 
-    if (options.qualifiedOnly) {
+    if (options.inBody) {
       return;
     }
 
@@ -246,8 +289,12 @@ const createSqlDependencyVisitor = (
       return;
     }
 
+    // splitQualifiedName already applied identifier folding; folding again
+    // would lowercase a quoted name.
     const { schema, name } = splitQualifiedName(constValue, "raw");
-    requires.push(createObjectRef("sequence", name, schema ?? DEFAULT_SCHEMA));
+    requires.push(
+      createObjectRefFromAst("sequence", name, schema ?? DEFAULT_SCHEMA),
+    );
   },
 });
 
@@ -268,16 +315,17 @@ export const addExpressionDependencies = (
   requires: ObjectRef[],
 ): void => {
   addExpressionDependenciesWithOptions(expressionNode, requires, {
-    qualifiedOnly: false,
+    inBody: false,
   });
 };
 
-const addQualifiedExpressionDependencies = (
+const addBodyExpressionDependencies = (
   expressionNode: unknown,
   requires: ObjectRef[],
 ): void => {
   addExpressionDependenciesWithOptions(expressionNode, requires, {
-    qualifiedOnly: true,
+    inBody: true,
+    cteNames: collectCteNames(expressionNode),
   });
 };
 
@@ -358,7 +406,10 @@ const addHydratedPlpgsqlDependencies = (
   try {
     walkPlpgsqlAst(hydratedPlpgsqlAst, () => {}, {
       walkSqlExpressions: true,
-      sqlVisitor: createSqlDependencyVisitor(requires, { qualifiedOnly: true }),
+      sqlVisitor: createSqlDependencyVisitor(requires, {
+        inBody: true,
+        cteNames: collectCteNames(hydratedPlpgsqlAst),
+      }),
     });
   } catch {
     // Ignore traversal errors so extraction remains best-effort.
@@ -376,7 +427,7 @@ const addSqlRoutineBodyDependencies = (
   for (const parsedStatement of statements) {
     const statementAst = asRecord(parsedStatement)?.stmt;
     if (statementAst) {
-      addQualifiedExpressionDependencies(statementAst, requires);
+      addBodyExpressionDependencies(statementAst, requires);
     }
   }
 };
