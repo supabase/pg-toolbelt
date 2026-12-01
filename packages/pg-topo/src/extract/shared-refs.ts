@@ -4,7 +4,7 @@ import {
   isBuiltInTypeName,
   isSchemalessKind,
 } from "../model/object-ref.ts";
-import { type TypeKey, withMeta } from "../model/ref-meta.ts";
+import { metaOf, type TypeKey, withMeta } from "../model/ref-meta.ts";
 import type { ObjectRef } from "../model/types.ts";
 import { asRecord } from "../utils/ast.ts";
 
@@ -236,11 +236,14 @@ export const keyRefForTableColumns = (
     return null;
   }
 
-  return createObjectRefFromAst(
-    "constraint",
-    tableRef.name,
-    tableRef.schema,
-    `(${columnNames.join(",")})`,
+  return withMeta(
+    createObjectRefFromAst(
+      "constraint",
+      tableRef.name,
+      tableRef.schema,
+      `(${columnNames.join(",")})`,
+    ),
+    { unqualified: metaOf(tableRef).unqualified },
   );
 };
 
@@ -334,42 +337,48 @@ export const parseNamedObjectRef = (
 
   const objectWithArgs = asRecord(nodeRecord.ObjectWithArgs);
   if (objectWithArgs) {
-    const nameParts = extractNameParts(objectWithArgs.objname);
-    const baseRef = objectFromNameParts(kind, nameParts);
-    if (!baseRef) {
-      return null;
-    }
-
-    const args = Array.isArray(objectWithArgs.objargs)
-      ? objectWithArgs.objargs
-      : [];
-    if (args.length === 0) {
-      return baseRef;
-    }
-
-    const signatureParts = args.map((argNode) => {
-      const typeRef = typeFromTypeNameNode(argNode);
-      if (!typeRef) {
-        return "unknown";
-      }
-      return typeRef.schema
-        ? `${typeRef.schema}.${typeRef.name}`
-        : typeRef.name;
-    });
-
-    return withMeta(
-      createObjectRefFromAst(
-        kind,
-        baseRef.name,
-        baseRef.schema,
-        `(${signatureParts.join(",")})`,
-      ),
-      {
-        unqualified: nameParts.length === 1,
-        argTypes: args.map(typeKeyFromTypeNameNode),
-      },
-    );
+    return routineFromObjectWithArgs(objectWithArgs, kind);
   }
 
   return null;
+};
+
+/** `f(int, text)` in GRANT / COMMENT / ALTER / DROP: a routine identity. */
+export const routineFromObjectWithArgs = (
+  objectWithArgs: Record<string, unknown>,
+  kind: ObjectRef["kind"],
+): ObjectRef | null => {
+  const nameParts = extractNameParts(objectWithArgs.objname);
+  const baseRef = objectFromNameParts(kind, nameParts);
+  if (!baseRef) {
+    return null;
+  }
+  if (objectWithArgs.args_unspecified === true) {
+    return baseRef;
+  }
+  const typeNames = (
+    Array.isArray(objectWithArgs.objargs) ? objectWithArgs.objargs : []
+  ).map((argNode) => asRecord(argNode)?.TypeName);
+  const signatureParts = typeNames.map((typeName) => {
+    const typeRef = typeFromTypeNameNode(typeName);
+    if (!typeRef) {
+      return "unknown";
+    }
+    const name = typeRef.schema
+      ? `${typeRef.schema}.${typeRef.name}`
+      : typeRef.name;
+    return `${name}${arraySuffixFromTypeNameNode(typeName)}`;
+  });
+  return withMeta(
+    createObjectRefFromAst(
+      kind,
+      baseRef.name,
+      baseRef.schema,
+      `(${signatureParts.join(",")})`,
+    ),
+    {
+      unqualified: metaOf(baseRef).unqualified,
+      argTypes: typeNames.map(typeKeyFromTypeNameNode),
+    },
+  );
 };

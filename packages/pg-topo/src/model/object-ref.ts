@@ -1,7 +1,15 @@
 import { splitTopLevel } from "../utils/split-top-level.ts";
+import { metaOf } from "./ref-meta.ts";
 import type { ObjectKind, ObjectRef } from "./types.ts";
 
 const BUILTIN_TYPES = new Set([
+  // CREATE TABLE pseudo-types for an integer column with a sequence default.
+  "serial",
+  "serial2",
+  "serial4",
+  "serial8",
+  "smallserial",
+  "bigserial",
   "any",
   "anyarray",
   "anyelement",
@@ -249,8 +257,10 @@ export const dedupeObjectRefs = (refs: ObjectRef[]): ObjectRef[] => {
 
 // Case-sensitive: AST identifiers are already folded unless quoted, and a
 // quoted "Text" is a different type from text.
+// `_t` is the array type of `t`.
 export const isBuiltInTypeName = (name: string): boolean =>
-  BUILTIN_TYPES.has(name);
+  BUILTIN_TYPES.has(name) ||
+  (name.startsWith("_") && BUILTIN_TYPES.has(name.slice(1)));
 
 export const isBuiltInObjectRef = (ref: ObjectRef): boolean => {
   const schemaLower = ref.schema?.toLowerCase();
@@ -268,7 +278,11 @@ export const isBuiltInObjectRef = (ref: ObjectRef): boolean => {
     return true;
   }
 
-  if (ref.kind === "type" && isBuiltInTypeName(nameLower)) {
+  if (
+    ref.kind === "type" &&
+    (ref.schema === undefined || metaOf(ref).unqualified === true) &&
+    isBuiltInTypeName(ref.name)
+  ) {
     return true;
   }
 

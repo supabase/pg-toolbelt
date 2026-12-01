@@ -5,6 +5,8 @@ import {
   objectRefKey,
 } from "../model/object-ref.ts";
 import {
+  type CallShape,
+  literalAgreement,
   metaOf,
   type Params,
   paramsFromSignature,
@@ -19,7 +21,6 @@ import type {
   ObjectRef,
   StatementNode,
 } from "../model/types.ts";
-import { compareStatementIndices } from "./topo-sort.ts";
 
 export type EdgeMetadata = {
   reason: GraphEdgeReason;
@@ -140,86 +141,175 @@ class SymbolTable {
   }
 
   namedLike(ref: ObjectRef): Declaration[] {
-    return (this.byName.get(ref.name) ?? []).filter(
-      (decl) =>
-        isKindCompatible(ref.kind, decl.ref.kind) &&
-        schemaMatches(ref, decl.ref),
+    return inSearchOrder(
+      ref,
+      (this.byName.get(ref.name) ?? []).filter((decl) =>
+        isKindCompatible(ref.kind, decl.ref.kind),
+      ),
+      (decl) => decl.ref.schema,
     );
+  }
+
+  keyProviders(ref: ObjectRef): Declaration[] {
+    for (const schema of searchSchemas(ref)) {
+      const providers = this.keys.get(objectRefKey({ ...ref, schema }));
+      if (providers) {
+        return providers;
+      }
+    }
+    return [];
   }
 }
 
-const schemaMatches = (wanted: ObjectRef, declared: ObjectRef): boolean => {
-  if (isSchemalessKind(wanted.kind)) {
-    return true;
-  }
-  if (wanted.schema === undefined || wanted.schema === "") {
-    return true;
-  }
-  return declared.schema === wanted.schema;
+/** The schemas an unqualified name is looked up in, first match wins. */
+const searchSchemas = (ref: ObjectRef): (string | undefined)[] => {
+  const searchPath = metaOf(ref).searchPath;
+  return searchPath ? [...searchPath, ref.schema] : [ref.schema];
 };
 
-/** Arity, then explicit types. Calls narrow by casts but never to nothing. */
-const routineCandidates = (
+const inSearchOrder = <T>(
   wanted: ObjectRef,
-  candidates: ObjectRef[],
-): ObjectRef[] => {
+  items: T[],
+  schemaOf: (item: T) => string | undefined,
+): T[] => {
+  if (
+    isSchemalessKind(wanted.kind) ||
+    wanted.schema === undefined ||
+    wanted.schema === ""
+  ) {
+    return items;
+  }
+  for (const schema of searchSchemas(wanted)) {
+    const found = items.filter((item) => schemaOf(item) === schema);
+    if (found.length > 0) {
+      return found;
+    }
+  }
+  return [];
+};
+
+/**
+ * Which of a routine reference's candidates it reaches. `firm` means one
+ * candidate and nothing else plausible (an edge that may close a cycle);
+ * otherwise the edges are bound after every firm one and never close a
+ * cycle. `shadowed`: an unqualified call that no candidate can take, which
+ * leaves the pg_catalog function of that name.
+ */
+type Selection = { best: Declaration[]; firm: boolean; shadowed: boolean };
+
+/** An identity (GRANT, COMMENT, annotation) names the exact parameter types. */
+const identityMatches = (
+  wantedTypes: (TypeKey | null)[],
+  params: Params | undefined,
+): boolean =>
+  params === undefined ||
+  [params.types, params.inputTypes].some(
+    (types) =>
+      types !== undefined &&
+      types.length === wantedTypes.length &&
+      wantedTypes.every((type, position) =>
+        typeKeysMatch(type, types[position] ?? null),
+      ),
+  );
+
+/**
+ * A call: arity filters, an explicit cast filters when some candidate takes
+ * it (it may also reach another type by an implicit cast), and literals only
+ * rank. A candidate a literal cannot reach ranks last.
+ */
+const selectForCall = (
+  wanted: ObjectRef,
+  call: CallShape,
+  candidates: Declaration[],
+): Selection => {
+  const { argc, castTypes, literalTypes, named, variadic } = call;
+  const typeAt = (params: Params, position: number): TypeKey | null =>
+    variadic && position === argc - 1
+      ? (params.types[position] ?? null)
+      : paramTypeAt(params, position);
+  const byArity = candidates.filter((decl) => {
+    const params = paramsOf(decl.ref);
+    return (
+      !params || (argc <= params.maxArgs && (named || argc >= params.minArgs))
+    );
+  });
+  const byCast = byArity.filter((decl) => {
+    const params = paramsOf(decl.ref);
+    return (
+      !params ||
+      castTypes.every((type, position) =>
+        typeKeysMatch(type, typeAt(params, position)),
+      )
+    );
+  });
+  const castConfirmed =
+    byCast.length > 0 && castTypes.some((type) => type !== null);
+  const ranked = (byCast.length > 0 ? byCast : byArity).map((decl) => {
+    const params = paramsOf(decl.ref);
+    let score = 0;
+    let exact = castConfirmed;
+    let unreachable = false;
+    literalTypes.forEach((literal, position) => {
+      const agreement = params
+        ? literalAgreement(literal, typeAt(params, position))
+        : 0;
+      if (agreement < 0) {
+        unreachable = true;
+      } else {
+        score += agreement;
+        exact ||= agreement === 2;
+      }
+    });
+    return { decl, score, exact, unreachable };
+  });
+  ranked.sort(
+    (left, right) =>
+      Number(left.unreachable) - Number(right.unreachable) ||
+      right.score - left.score,
+  );
+  const top = ranked[0];
+  if (!top) {
+    return { best: [], firm: false, shadowed: false };
+  }
+  const unqualified = metaOf(wanted).unqualified === true;
+  if (top.unreachable && unqualified) {
+    return { best: [], firm: false, shadowed: true };
+  }
+  const best = ranked.filter(
+    (entry) =>
+      entry.unreachable === top.unreachable && entry.score === top.score,
+  );
+  // pg_catalog is searched first: an unqualified call is only certainly
+  // local when a typed argument fits the local candidate exactly.
+  return {
+    best: best.map((entry) => entry.decl),
+    firm: best.length === 1 && !top.unreachable && (!unqualified || top.exact),
+    shadowed: false,
+  };
+};
+
+const selectRoutines = (
+  wanted: ObjectRef,
+  candidates: Declaration[],
+): Selection => {
   const meta = metaOf(wanted);
   if (meta.call) {
-    const { argc, castTypes, named, variadic } = meta.call;
-    const byArity = candidates.filter((candidate) => {
-      const params = paramsOf(candidate);
-      if (!params) {
-        return true;
-      }
-      return argc <= params.maxArgs && (named || argc >= params.minArgs);
-    });
-    const byCast = byArity.filter((candidate) => {
-      const params = paramsOf(candidate);
-      if (!params) {
-        return true;
-      }
-      return castTypes.every((type, position) =>
-        typeKeysMatch(
-          type,
-          variadic && position === argc - 1
-            ? (params.types[position] ?? null)
-            : paramTypeAt(params, position),
-        ),
-      );
-    });
-    return byCast.length > 0 ? byCast : byArity;
+    return selectForCall(wanted, meta.call, candidates);
   }
-
   const wantedTypes =
     meta.argTypes ?? parseSignatureTypes(wanted.signature)?.types;
-  if (!wantedTypes) {
-    return candidates;
-  }
-  return candidates.filter((candidate) => {
-    const params = paramsOf(candidate);
-    if (!params) {
-      return true;
-    }
-    if (
-      wantedTypes.length > params.maxArgs ||
-      wantedTypes.length < Math.min(params.minArgs, params.types.length)
-    ) {
-      return false;
-    }
-    return wantedTypes.every((type, position) => {
-      const declared = params.types[position] ?? null;
-      return (
-        typeKeysMatch(type, declared) ||
-        typeKeysMatch(type, paramTypeAt(params, position))
-      );
-    });
-  });
+  const best = wantedTypes
+    ? candidates.filter((decl) =>
+        identityMatches(wantedTypes, paramsOf(decl.ref)),
+      )
+    : candidates;
+  return { best, firm: true, shadowed: false };
 };
 
-const matchingDeclarations = (
+const select = (
   table: SymbolTable,
   wanted: ObjectRef,
-): Declaration[] => {
+): Selection & { named: boolean } => {
   let named = table.namedLike(wanted);
   // `_t` is the array type PostgreSQL creates beside every type `t`.
   if (
@@ -229,50 +319,55 @@ const matchingDeclarations = (
   ) {
     named = table.namedLike({ ...wanted, name: wanted.name.slice(1) });
   }
-  if (ROUTINE_KINDS.has(wanted.kind)) {
-    const kept = new Set(
-      routineCandidates(
-        wanted,
-        named.map((decl) => decl.ref),
-      ),
-    );
-    named = named.filter((decl) => kept.has(decl.ref));
-  }
+  const selection = ROUTINE_KINDS.has(wanted.kind)
+    ? selectRoutines(wanted, named)
+    : { best: named, firm: true, shadowed: false };
   // A guessed implicit name (`t_id_seq`) only counts when nothing explicit does.
-  const explicit = named.filter((decl) => !metaOf(decl.ref).implicit);
-  return explicit.length > 0 ? explicit : named;
+  const explicit = selection.best.filter((decl) => !metaOf(decl.ref).implicit);
+  return {
+    ...selection,
+    best: explicit.length > 0 ? explicit : selection.best,
+    named: named.length > 0,
+  };
 };
 
 const externalSatisfies = (table: SymbolTable, wanted: ObjectRef): boolean => {
-  const candidates = (table.externalByName.get(wanted.name) ?? []).filter(
-    (provider) =>
-      isKindCompatible(wanted.kind, provider.kind) &&
-      schemaMatches(wanted, provider),
-  );
+  const candidates = inSearchOrder(
+    wanted,
+    (table.externalByName.get(wanted.name) ?? []).filter((provider) =>
+      isKindCompatible(wanted.kind, provider.kind),
+    ),
+    (provider) => provider.schema,
+  ).map((ref) => ({ ref, index: -1 }));
   if (!ROUTINE_KINDS.has(wanted.kind)) {
     return candidates.length > 0;
   }
-  return routineCandidates(wanted, candidates).length > 0;
+  const selection = selectRoutines(wanted, candidates);
+  return selection.best.length > 0 || selection.shadowed;
 };
 
-const isBuiltin = (wanted: ObjectRef): boolean => {
-  if (isBuiltInObjectRef(wanted)) {
-    return true;
-  }
-  // An unqualified call that no local or external routine answers to is a
-  // pg_catalog function: there is no table of those to check against.
-  const meta = metaOf(wanted);
-  return (
-    wanted.kind === "function" &&
-    meta.call !== undefined &&
-    meta.unqualified === true
-  );
-};
+// pg_catalog is searched first and there is no list of its routines or
+// collations here: an unqualified one that nothing local or external is
+// named like is taken to be a pg_catalog one.
+const CATALOG_SEARCHED_KINDS = new Set<ObjectRef["kind"]>([
+  "function",
+  "procedure",
+  "aggregate",
+  "collation",
+]);
 
-type PendingAmbiguous = {
+const isBuiltin = (wanted: ObjectRef, namedLocally: boolean): boolean =>
+  isBuiltInObjectRef(wanted) ||
+  (!namedLocally &&
+    metaOf(wanted).unqualified === true &&
+    CATALOG_SEARCHED_KINDS.has(wanted.kind));
+
+type PendingBinding = {
   consumerIndex: number;
   ref: ObjectRef;
   producers: number[];
+  /** A foreign key needs one of its key providers; an overload set, all. */
+  pickOne: boolean;
 };
 
 export const buildGraph = (
@@ -291,10 +386,14 @@ export const buildGraph = (
   const references =
     binding?.references ?? nodes.map((node) => node?.requires ?? []);
   const table = new SymbolTable(declarations, externalProviders ?? []);
+  // Ties are broken by statement text, never by input position.
+  const bySql = (left: number, right: number): number =>
+    (nodes[left]?.sql ?? "").localeCompare(nodes[right]?.sql ?? "") ||
+    left - right;
 
   reportDuplicateDeclarations(nodes, declarations, diagnostics);
 
-  const pending: PendingAmbiguous[] = [];
+  const pending: PendingBinding[] = [];
 
   for (
     let consumerIndex = 0;
@@ -308,40 +407,65 @@ export const buildGraph = (
     for (const ref of references[consumerIndex] ?? []) {
       const requiredKey = objectRefKey(ref);
       const meta = metaOf(ref);
+      let namedLocally = false;
 
       if (ref.kind === "constraint") {
-        const providers = [
-          ...new Set((table.keys.get(requiredKey) ?? []).map((d) => d.index)),
-        ];
-        if (providers.includes(consumerIndex)) {
+        const providers = table.keyProviders(ref);
+        if (providers.some((decl) => decl.index === consumerIndex)) {
           continue;
         }
         if (providers.length > 0) {
-          // Any one unique key on the columns lets the FK be created.
-          const [first] = [...providers].sort((left, right) =>
-            compareStatementIndices(left, right, nodes),
+          // PostgreSQL needs a non-deferrable unique key; any one will do,
+          // a primary key first.
+          const eligible = providers.filter(
+            (decl) => !metaOf(decl.ref).deferrable,
           );
-          addEdge(graphState, first as number, consumerIndex, {
-            reason:
-              providers.length > 1 ? "requires_constraint_key" : "requires",
-            objectRef: ref,
-          });
+          const ranked = [
+            ...new Set(
+              (eligible.length > 0 ? eligible : providers)
+                .sort(
+                  (left, right) =>
+                    Number(Boolean(metaOf(right.ref).primaryKey)) -
+                      Number(Boolean(metaOf(left.ref).primaryKey)) ||
+                    bySql(left.index, right.index),
+                )
+                .map((decl) => decl.index),
+            ),
+          ];
+          if (ranked.length === 1) {
+            addEdge(graphState, ranked[0] as number, consumerIndex, {
+              reason:
+                providers.length > 1 ? "requires_constraint_key" : "requires",
+              objectRef: ref,
+            });
+          } else {
+            pending.push({
+              consumerIndex,
+              ref,
+              producers: ranked,
+              pickOne: true,
+            });
+          }
           continue;
         }
       } else {
-        const matches = matchingDeclarations(table, ref);
+        const selection = select(table, ref);
+        namedLocally = selection.named;
+        const matches = selection.best;
         const producers = [...new Set(matches.map((decl) => decl.index))];
 
-        // (1) the statement's own declarations: self-reference.
+        // The statement's own declarations: self-reference.
         if (producers.includes(consumerIndex)) {
+          continue;
+        }
+        if (selection.shadowed) {
           continue;
         }
         // Unqualified names in routine bodies bind only to local objects.
         if (meta.inBody && meta.unqualified && producers.length === 0) {
           continue;
         }
-        // (2) local declarations.
-        if (producers.length === 1) {
+        if (producers.length === 1 && selection.firm) {
           const [producer] = producers as [number];
           const exact = matches.some(
             (decl) => objectRefKey(decl.ref) === requiredKey,
@@ -352,7 +476,7 @@ export const buildGraph = (
           });
           continue;
         }
-        if (producers.length > 1) {
+        if (producers.length > 0) {
           const identities = new Set(
             matches.map((decl) => declarationIdentity(decl.ref)),
           );
@@ -378,20 +502,22 @@ export const buildGraph = (
             });
             continue;
           }
-          pending.push({ consumerIndex, ref, producers });
+          pending.push({
+            consumerIndex,
+            ref,
+            producers: producers.sort(bySql),
+            pickOne: false,
+          });
           continue;
         }
       }
 
-      // (3) external providers.
       if (externalSatisfies(table, ref)) {
         continue;
       }
-      // (4) builtins.
-      if (isBuiltin(ref)) {
+      if (isBuiltin(ref, namedLocally)) {
         continue;
       }
-      // (5) unresolved.
       const similar = [
         ...new Set(
           (table.byName.get(ref.name) ?? [])
@@ -416,10 +542,26 @@ export const buildGraph = (
     }
   }
 
-  // Several candidates (overloads, IF NOT EXISTS copies) are bound after every
-  // definite edge exists, and an edge that would close a cycle is skipped.
-  for (const { consumerIndex, ref, producers } of pending) {
+  // Bound after every firm edge exists, in an order that does not depend on
+  // input position; an edge that would close a cycle is skipped.
+  pending.sort(
+    (left, right) =>
+      bySql(left.consumerIndex, right.consumerIndex) ||
+      objectRefKey(left.ref).localeCompare(objectRefKey(right.ref)),
+  );
+  for (const { consumerIndex, ref, producers, pickOne } of pending) {
     const consumer = nodes[consumerIndex] as StatementNode;
+    if (pickOne) {
+      const producer =
+        producers.find(
+          (index) => !hasPathTo(graphState.edges, consumerIndex, index),
+        ) ?? (producers[0] as number);
+      addEdge(graphState, producer, consumerIndex, {
+        reason: "requires_constraint_key",
+        objectRef: ref,
+      });
+      continue;
+    }
     for (const producerIndex of producers) {
       if (hasPathTo(graphState.edges, consumerIndex, producerIndex)) {
         const producerNode = nodes[producerIndex];

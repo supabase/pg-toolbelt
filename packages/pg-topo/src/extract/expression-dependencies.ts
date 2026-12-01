@@ -7,10 +7,15 @@ import {
   DEFAULT_SCHEMA,
   splitQualifiedName,
 } from "../model/object-ref.ts";
-import { type CallShape, metaOf, withMeta } from "../model/ref-meta.ts";
+import {
+  type CallShape,
+  metaOf,
+  type TypeKey,
+  withMeta,
+} from "../model/ref-meta.ts";
 import type { ObjectRef } from "../model/types.ts";
 import { asRecord } from "../utils/ast.ts";
-import { type AstVisit, walkAst } from "./ast-walk.ts";
+import { type AstVisit, type AstVisitor, walkAst } from "./ast-walk.ts";
 import {
   arraySuffixFromTypeNameNode,
   dependencyFromTypeNameNode,
@@ -20,14 +25,10 @@ import {
   objectKindFromObjType,
   relationFromRangeVarNode,
   roleNameFromRoleSpec,
+  routineFromObjectWithArgs,
   typeFromTypeNameNode,
   typeKeyFromTypeNameNode,
 } from "./shared-refs.ts";
-
-type ExpressionDependencyOptions = {
-  /** Harvesting a routine body: unqualified names bind only locally. */
-  inBody: boolean;
-};
 
 const signaturePartFromTypeRef = (typeRef: ObjectRef): string =>
   typeRef.schema ? `${typeRef.schema}.${typeRef.name}` : typeRef.name;
@@ -168,22 +169,53 @@ const inferFunctionCallSignature = (
   return `(${signatureParts.join(",")})`;
 };
 
+const LITERAL_TYPE_KEYS: Record<string, TypeKey> = {
+  int4: { schema: "pg_catalog", name: "int4", array: false },
+  numeric: { schema: "pg_catalog", name: "numeric", array: false },
+  bool: { schema: "pg_catalog", name: "bool", array: false },
+};
+
 const callShape = (functionCallNode: Record<string, unknown>): CallShape => {
   const args = Array.isArray(functionCallNode.args)
     ? functionCallNode.args
     : [];
+  // `agg(direct) WITHIN GROUP (ORDER BY ...)` passes the ordered ones too.
+  const orderedArgs =
+    functionCallNode.agg_within_group === true &&
+    Array.isArray(functionCallNode.agg_order)
+      ? functionCallNode.agg_order
+      : [];
   let named = false;
-  const castTypes = args.map((argNode) => {
+  const castTypes: (TypeKey | null)[] = [];
+  const literalTypes: (TypeKey | null)[] = [];
+  for (const argNode of args) {
     if (asRecord(asRecord(argNode)?.NamedArgExpr)) {
       named = true;
-      return null;
+      castTypes.push(null);
+      literalTypes.push(null);
+      continue;
     }
     const typeCastNode = typeCastNodeFromExpression(argNode);
-    return typeCastNode ? typeKeyFromTypeNameNode(typeCastNode.typeName) : null;
-  });
+    castTypes.push(
+      typeCastNode ? typeKeyFromTypeNameNode(typeCastNode.typeName) : null,
+    );
+    const constNode = typeCastNode
+      ? undefined
+      : asRecord(asRecord(argNode)?.A_Const);
+    literalTypes.push(
+      constNode
+        ? (LITERAL_TYPE_KEYS[inferConstSignaturePart(constNode)] ?? null)
+        : null,
+    );
+  }
+  for (const _ of orderedArgs) {
+    castTypes.push(null);
+    literalTypes.push(null);
+  }
   return {
-    argc: args.length,
+    argc: castTypes.length,
     castTypes,
+    literalTypes,
     named,
     variadic: functionCallNode.func_variadic === true,
   };
@@ -195,6 +227,10 @@ const SKIPPED_STATEMENTS = new Set([
   // DROP may name objects outside the input set.
   "DropStmt",
 ]);
+// The one switch for top-level data statements: INSERT / DELETE / MERGE
+// targets are harvested like any other reference. UPDATE always was.
+const HARVEST_DATA_STATEMENTS = true;
+const DATA_STATEMENTS = new Set(["InsertStmt", "DeleteStmt", "MergeStmt"]);
 const SKIPPED_FIELDS = new Set([
   // Extracted per element with the new schema as default.
   "CreateSchemaStmt.schemaElts",
@@ -204,6 +240,16 @@ const BODY_FIELDS = new Set([
   "CreateFunctionStmt.sql_body",
   "FunctionParameter.defexpr",
 ]);
+const BODY_FIELD_PARENTS = new Set(
+  [...BODY_FIELDS].map((field) => field.split(".")[0]),
+);
+const DML_STATEMENTS = new Set([
+  "InsertStmt",
+  "UpdateStmt",
+  "DeleteStmt",
+  "MergeStmt",
+]);
+const WITH_STATEMENTS = new Set(["SelectStmt", ...DML_STATEMENTS]);
 // An objtype-carrying statement names its target object in these fields.
 const TARGET_FIELDS = new Set(["relation", "object", "objects", "func"]);
 const OBJTYPE_FIELDS = ["objtype", "objectType", "renameType", "removeType"];
@@ -236,6 +282,8 @@ const DEF_ELEM_ARG_KINDS: Record<string, ObjectRef["kind"]> = {
   canonical: "function",
   subtype_diff: "function",
   collation: "collation",
+  // collation
+  from: "collation",
   // base type
   like: "type",
   element: "type",
@@ -261,30 +309,148 @@ const DEF_ELEM_ARG_KINDS: Record<string, ObjectRef["kind"]> = {
   validator: "function",
 };
 
-type WalkScope = { inBody: boolean; cteNames: Set<string> };
+/**
+ * A name the enclosing SQL binds, so a reference to it is not a reference
+ * to a catalog object: a WITH query, a temporary relation a body creates, or
+ * an object the statement itself declares.
+ */
+type Binding =
+  | { kind: "cte"; name: string }
+  | { kind: "temp"; name: string }
+  | { kind: "declared"; ref: ObjectRef };
 
-const scopeOf = (
-  visit: AstVisit,
-  options: ExpressionDependencyOptions,
-): WalkScope => {
-  let inBody = options.inBody;
-  const cteNames = new Set<string>();
-  for (let current: AstVisit | undefined = visit; current; ) {
-    const parent: AstVisit | undefined = current.parent;
-    if (parent && BODY_FIELDS.has(`${parent.tag}.${current.field}`)) {
-      inBody = true;
-    }
-    const ctes = asRecord(current.node.withClause)?.ctes;
-    for (const cte of Array.isArray(ctes) ? ctes : []) {
-      const name = asRecord(asRecord(cte)?.CommonTableExpr)?.ctename;
-      if (typeof name === "string") {
-        cteNames.add(name);
-      }
-    }
-    current = parent;
-  }
-  return { inBody, cteNames };
+/** Lexical scope of one harvest walk. */
+type Scope = {
+  bindings: readonly Binding[];
+  /** Inside a routine body or DO: unqualified names bind only locally. */
+  inBody: boolean;
+  /** Schemas an unqualified name is looked up in before the default one. */
+  searchPath?: readonly string[];
 };
+
+const extendScope = (scope: Scope, bindings: Binding[]): Scope =>
+  bindings.length === 0
+    ? scope
+    : { ...scope, bindings: [...bindings, ...scope.bindings] };
+
+// Relations, types and their row types share one namespace (pg_class and
+// pg_type); routines, collations and the rest each have their own.
+const CLASS_KINDS = new Set<ObjectRef["kind"]>([
+  "table",
+  "view",
+  "materialized_view",
+  "sequence",
+  "index",
+  "type",
+  "domain",
+]);
+const namespaceOf = (kind: ObjectRef["kind"]): string =>
+  CLASS_KINDS.has(kind) ? "class" : kind;
+const RELATION_KINDS = new Set<ObjectRef["kind"]>([
+  "table",
+  "view",
+  "materialized_view",
+  "sequence",
+]);
+const ROUTINE_KINDS = new Set<ObjectRef["kind"]>([
+  "function",
+  "procedure",
+  "aggregate",
+]);
+
+/**
+ * Whether the scope binds the reference. A WITH query only binds an
+ * unqualified relation name where it is visible (`cteVisible`), never a
+ * data-modifying statement's target. Routines are never bound here: the
+ * resolver picks among overloads, including the statement's own.
+ */
+export const isBound = (
+  scope: Scope,
+  ref: ObjectRef,
+  cteVisible: boolean,
+): boolean => {
+  const unqualified = metaOf(ref).unqualified === true;
+  return scope.bindings.some((binding) => {
+    if (binding.kind === "declared") {
+      const declared = binding.ref;
+      if (
+        ROUTINE_KINDS.has(declared.kind) ||
+        namespaceOf(declared.kind) !== namespaceOf(ref.kind) ||
+        declared.name !== ref.name
+      ) {
+        return false;
+      }
+      return unqualified
+        ? [...(scope.searchPath ?? []), DEFAULT_SCHEMA].includes(
+            declared.schema ?? DEFAULT_SCHEMA,
+          )
+        : declared.schema === ref.schema;
+    }
+    if (!RELATION_KINDS.has(ref.kind) || binding.name !== ref.name) {
+      return false;
+    }
+    if (binding.kind === "cte") {
+      return cteVisible && unqualified;
+    }
+    return unqualified || ref.schema === "pg_temp";
+  });
+};
+
+/** The scope of a top-level statement: its own declarations are bound. */
+export const statementScope = (
+  declarations: ObjectRef[],
+  searchPath?: readonly string[],
+): Scope => ({
+  bindings: declarations.map((ref) => ({ kind: "declared", ref })),
+  inBody: false,
+  ...(searchPath ? { searchPath } : {}),
+});
+
+const TEMP_TARGETS: Record<
+  string,
+  (statement: Record<string, unknown>) => unknown
+> = {
+  CreateStmt: (statement) => statement.relation,
+  CreateTableAsStmt: (statement) => asRecord(statement.into)?.rel,
+  ViewStmt: (statement) => statement.view,
+  CreateSeqStmt: (statement) => statement.sequence,
+};
+
+/** The relation a `CREATE TEMP ...` statement creates. */
+export const tempRelationName = (statementAst: unknown): string | undefined => {
+  const root = asRecord(statementAst);
+  const [tag] = Object.keys(root ?? {});
+  const statement = tag ? asRecord(root?.[tag]) : undefined;
+  const target =
+    tag && statement ? asRecord(TEMP_TARGETS[tag]?.(statement)) : undefined;
+  return target?.relpersistence === "t" && typeof target.relname === "string"
+    ? target.relname
+    : undefined;
+};
+
+/**
+ * The scope of a routine or DO body: a temporary relation it creates is
+ * body-local everywhere in the body (loops can reach it before its CREATE).
+ */
+export const bodyScope = (
+  statements: unknown[],
+  declarations: ObjectRef[],
+): Scope => ({
+  bindings: [
+    ...statements
+      .map(tempRelationName)
+      .filter((name): name is string => name !== undefined)
+      .map((name): Binding => ({ kind: "temp", name })),
+    ...statementScope(declarations).bindings,
+  ],
+  inBody: true,
+});
+
+const cteBindings = (withClause: Record<string, unknown>): Binding[] =>
+  (Array.isArray(withClause.ctes) ? withClause.ctes : [])
+    .map((cte) => asRecord(asRecord(cte)?.CommonTableExpr)?.ctename)
+    .filter((name): name is string => typeof name === "string")
+    .map((name) => ({ kind: "cte", name }));
 
 const objtypeKind = (
   statementNode: Record<string, unknown> | undefined,
@@ -298,12 +464,14 @@ const objtypeKind = (
   return undefined;
 };
 
-const targetKind = (visit: AstVisit): ObjectRef["kind"] | null | undefined =>
+const targetKind = (
+  visit: AstVisit<Scope>,
+): ObjectRef["kind"] | null | undefined =>
   visit.field && TARGET_FIELDS.has(visit.field)
     ? objtypeKind(visit.parent?.node)
     : undefined;
 
-const rangeVarKind = (visit: AstVisit): ObjectRef["kind"] => {
+const rangeVarKind = (visit: AstVisit<Scope>): ObjectRef["kind"] => {
   if (visit.field === "sequence") {
     return "sequence";
   }
@@ -316,7 +484,7 @@ const rangeVarKind = (visit: AstVisit): ObjectRef["kind"] => {
 };
 
 const defElemArgKind = (
-  visit: AstVisit,
+  visit: AstVisit<Scope>,
 ): ObjectRef["kind"] | null | undefined => {
   if (visit.parent?.tag !== "DefElem" || visit.field !== "arg") {
     return undefined;
@@ -326,17 +494,6 @@ const defElemArgKind = (
     ? (DEF_ELEM_ARG_KINDS[defname.toLowerCase()] ?? null)
     : null;
 };
-
-const signatureFromTypeNames = (typeNames: unknown): string =>
-  `(${(Array.isArray(typeNames) ? typeNames : [])
-    .map((typeNameNode) => {
-      const typeNameRecord = asRecord(asRecord(typeNameNode)?.TypeName);
-      const typeRef = typeFromTypeNameNode(typeNameRecord);
-      return typeRef
-        ? `${signaturePartFromTypeRef(typeRef)}${arraySuffixFromTypeNameNode(typeNameRecord)}`
-        : "unknown";
-    })
-    .join(",")})`;
 
 const sequenceFromNextvalCall = (
   functionCallRecord: Record<string, unknown> | undefined,
@@ -364,40 +521,63 @@ const sequenceFromNextvalCall = (
 };
 
 const harvestReference = (
-  visit: AstVisit,
+  visit: AstVisit<Scope>,
   sink: ObjectRef[],
-  options: ExpressionDependencyOptions,
-): boolean | void => {
-  const requires = {
-    push: (ref: ObjectRef) =>
-      sink.push(
-        scopeOf(visit, options).inBody ? withMeta(ref, { inBody: true }) : ref,
-      ),
-  };
-  if (!visit.parent && SKIPPED_STATEMENTS.has(visit.tag)) {
+): ReturnType<AstVisitor<Scope>> => {
+  const { tag, node, parent, field, context: scope } = visit;
+  if (!parent && SKIPPED_STATEMENTS.has(tag)) {
     return false;
   }
   if (
-    visit.parent &&
-    SKIPPED_FIELDS.has(`${visit.parent.tag}.${visit.field}`)
+    !parent &&
+    !scope.inBody &&
+    !HARVEST_DATA_STATEMENTS &&
+    DATA_STATEMENTS.has(tag)
   ) {
     return false;
   }
+  if (parent && SKIPPED_FIELDS.has(`${parent.tag}.${field}`)) {
+    return false;
+  }
 
-  const node = visit.node;
-  switch (visit.tag) {
+  // Scope changes: a WITH list is visible to the statement that owns it, and
+  // a non-recursive WITH query sees only the queries listed before it.
+  const withClause = WITH_STATEMENTS.has(tag)
+    ? asRecord(node.withClause)
+    : undefined;
+  if (withClause) {
+    const inner = extendScope(scope, cteBindings(withClause));
+    return (childField) => (childField === "withClause" ? scope : inner);
+  }
+  if (tag === "WithClause") {
+    const bindings = cteBindings(node);
+    const recursive = node.recursive === true;
+    return (childField, index) =>
+      childField === "ctes" && index !== undefined
+        ? extendScope(scope, recursive ? bindings : bindings.slice(0, index))
+        : scope;
+  }
+  if (BODY_FIELD_PARENTS.has(tag)) {
+    return (childField) =>
+      BODY_FIELDS.has(`${tag}.${childField}`)
+        ? { ...scope, inBody: true }
+        : scope;
+  }
+
+  const push = (ref: ObjectRef, cteVisible = false) => {
+    if (!isBound(scope, ref, cteVisible)) {
+      sink.push(scope.inBody ? withMeta(ref, { inBody: true }) : ref);
+    }
+  };
+  switch (tag) {
     case "RangeVar": {
-      if (typeof node.schemaname !== "string") {
-        if (
-          typeof node.relname === "string" &&
-          scopeOf(visit, options).cteNames.has(node.relname)
-        ) {
-          return;
-        }
-      }
       const relationRef = relationFromRangeVarNode(node, rangeVarKind(visit));
+      const dmlTarget =
+        parent !== undefined &&
+        DML_STATEMENTS.has(parent.tag) &&
+        field === "relation";
       if (relationRef) {
-        requires.push(relationRef);
+        push(relationRef, !dmlTarget);
       }
       return;
     }
@@ -412,7 +592,7 @@ const harvestReference = (
           ? objectFromNameParts(argKind, nameParts)
           : dependencyFromTypeNameNode(node);
       if (ref) {
-        requires.push(ref);
+        push(ref);
       }
       return;
     }
@@ -420,7 +600,7 @@ const harvestReference = (
       const nameParts = extractNameParts(node.funcname);
       const functionRefBase = objectFromNameParts("function", nameParts);
       if (functionRefBase) {
-        requires.push(
+        push(
           withMeta(
             createObjectRefFromAst(
               "function",
@@ -438,7 +618,7 @@ const harvestReference = (
       if (nameParts.at(-1) === "nextval") {
         const sequenceRef = sequenceFromNextvalCall(node);
         if (sequenceRef) {
-          requires.push(sequenceRef);
+          push(sequenceRef);
         }
       }
       return;
@@ -446,95 +626,61 @@ const harvestReference = (
     case "RoleSpec": {
       const roleName = roleNameFromRoleSpec(node);
       if (roleName) {
-        requires.push(createObjectRefFromAst("role", roleName));
+        push(createObjectRefFromAst("role", roleName));
       }
       return;
     }
     case "CollateClause": {
-      // Unqualified collation names are almost always pg_catalog ones.
-      const nameParts = extractNameParts(node.collname);
-      if (nameParts.length >= 2) {
-        const collationRef = objectFromNameParts("collation", nameParts);
-        if (collationRef) {
-          requires.push(collationRef);
-        }
+      const collationRef = objectFromNameParts(
+        "collation",
+        extractNameParts(node.collname),
+      );
+      if (collationRef) {
+        push(collationRef);
       }
       return;
     }
     case "ObjectWithArgs": {
       const kind = targetKind(visit) ?? "function";
-      const nameParts = extractNameParts(node.objname);
-      const name = nameParts.at(-1) ?? "";
-      if (
-        (kind !== "function" && kind !== "procedure" && kind !== "aggregate") ||
-        !/^[\p{L}_]/u.test(name)
-      ) {
+      const name = extractNameParts(node.objname).at(-1) ?? "";
+      if (!ROUTINE_KINDS.has(kind) || !/^[\p{L}_]/u.test(name)) {
         return;
       }
-      const baseRef = objectFromNameParts(kind, nameParts);
-      if (baseRef) {
-        requires.push(
-          createObjectRefFromAst(
-            kind,
-            baseRef.name,
-            baseRef.schema,
-            node.args_unspecified === true
-              ? undefined
-              : signatureFromTypeNames(node.objargs),
-          ),
-        );
+      const ref = routineFromObjectWithArgs(node, kind);
+      if (ref) {
+        push(ref);
       }
       return;
     }
     case "DefElem": {
-      // `handler public.h`: a function named by a plain string list.
+      // `handler public.h`, `FROM c1`: an object named by a plain string list.
       const defname =
         typeof node.defname === "string" ? node.defname.toLowerCase() : "";
+      const kind = DEF_ELEM_ARG_KINDS[defname];
       const items = asRecord(asRecord(node.arg)?.List)?.items;
-      if (DEF_ELEM_ARG_KINDS[defname] === "function" && Array.isArray(items)) {
-        const functionRef = objectFromNameParts(
-          "function",
-          extractNameParts(items),
-        );
-        if (functionRef) {
-          requires.push(functionRef);
+      if (kind && kind !== "type" && Array.isArray(items)) {
+        const ref = objectFromNameParts(kind, extractNameParts(items));
+        if (ref) {
+          push(ref);
         }
       }
       return;
     }
-  }
-};
-
-const addExpressionDependenciesWithOptions = (
-  expressionNode: unknown,
-  requires: ObjectRef[],
-  options: ExpressionDependencyOptions,
-): void => {
-  try {
-    walkAst(expressionNode, (visit) =>
-      harvestReference(visit, requires, options),
-    );
-  } catch {
-    // Ignore traversal errors so extraction remains best-effort.
   }
 };
 
 export const addExpressionDependencies = (
   expressionNode: unknown,
   requires: ObjectRef[],
+  scope: Scope = statementScope([]),
 ): void => {
-  addExpressionDependenciesWithOptions(expressionNode, requires, {
-    inBody: false,
-  });
-};
-
-const addBodyExpressionDependencies = (
-  expressionNode: unknown,
-  requires: ObjectRef[],
-): void => {
-  addExpressionDependenciesWithOptions(expressionNode, requires, {
-    inBody: true,
-  });
+  try {
+    walkAst(expressionNode, scope, (visit) =>
+      harvestReference(visit, requires),
+    );
+  } catch {
+    // Ignore traversal errors so extraction remains best-effort.
+  }
 };
 
 const functionOptionElements = (
@@ -607,16 +753,18 @@ const pickPlpgsqlDelimiter = (bodyBlock: string): string => {
   return "$pg_declare_body$";
 };
 
+/** The SQL a body embeds: every parsed tree, and its statements. */
+type ParsedBody = { trees: unknown[]; statements: unknown[] };
+
 // Hydrated plpgsql keeps each embedded statement or expression as a parsed
 // SQL AST under a `query` record tagged by `kind`.
-const addHydratedPlpgsqlDependencies = (
+const collectHydratedPlpgsql = (
   hydratedNode: unknown,
-  requires: ObjectRef[],
-  statements: unknown[],
+  body: ParsedBody,
 ): void => {
   if (Array.isArray(hydratedNode)) {
     for (const item of hydratedNode) {
-      addHydratedPlpgsqlDependencies(item, requires, statements);
+      collectHydratedPlpgsql(item, body);
     }
     return;
   }
@@ -627,7 +775,7 @@ const addHydratedPlpgsqlDependencies = (
   if (record.kind === "sql-stmt") {
     const stmts = asRecord(record.parseResult)?.stmts;
     for (const parsedStatement of Array.isArray(stmts) ? stmts : []) {
-      statements.push(asRecord(parsedStatement)?.stmt);
+      body.statements.push(asRecord(parsedStatement)?.stmt);
     }
   }
   if (
@@ -642,41 +790,29 @@ const addHydratedPlpgsqlDependencies = (
       record.valueExpr,
     ]) {
       if (sqlAst) {
-        addBodyExpressionDependencies(sqlAst, requires);
+        body.trees.push(sqlAst);
       }
     }
     return;
   }
   for (const child of Object.values(record)) {
-    addHydratedPlpgsqlDependencies(child, requires, statements);
+    collectHydratedPlpgsql(child, body);
   }
 };
 
-const addSqlRoutineBodyDependencies = (
-  bodyBlock: string,
-  requires: ObjectRef[],
-): void => {
+const parseSqlBody = (bodyBlock: string): ParsedBody => {
   const parsedBody = parseSqlScriptSync(bodyBlock) as {
     stmts?: Array<{ stmt?: unknown }>;
   };
-  const statements = Array.isArray(parsedBody?.stmts) ? parsedBody.stmts : [];
-  for (const parsedStatement of statements) {
-    const statementAst = asRecord(parsedStatement)?.stmt;
-    if (statementAst) {
-      addBodyExpressionDependencies(statementAst, requires);
-    }
-  }
+  const statements = (Array.isArray(parsedBody?.stmts) ? parsedBody.stmts : [])
+    .map((parsedStatement) => asRecord(parsedStatement)?.stmt)
+    .filter(Boolean);
+  return { trees: statements, statements };
 };
 
-/**
- * Harvest a plpgsql body (routine or DO) under the body binding rule and
- * return the SQL statements it embeds.
- */
-export const addPlpgsqlBodyDependencies = (
-  bodyBlock: string,
-  requires: ObjectRef[],
-): unknown[] => {
-  const statements: unknown[] = [];
+/** Parse a plpgsql body (routine or DO) into the SQL it embeds. */
+export const parsePlpgsqlBody = (bodyBlock: string): ParsedBody => {
+  const body: ParsedBody = { trees: [], statements: [] };
   const delimiter = pickPlpgsqlDelimiter(bodyBlock);
   const syntheticFunctionSql = [
     "create function pg_temp.__pg_declare_probe__() returns void",
@@ -701,9 +837,21 @@ export const addPlpgsqlBodyDependencies = (
     asRecord(parsedFunction)?.plpgsql,
   )?.hydrated;
   if (hydratedPlpgsqlAst) {
-    addHydratedPlpgsqlDependencies(hydratedPlpgsqlAst, requires, statements);
+    collectHydratedPlpgsql(hydratedPlpgsqlAst, body);
   }
-  return statements.filter(Boolean);
+  body.statements = body.statements.filter(Boolean);
+  return body;
+};
+
+/** Harvest every tree of a body under the body's scope. */
+export const addBodyDependencies = (
+  body: ParsedBody,
+  requires: ObjectRef[],
+  scope: Scope,
+): void => {
+  for (const tree of body.trees) {
+    addExpressionDependencies(tree, requires, scope);
+  }
 };
 
 export const addRoutineBodyDependencies = (
@@ -718,11 +866,11 @@ export const addRoutineBodyDependencies = (
   const bodyBlocks = extractRoutineBodySqlBlocks(statementNode);
   for (const bodyBlock of bodyBlocks) {
     try {
-      if (languageName === "sql") {
-        addSqlRoutineBodyDependencies(bodyBlock, requires);
-      } else {
-        addPlpgsqlBodyDependencies(bodyBlock, requires);
-      }
+      const body =
+        languageName === "sql"
+          ? parseSqlBody(bodyBlock)
+          : parsePlpgsqlBody(bodyBlock);
+      addBodyDependencies(body, requires, bodyScope(body.statements, []));
     } catch {
       // Keep extraction resilient for bodies that are not parseable as SQL snippets.
     }

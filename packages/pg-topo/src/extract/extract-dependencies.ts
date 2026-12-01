@@ -14,11 +14,15 @@ import type {
   PrivilegeTarget,
 } from "../model/types.ts";
 import { asRecord } from "../utils/ast.ts";
-import { walkAst } from "./ast-walk.ts";
 import {
+  addBodyDependencies,
   addExpressionDependencies,
-  addPlpgsqlBodyDependencies,
   addRoutineBodyDependencies,
+  bodyScope,
+  isBound,
+  parsePlpgsqlBody,
+  statementScope,
+  tempRelationName,
 } from "./expression-dependencies.ts";
 import {
   addForeignConstraintDependencies,
@@ -69,24 +73,36 @@ const addImplicitColumnDeclarations = (
   const constraints = Array.isArray(columnDefinition.constraints)
     ? columnDefinition.constraints
     : [];
+  const identity = constraints
+    .map((item) => asRecord(asRecord(item)?.Constraint))
+    .find((constraint) => constraint?.contype === "CONSTR_IDENTITY");
   const isIdentity =
+    identity !== undefined ||
     (typeof columnDefinition.identity === "string" &&
-      columnDefinition.identity.length > 0) ||
-    constraints.some(
-      (item) =>
-        asRecord(asRecord(item)?.Constraint)?.contype === "CONSTR_IDENTITY",
-    );
-  if (isSerial || isIdentity) {
-    provides.push(
-      withMeta(
-        createObjectRefFromAst(
-          "sequence",
-          `${tableRef.name}_${columnName}_seq`,
-          tableRef.schema,
-        ),
-        { implicit: true },
-      ),
-    );
+      columnDefinition.identity.length > 0);
+  if (!isSerial && !isIdentity) {
+    return;
+  }
+  // `SEQUENCE NAME` names it; otherwise PostgreSQL picks this name (or a
+  // free variant of it).
+  const sequenceName = (
+    Array.isArray(identity?.options) ? identity.options : []
+  )
+    .map((option) => asRecord(asRecord(option)?.DefElem))
+    .find((defElem) => defElem?.defname === "sequence_name");
+  const sequenceRef = sequenceName
+    ? objectFromNameParts(
+        "sequence",
+        extractNameParts(asRecord(asRecord(sequenceName.arg)?.List)?.items),
+        tableRef.schema,
+      )
+    : createObjectRefFromAst(
+        "sequence",
+        `${tableRef.name}_${columnName}_seq`,
+        tableRef.schema,
+      );
+  if (sequenceRef) {
+    provides.push(withMeta(sequenceRef, { implicit: true }));
   }
 };
 
@@ -214,7 +230,12 @@ const addKeyDependencies = (
     );
     const providedKey = keyRefForTableColumns(tableRef, keyColumns);
     if (providedKey) {
-      provides.push(providedKey);
+      provides.push(
+        withMeta(providedKey, {
+          primaryKey: constraint.contype === "CONSTR_PRIMARY",
+          deferrable: constraint.deferrable === true,
+        }),
+      );
     }
     addImplicitKeyIndex(tableRef, constraint, keyColumns, provides);
   }
@@ -339,17 +360,15 @@ const parameterSignaturePart = (
     : part;
 };
 
-const extractCreateFunctionDependencies = (
-  statementNode: Record<string, unknown>,
-  kind: "function" | "procedure",
-): ExtractDependenciesResult => {
-  const provides: ObjectRef[] = [];
-  const requires: ObjectRef[] = [];
-
-  const functionNameParts = extractNameParts(statementNode.funcname);
-  const parameters = Array.isArray(statementNode.parameters)
-    ? statementNode.parameters
-    : [];
+/**
+ * Signature and call parameters of a routine's parameter list. A function is
+ * named and called by its input parameters; a procedure is called with its
+ * OUT ones too, and named by either list.
+ */
+const routineParameters = (
+  parameterNodes: unknown[],
+  kind: "function" | "procedure" | "aggregate",
+): { signature: string; params: Params } => {
   const signatureParts: string[] = [];
   const params: Params = {
     types: [],
@@ -357,26 +376,26 @@ const extractCreateFunctionDependencies = (
     maxArgs: 0,
     variadic: false,
   };
+  const inputTypes: Params["types"] = [];
   let sawDefault = false;
-
-  for (const parameterNode of parameters) {
+  for (const parameterNode of parameterNodes) {
     const functionParameter = asRecord(
       asRecord(parameterNode)?.FunctionParameter,
     );
     const argType = typeFromTypeNameNode(functionParameter?.argType);
-    // Callers name a function by its input arguments only. A procedure can
-    // also be named with its output ones, so it keeps them.
     const mode = functionParameter?.mode;
-    if (
-      kind === "function" &&
-      (mode === "FUNC_PARAM_OUT" || mode === "FUNC_PARAM_TABLE")
-    ) {
+    const isOutput = mode === "FUNC_PARAM_OUT" || mode === "FUNC_PARAM_TABLE";
+    if (isOutput && kind !== "procedure") {
       continue;
     }
+    const typeKey = typeKeyFromTypeNameNode(functionParameter?.argType);
     signatureParts.push(
       argType ? parameterSignaturePart(argType, functionParameter) : "unknown",
     );
-    params.types.push(typeKeyFromTypeNameNode(functionParameter?.argType));
+    params.types.push(typeKey);
+    if (!isOutput) {
+      inputTypes.push(typeKey);
+    }
     params.maxArgs += 1;
     if (mode === "FUNC_PARAM_VARIADIC") {
       params.variadic = true;
@@ -387,8 +406,27 @@ const extractCreateFunctionDependencies = (
       params.minArgs += 1;
     }
   }
+  if (inputTypes.length !== params.types.length) {
+    params.inputTypes = inputTypes;
+  }
+  return { signature: `(${signatureParts.join(",")})`, params };
+};
 
-  const functionRef = objectFromNameParts(kind, functionNameParts);
+const extractCreateFunctionDependencies = (
+  statementNode: Record<string, unknown>,
+  kind: "function" | "procedure",
+): ExtractDependenciesResult => {
+  const provides: ObjectRef[] = [];
+  const requires: ObjectRef[] = [];
+
+  const { signature, params } = routineParameters(
+    Array.isArray(statementNode.parameters) ? statementNode.parameters : [],
+    kind,
+  );
+  const functionRef = objectFromNameParts(
+    kind,
+    extractNameParts(statementNode.funcname),
+  );
   if (functionRef) {
     provides.push(
       withMeta(
@@ -396,7 +434,7 @@ const extractCreateFunctionDependencies = (
           kind,
           functionRef.name,
           functionRef.schema,
-          `(${signatureParts.join(",")})`,
+          signature,
         ),
         { params },
       ),
@@ -827,6 +865,7 @@ const extractCreateRangeDependencies = (
     : [];
   let subtypeSignature = "unknown";
   let subtypeKey: ReturnType<typeof typeKeyFromTypeNameNode> = null;
+  let multirangeName: ObjectRef | null = null;
   for (const paramNode of params) {
     const defElem = asRecord(asRecord(paramNode)?.DefElem);
     if (!defElem || typeof defElem.defname !== "string") {
@@ -834,6 +873,13 @@ const extractCreateRangeDependencies = (
     }
     const typeName = asRecord(asRecord(defElem.arg)?.TypeName);
     const typeRef = typeFromTypeNameNode(typeName);
+    if (defElem.defname.toLowerCase() === "multirange_type_name") {
+      multirangeName = objectFromNameParts(
+        "type",
+        extractNameParts(typeName?.names),
+        rangeRef?.schema,
+      );
+    }
     if (defElem.defname.toLowerCase() === "subtype" && typeRef) {
       const subtypeName = typeRef.schema
         ? `${typeRef.schema}.${typeRef.name}`
@@ -844,8 +890,47 @@ const extractCreateRangeDependencies = (
   }
 
   // PostgreSQL also creates range(lower, upper) and range(lower, upper, bounds)
-  // constructor functions named after the range type.
+  // constructor functions named after the range type, and a multirange type
+  // whose constructor takes any number of ranges.
   if (rangeRef) {
+    const multirangeRef =
+      multirangeName ??
+      objectFromNameParts(
+        "type",
+        [
+          rangeRef.name.includes("range")
+            ? rangeRef.name.replace("range", "multirange")
+            : `${rangeRef.name}_multirange`,
+        ],
+        rangeRef.schema,
+      );
+    if (multirangeRef) {
+      provides.push(
+        createObjectRefFromAst(
+          "type",
+          multirangeRef.name,
+          multirangeRef.schema,
+        ),
+        withMeta(
+          createObjectRefFromAst(
+            "function",
+            multirangeRef.name,
+            multirangeRef.schema,
+            `(variadic ${rangeRef.schema}.${rangeRef.name}[])`,
+          ),
+          {
+            params: {
+              types: [
+                { schema: rangeRef.schema, name: rangeRef.name, array: true },
+              ],
+              minArgs: 0,
+              maxArgs: Number.POSITIVE_INFINITY,
+              variadic: true,
+            },
+          },
+        ),
+      );
+    }
     for (const [signature, types] of [
       [`(${subtypeSignature},${subtypeSignature})`, [subtypeKey, subtypeKey]],
       [
@@ -884,52 +969,46 @@ const extractCreateRangeDependencies = (
 const extractCreateAggregateDependencies = (
   statementNode: Record<string, unknown>,
 ): ExtractDependenciesResult => {
-  const provides: ObjectRef[] = [];
-  const requires: ObjectRef[] = [];
-
   const aggregateRef = objectFromNameParts(
     "aggregate",
     extractNameParts(statementNode.defnames),
   );
-  const args = Array.isArray(statementNode.args) ? statementNode.args : [];
-  const argList = asRecord(asRecord(args[0])?.List);
-  const argItems = Array.isArray(argList?.items) ? argList.items : [];
-  const signatureParts: string[] = [];
-  for (const argNode of argItems) {
-    const functionParameter = asRecord(asRecord(argNode)?.FunctionParameter);
-    const argType = typeFromTypeNameNode(functionParameter?.argType);
-    if (argType) {
-      signatureParts.push(parameterSignaturePart(argType, functionParameter));
-    }
+  if (!aggregateRef) {
+    return { provides: [], requires: [] };
   }
-
-  if (aggregateRef) {
-    const aggregateArgTypes = argItems.map((argNode) =>
-      typeKeyFromTypeNameNode(
-        asRecord(asRecord(argNode)?.FunctionParameter)?.argType,
-      ),
-    );
-    provides.push(
+  // New style: one list of direct and ORDER BY arguments. Old style names
+  // its one argument type as BASETYPE (`ANY` for an argument-less one).
+  const args = Array.isArray(statementNode.args) ? statementNode.args : [];
+  const argItems = asRecord(asRecord(args[0])?.List)?.items;
+  const basetype = (
+    Array.isArray(statementNode.definition) ? statementNode.definition : []
+  )
+    .map((item) => asRecord(asRecord(item)?.DefElem))
+    .find((defElem) => defElem?.defname === "basetype");
+  const basetypeName = asRecord(basetype?.arg)?.TypeName;
+  const parameterNodes = Array.isArray(argItems)
+    ? argItems
+    : basetypeName &&
+        extractNameParts(asRecord(basetypeName)?.names)
+          .at(-1)
+          ?.toLowerCase() !== "any"
+      ? [{ FunctionParameter: { argType: basetypeName } }]
+      : [];
+  const { signature, params } = routineParameters(parameterNodes, "aggregate");
+  return {
+    provides: [
       withMeta(
         createObjectRefFromAst(
           "aggregate",
           aggregateRef.name,
           aggregateRef.schema,
-          signatureParts.length > 0 ? `(${signatureParts.join(",")})` : "()",
+          signature,
         ),
-        {
-          params: {
-            types: aggregateArgTypes,
-            minArgs: aggregateArgTypes.length,
-            maxArgs: aggregateArgTypes.length,
-            variadic: false,
-          },
-        },
+        { params },
       ),
-    );
-  }
-
-  return { provides, requires };
+    ],
+    requires: [],
+  };
 };
 
 const extractAlterSequenceDependencies = (
@@ -1029,46 +1108,70 @@ const extractAlterDefaultPrivilegesDependencies = (
   };
 };
 
-// A DO body runs once, here: the statements it embeds provide what they
-// create, and its references follow the routine-body binding rule.
+// A DO body runs once, here: the statements it embeds declare what they
+// create, though maybe conditionally (IF, exception blocks), so like IF NOT
+// EXISTS copies. Its references follow the routine-body binding rule.
 const extractDoDependencies = (
   statementNode: Record<string, unknown>,
 ): ExtractDependenciesResult => {
   const provides: ObjectRef[] = [];
   const requires: ObjectRef[] = [];
-  let body = "";
+  let text = "";
   let language = "plpgsql";
   const args = Array.isArray(statementNode.args) ? statementNode.args : [];
   for (const argNode of args) {
     const defElem = asRecord(asRecord(argNode)?.DefElem);
-    const text = extractStringValue(defElem?.arg);
-    if (defElem?.defname === "as" && text) {
-      body = text;
-    } else if (defElem?.defname === "language" && text) {
-      language = text.toLowerCase();
+    const value = extractStringValue(defElem?.arg);
+    if (defElem?.defname === "as" && value) {
+      text = value;
+    } else if (defElem?.defname === "language" && value) {
+      language = value.toLowerCase();
     }
   }
-  if (body.length === 0 || language !== "plpgsql") {
+  if (text.length === 0 || language !== "plpgsql") {
     return { provides, requires };
   }
   try {
-    for (const statement of addPlpgsqlBodyDependencies(body, requires)) {
-      provides.push(
-        ...extractDependencyRefs(classifyStatement(statement), statement)
-          .provides,
+    const body = parsePlpgsqlBody(text);
+    const innerRequires: ObjectRef[] = [];
+    for (const statement of body.statements) {
+      if (tempRelationName(statement) !== undefined) {
+        continue;
+      }
+      const inner = extractDependencyRefs(
+        classifyStatement(statement),
+        statement,
       );
+      provides.push(...inner.provides);
+      innerRequires.push(...inner.requires);
+    }
+    const scope = bodyScope(body.statements, provides);
+    addBodyDependencies(body, requires, scope);
+    for (const ref of innerRequires) {
+      if (!isBound(scope, ref, false)) {
+        requires.push(withMeta(ref, { inBody: true }));
+      }
     }
   } catch {
     // An unparseable body contributes nothing.
   }
-  return {
-    provides,
-    requires: requires.filter((required) => !isOwnName(required, provides)),
-  };
+  for (const ref of provides) {
+    withMeta(ref, { ifNotExists: true });
+  }
+  return { provides, requires };
 };
 
-// CREATE SCHEMA elements are created in, and resolve names against, the new
-// schema first.
+// PostgreSQL puts the object each CREATE SCHEMA element creates in the new
+// schema (transformCreateSchemaStmtElements); every other name in it is looked
+// up with the new schema at the front of the search path.
+const SCHEMA_ELEMENT_TARGETS: Record<string, string> = {
+  CreateStmt: "relation",
+  ViewStmt: "view",
+  CreateSeqStmt: "sequence",
+  IndexStmt: "relation",
+  CreateTrigStmt: "relation",
+};
+
 const extractCreateSchemaDependencies = (
   statementNode: Record<string, unknown>,
 ): ExtractDependenciesResult => {
@@ -1083,14 +1186,18 @@ const extractCreateSchemaDependencies = (
     : [];
   for (const element of elements) {
     const qualified = structuredClone(element);
-    walkAst(qualified, (visit) => {
-      if (visit.tag === "RangeVar" && visit.node.schemaname === undefined) {
-        visit.node.schemaname = name;
-      }
-    });
+    const [tag] = Object.keys(asRecord(qualified) ?? {});
+    const field = tag ? SCHEMA_ELEMENT_TARGETS[tag] : undefined;
+    const target = field
+      ? asRecord(asRecord(asRecord(qualified)?.[tag as string])?.[field])
+      : undefined;
+    if (target && target.schemaname === undefined) {
+      target.schemaname = name;
+    }
     const extracted = extractStatementRefs(
       classifyStatement(qualified),
       qualified,
+      name ? [name] : undefined,
     );
     provides.push(...extracted.provides);
     requires.push(...extracted.requires);
@@ -1377,50 +1484,36 @@ const extractDependencyRefs = (
   }
 };
 
-// The created object's own name is a RangeVar or TypeName too; it is not a
-// requirement. Keys and routines are excluded: a table requires keys it names
-// itself, and overloads may call each other.
-const isOwnName = (required: ObjectRef, provides: ObjectRef[]): boolean =>
-  required.kind !== "function" &&
-  required.kind !== "procedure" &&
-  required.kind !== "constraint" &&
-  provides.some(
-    (provided) =>
-      provided.kind !== "constraint" &&
-      provided.name === required.name &&
-      provided.schema === required.schema,
-  );
-
 const extractStatementRefs = (
   statementClass: StatementClass,
   ast: unknown,
+  searchPath?: readonly string[],
 ): ExtractDependenciesResult => {
   const extracted = extractDependencyRefs(statementClass, ast);
-  const harvested: ObjectRef[] = [];
-  addExpressionDependencies(ast, harvested);
+  const requires = [...extracted.requires];
+  addExpressionDependencies(
+    ast,
+    requires,
+    statementScope(extracted.provides, searchPath),
+  );
+  if (searchPath) {
+    for (const ref of requires) {
+      if (metaOf(ref).unqualified) {
+        withMeta(ref, { searchPath });
+      }
+    }
+  }
   // Every object created in a schema requires that schema.
   for (const provided of extracted.provides) {
     if (provided.schema && provided.kind !== "constraint") {
-      harvested.push(createObjectRefFromAst("schema", provided.schema));
+      requires.push(createObjectRefFromAst("schema", provided.schema));
     }
   }
-  return {
-    ...extracted,
-    requires: [
-      ...extracted.requires,
-      ...harvested.filter(
-        (required) => !isOwnName(required, extracted.provides),
-      ),
-    ],
-  };
+  return { ...extracted, requires };
 };
 
-// When a pg-topo:requires annotation specifies a concrete signature for an
-// object, any body-extracted requirement for the same kind:schema:name with an
-// ambiguous (unknown-containing) signature is redundant. Keeping both would
-// cause the ambiguous ref to trigger false-positive matching in the graph
-// builder (e.g. cycle detection on overloaded functions). This filter removes
-// the extracted refs that the annotations supersede.
+// A pg-topo:requires annotation with a concrete signature says which overload
+// the statement's calls of that routine reach, so it replaces those calls.
 const filterSupersededRequires = (
   extractedRequires: ObjectRef[],
   annotationRequires: ObjectRef[],
@@ -1437,7 +1530,7 @@ const filterSupersededRequires = (
     return extractedRequires;
   }
   return extractedRequires.filter((ref) => {
-    if (!ref.signature?.includes("unknown")) {
+    if (metaOf(ref).call === undefined) {
       return true;
     }
     const baseKey = `${ref.kind}:${ref.schema ?? ""}:${ref.name}`;

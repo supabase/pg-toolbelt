@@ -4,28 +4,36 @@ import type { ObjectRef } from "./types.ts";
 /** One argument or parameter type, compared structurally (never as text). */
 export type TypeKey = { schema?: string; name: string; array: boolean };
 
-/** Shape of a function call site. Only explicit casts carry a type. */
+/** Shape of a function call site. */
 export type CallShape = {
   argc: number;
+  /** Per argument: the type of an explicit cast. */
   castTypes: (TypeKey | null)[];
+  /** Per argument: the type PostgreSQL gives a numeric or boolean literal. */
+  literalTypes: (TypeKey | null)[];
   named: boolean;
   /** `f(variadic arr)`: the last argument is the whole array. */
   variadic: boolean;
 };
 
-/** Input parameters of a routine declaration (OUT/TABLE excluded). */
+/**
+ * Parameters a call passes: a function's input ones, every one of a
+ * procedure's (CALL passes OUT arguments too).
+ */
 export type Params = {
   types: (TypeKey | null)[];
   minArgs: number;
   maxArgs: number;
   variadic: boolean;
+  /** A procedure with OUT parameters can also be named by its input ones. */
+  inputTypes?: (TypeKey | null)[];
 };
 
 /**
  * Binding facts that are not part of the public ObjectRef shape. Kept beside
  * the ref so the public `provides` / `requires` stay unchanged.
  */
-export type RefMeta = {
+type RefMeta = {
   /** The name had no schema in the source; the default schema was filled in. */
   unqualified?: boolean;
   /** Referenced from inside a routine body. */
@@ -37,6 +45,11 @@ export type RefMeta = {
   /** Created as a side effect of another object (serial sequence, pkey index). */
   implicit?: boolean;
   ifNotExists?: boolean;
+  /** Schemas searched, in order, before the default one (CREATE SCHEMA). */
+  searchPath?: readonly string[];
+  /** A unique key that a foreign key cannot target. */
+  deferrable?: boolean;
+  primaryKey?: boolean;
 };
 
 const META = new WeakMap<ObjectRef, RefMeta>();
@@ -73,8 +86,6 @@ const TYPE_ALIASES: Record<string, string> = {
   smallserial: "int2",
 };
 
-const canonicalTypeName = (name: string): string => TYPE_ALIASES[name] ?? name;
-
 const POLYMORPHIC = new Set([
   "any",
   "anyarray",
@@ -90,12 +101,16 @@ const POLYMORPHIC = new Set([
   "anyrange",
 ]);
 
+// The parser already resolves SQL spellings (`integer`, `character`) in the
+// AST; only typed-in signatures need the aliases, and never quoted names
+// (`"char"` is its own type).
 const unquoteOrFold = (part: string): string => {
   const trimmed = part.trim();
   if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
     return trimmed.slice(1, -1).replaceAll('""', '"');
   }
-  return trimmed.toLowerCase().replace(/\s+/gu, " ");
+  const folded = trimmed.toLowerCase().replace(/\s+/gu, " ");
+  return TYPE_ALIASES[folded] ?? folded;
 };
 
 /** Strip a top-level `(typmod)` that sits outside quotes. */
@@ -132,7 +147,7 @@ const parseTypeText = (text: string): TypeKey | null => {
     return null;
   }
   const schema = parts.length > 1 ? parts.at(-2) : undefined;
-  return { schema, name: canonicalTypeName(name), array };
+  return { schema, name, array };
 };
 
 /** Parse a `(t1,t2,...)` signature into types; null when not a signature. */
@@ -195,15 +210,67 @@ export const typeKeysMatch = (
   ) {
     return false;
   }
-  return canonicalTypeName(wanted.name) === canonicalTypeName(declared.name);
+  return wanted.name === declared.name;
 };
 
 /** Identity of a routine: its input types, variadic folded to the array type. */
 export const paramsIdentity = (params: Params): string =>
-  params.types
+  (params.inputTypes ?? params.types)
     .map((type) =>
       type
-        ? `${type.schema === "pg_catalog" ? "" : (type.schema ?? "")}.${canonicalTypeName(type.name)}${type.array ? "[]" : ""}`
+        ? `${type.schema === "pg_catalog" ? "" : (type.schema ?? "")}.${type.name}${type.array ? "[]" : ""}`
         : "?",
     )
     .join(",");
+
+// Where an untyped numeric or boolean literal can go by an implicit cast.
+const LITERAL_TARGETS: Record<string, ReadonlySet<string>> = {
+  int4: new Set([
+    "int4",
+    "int8",
+    "numeric",
+    "float4",
+    "float8",
+    "oid",
+    "regclass",
+    "regcollation",
+    "regconfig",
+    "regdictionary",
+    "regnamespace",
+    "regoper",
+    "regoperator",
+    "regproc",
+    "regprocedure",
+    "regrole",
+    "regtype",
+  ]),
+  numeric: new Set(["numeric", "float4", "float8"]),
+  bool: new Set(["bool"]),
+};
+
+/**
+ * How well a literal argument fits a declared parameter: 2 its own type, 1
+ * an implicit cast, 0 no information (user type, maybe a domain), -1 not
+ * callable with that literal.
+ */
+export const literalAgreement = (
+  literal: TypeKey | null,
+  declared: TypeKey | null,
+): number => {
+  if (!literal || !declared) {
+    return 0;
+  }
+  if (declared.schema !== undefined && declared.schema !== "pg_catalog") {
+    return 0;
+  }
+  if (POLYMORPHIC.has(declared.name)) {
+    return 1;
+  }
+  if (declared.array) {
+    return -1;
+  }
+  if (declared.name === literal.name) {
+    return 2;
+  }
+  return LITERAL_TARGETS[literal.name]?.has(declared.name) ? 1 : -1;
+};
