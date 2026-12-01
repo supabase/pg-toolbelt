@@ -12,6 +12,7 @@ import {
 import type { PayloadValue } from "../../core/hash.ts";
 import type { StableId } from "../../core/stable-id.ts";
 import { plan } from "../plan.ts";
+import { tableRules } from "./tables.ts";
 
 const schemaId: StableId = { kind: "schema", name: "app" };
 const schemaFact: Fact = { id: schemaId, payload: { owner: "test" } };
@@ -241,5 +242,20 @@ describe("column type change data loss", () => {
     ],
   ])("%s is not destructive", (_, from, to) => {
     expect(dataLoss(from, to)).toBe("none");
+  });
+
+  test.each([
+    ["stored", {}],
+    ["virtual", virtual],
+  ])("a %s column missing from the source view is destructive", (_, meta) => {
+    const rule = tableRules["column"]!.attributes["type"];
+    if (typeof rule !== "object") throw new Error("type must be an alter rule");
+    const view = col("bigint", { ...meta, _typeName: "int8", _typmod: -1 });
+    const fact = view.get(colId)!;
+    const source = buildFactBase([schemaFact, tableFact], []);
+    const specs = [rule.alter(fact, "integer", "bigint", view, source)].flat();
+    expect(specs.find((s) => s.sql.includes(" TYPE "))?.dataLoss).toBe(
+      "destructive",
+    );
   });
 });

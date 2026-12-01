@@ -355,7 +355,8 @@ export const tableRules: Record<string, KindRules> = {
           // preserves — so by the time these statements run the column's
           // identity state is already the DESIRED one. Gate identity-sensitive
           // statements on `desiredIdentity`, not the source.
-          const sourceColumn = sourceView.get(fact.id) ?? fact;
+          const sourceFact = sourceView.get(fact.id);
+          const sourceColumn = sourceFact ?? fact;
           const sourceIdentity = sourceColumn.payload["identity"] ?? null;
           const desiredIdentity = fact.payload["identity"] ?? null;
           // `generated` stays SOURCE-side: a generatedExpr change routes through
@@ -404,11 +405,13 @@ export const tableRules: Record<string, KindRules> = {
             sql: `${target} TYPE ${str(to)}${usingCast}`,
             ...(isForeign || sourceVirtual ? {} : { rewriteRisk: true }),
           };
-          // A foreign or VIRTUAL column stores no value, so its retype loses none.
+          // A foreign or VIRTUAL column stores no value, so its retype loses
+          // none. One missing from the source view fails closed.
           if (
             !isForeign &&
-            !sourceVirtual &&
-            !isLosslessRetype(sourceColumn.payload, fact.payload)
+            (sourceFact === undefined ||
+              (!sourceVirtual &&
+                !isLosslessRetype(sourceFact.payload, fact.payload)))
           )
             typeSpec.dataLoss = "destructive";
           if (consumes.length > 0) typeSpec.consumes = consumes;
