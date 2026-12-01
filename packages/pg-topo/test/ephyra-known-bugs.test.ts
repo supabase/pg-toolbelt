@@ -65,7 +65,7 @@ const fnP =
   "create function public.p(int) returns bool language sql immutable as 'select true'";
 
 describe("#643 / CLI-3260 composite type attribute types are not dependencies", () => {
-  test.failing("composite attribute type orders first", async () => {
+  test("composite attribute type orders first", async () => {
     const o = await order([
       "create type public.outer_t as (f public.inner_t)",
       "create type public.inner_t as (x int)",
@@ -75,7 +75,7 @@ describe("#643 / CLI-3260 composite type attribute types are not dependencies", 
 });
 
 describe("#644 / CLI-3261 SQL-standard function bodies contribute no dependencies", () => {
-  test.failing("RETURN body depends on the called function", async () => {
+  test("RETURN body depends on the called function", async () => {
     const o = await order([
       "create function public.f2(a int) returns int language sql immutable return public.f1(a)",
       "create function public.f1(a int) returns int language sql immutable return a",
@@ -83,20 +83,17 @@ describe("#644 / CLI-3261 SQL-standard function bodies contribute no dependencie
     expect(before(o, "public.f1(a int)", "public.f2")).toBe(true);
   });
 
-  test.failing(
-    "BEGIN ATOMIC body depends on the relation it reads",
-    async () => {
-      const o = await order([
-        "create function public.n() returns bigint language sql stable begin atomic select count(*) from public.v; end",
-        "create view public.v as select 1 as x",
-      ]);
-      expect(before(o, "create view", "public.n()")).toBe(true);
-    },
-  );
+  test("BEGIN ATOMIC body depends on the relation it reads", async () => {
+    const o = await order([
+      "create function public.n() returns bigint language sql stable begin atomic select count(*) from public.v; end",
+      "create view public.v as select 1 as x",
+    ]);
+    expect(before(o, "create view", "public.n()")).toBe(true);
+  });
 });
 
 describe("#645 / CLI-3262 OWNED BY t.c with an unqualified table", () => {
-  test.failing("resolves t as the table", async () => {
+  test("resolves t as the table", async () => {
     const sql = [
       "create sequence public.s",
       "alter sequence public.s owned by t.c",
@@ -105,7 +102,7 @@ describe("#645 / CLI-3262 OWNED BY t.c with an unqualified table", () => {
     expect(await codes(sql, "UNRESOLVED_DEPENDENCY")).toEqual([]);
   });
 
-  test.failing("orders the table before OWNED BY", async () => {
+  test("orders the table before OWNED BY", async () => {
     const o = await order([
       "create sequence public.s",
       "alter sequence public.s owned by t.c",
@@ -140,7 +137,7 @@ describe("#647 / CLI-3264 PL/pgSQL DECLARE types are not dependencies", () => {
 });
 
 describe("#648 / CLI-3265 nextval('public.\"Seq1\"'::regclass) case-folds the name", () => {
-  test.failing("quoted sequence name keeps its case", async () => {
+  test("quoted sequence name keeps its case", async () => {
     const r = await requiresOf(
       [
         `create table public.t (c bigint default nextval('public."Seq1"'::regclass))`,
@@ -153,7 +150,7 @@ describe("#648 / CLI-3265 nextval('public.\"Seq1\"'::regclass) case-folds the na
 });
 
 describe("#649 / CLI-3266 CREATE SCHEMA elements contribute no dependencies", () => {
-  test.failing("nested CREATE VIEW depends on the table it reads", async () => {
+  test("nested CREATE VIEW depends on the table it reads", async () => {
     const o = await order([
       "create schema app create view w as select id from public.t",
       "create table public.t (id int)",
@@ -189,7 +186,7 @@ describe("#650 / CLI-3267 SET search_path is reordered freely", () => {
 });
 
 describe("#651 / CLI-3268 CREATE TABLE (LIKE t1) does not depend on t1", () => {
-  test.failing("LIKE source orders first", async () => {
+  test("LIKE source orders first", async () => {
     const o = await order([
       "create table public.t2 (like public.t1)",
       "create table public.t1 (a int)",
@@ -199,7 +196,7 @@ describe("#651 / CLI-3268 CREATE TABLE (LIKE t1) does not depend on t1", () => {
 });
 
 describe("#652 / CLI-3269 partition and EXCLUDE expressions are not walked", () => {
-  test.failing("partition key expression depends on the function", async () => {
+  test("partition key expression depends on the function", async () => {
     const o = await order([
       "create table public.t (c int) partition by range (public.k(c))",
       fnK,
@@ -207,18 +204,15 @@ describe("#652 / CLI-3269 partition and EXCLUDE expressions are not walked", () 
     expect(before(o, "function public.k", "partition by")).toBe(true);
   });
 
-  test.failing(
-    "EXCLUDE element expression depends on the function",
-    async () => {
-      const o = await order([
-        "create table public.t (a int, exclude using btree (public.k(a) with =))",
-        fnK,
-      ]);
-      expect(before(o, "function public.k", "exclude")).toBe(true);
-    },
-  );
+  test("EXCLUDE element expression depends on the function", async () => {
+    const o = await order([
+      "create table public.t (a int, exclude using btree (public.k(a) with =))",
+      fnK,
+    ]);
+    expect(before(o, "function public.k", "exclude")).toBe(true);
+  });
 
-  test.failing("EXCLUDE WHERE predicate depends on the function", async () => {
+  test("EXCLUDE WHERE predicate depends on the function", async () => {
     const o = await order([
       "create table public.t (a int, exclude using btree (a with =) where (public.p(a)))",
       fnP,
@@ -226,23 +220,20 @@ describe("#652 / CLI-3269 partition and EXCLUDE expressions are not walked", () 
     expect(before(o, "function public.p", "exclude")).toBe(true);
   });
 
-  test.failing(
-    "partition bound expression depends on the function",
-    async () => {
-      const o = await order([
-        "create table public.p1 partition of public.p for values in (public.k(1))",
-        "create table public.p (c int) partition by list (c)",
-        fnK,
-      ]);
-      expect(before(o, "function public.k", "partition of")).toBe(true);
-    },
-  );
+  test("partition bound expression depends on the function", async () => {
+    const o = await order([
+      "create table public.p1 partition of public.p for values in (public.k(1))",
+      "create table public.p (c int) partition by list (c)",
+      fnK,
+    ]);
+    expect(before(o, "function public.k", "partition of")).toBe(true);
+  });
 });
 
 // These edges are right today only because the producer's statement class
 // sorts first; a `-- pg-topo:phase` annotation breaks them.
 describe("#653 / CLI-3270 edges only the default phase order covers", () => {
-  test.failing("CREATE DOMAIN requires its schema", async () => {
+  test("CREATE DOMAIN requires its schema", async () => {
     const r = await requiresOf(
       ["create domain s.d as int", "create schema s"],
       "domain",
@@ -250,7 +241,7 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(r).toContain("schema:.s");
   });
 
-  test.failing("column COLLATE requires the collation", async () => {
+  test("column COLLATE requires the collation", async () => {
     const r = await requiresOf(
       [
         "create table public.t (c text collate public.c1)",
@@ -261,7 +252,7 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(r).toContain("collation:public.c1");
   });
 
-  test.failing("COMMENT ON COLUMN requires the table", async () => {
+  test("COMMENT ON COLUMN requires the table", async () => {
     const r = await requiresOf(
       [
         "comment on column public.t.id is 'x'",
@@ -272,7 +263,7 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(r).toContain("table:public.t");
   });
 
-  test.failing("COMMENT ON TYPE depends on CREATE TYPE", async () => {
+  test("COMMENT ON TYPE depends on CREATE TYPE", async () => {
     const sql = [
       "comment on type public.e is 'x'",
       "create type public.e as enum ('a')",
@@ -280,7 +271,7 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(await hasEdge(sql, 1, 0)).toBe(true);
   });
 
-  test.failing("COMMENT ON DOMAIN depends on CREATE DOMAIN", async () => {
+  test("COMMENT ON DOMAIN depends on CREATE DOMAIN", async () => {
     const sql = [
       "comment on domain public.d is 'x'",
       "create domain public.d as int",
@@ -288,36 +279,30 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(await hasEdge(sql, 1, 0)).toBe(true);
   });
 
-  test.failing(
-    "CAST(x AS domain) in a view depends on CREATE DOMAIN",
-    async () => {
-      const sql = [
-        "create view public.v as select cast(1 as public.dd) as x",
-        "create domain public.dd as int",
-      ];
-      expect(await hasEdge(sql, 1, 0)).toBe(true);
-    },
-  );
+  test("CAST(x AS domain) in a view depends on CREATE DOMAIN", async () => {
+    const sql = [
+      "create view public.v as select cast(1 as public.dd) as x",
+      "create domain public.dd as int",
+    ];
+    expect(await hasEdge(sql, 1, 0)).toBe(true);
+  });
 
-  test.failing(
-    "CREATE INDEX expression and WHERE calls require the functions",
-    async () => {
-      const r = await requiresOf(
-        [
-          "create index ix on public.t ((public.k(c))) where public.p(c)",
-          "create table public.t (c int)",
-          fnK,
-          fnP,
-        ],
-        "index",
-      );
-      expect(r).toEqual(
-        expect.arrayContaining(["function:public.k", "function:public.p"]),
-      );
-    },
-  );
+  test("CREATE INDEX expression and WHERE calls require the functions", async () => {
+    const r = await requiresOf(
+      [
+        "create index ix on public.t ((public.k(c))) where public.p(c)",
+        "create table public.t (c int)",
+        fnK,
+        fnP,
+      ],
+      "index",
+    );
+    expect(r).toEqual(
+      expect.arrayContaining(["function:public.k", "function:public.p"]),
+    );
+  });
 
-  test.failing("typed table requires its type", async () => {
+  test("typed table requires its type", async () => {
     const r = await requiresOf(
       [
         "create table public.tt of public.ct",
@@ -350,7 +335,7 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(await hasEdge(sql, 2, 0)).toBe(true);
   });
 
-  test.failing("rule action requires the table it writes", async () => {
+  test("rule action requires the table it writes", async () => {
     const r = await requiresOf(
       [
         "create rule r as on insert to public.v do instead insert into public.t default values",
@@ -362,25 +347,22 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(r).toContain("table:public.t");
   });
 
-  test.failing(
-    "nextval('s') without ::regclass requires the sequence",
-    async () => {
-      const r = await requiresOf(
-        [
-          "create table public.t (c int8 default nextval('public.seq1'))",
-          "create sequence public.seq1",
-        ],
-        "create table",
-      );
-      expect(r).toContain("sequence:public.seq1");
-    },
-  );
+  test("nextval('s') without ::regclass requires the sequence", async () => {
+    const r = await requiresOf(
+      [
+        "create table public.t (c int8 default nextval('public.seq1'))",
+        "create sequence public.seq1",
+      ],
+      "create table",
+    );
+    expect(r).toContain("sequence:public.seq1");
+  });
 });
 
 describe("#654 / CLI-3271 type casts in views and SQL bodies are not dependencies", () => {
   const base = "create view public.base as select 1 as x";
 
-  test.failing("cast to a view row type in a view", async () => {
+  test("cast to a view row type in a view", async () => {
     const o = await order([
       "create view public.top as select null::public.base as r",
       base,
@@ -388,7 +370,7 @@ describe("#654 / CLI-3271 type casts in views and SQL bodies are not dependencie
     expect(before(o, "public.base as", "public.top")).toBe(true);
   });
 
-  test.failing("cast to a view row type in a SQL function body", async () => {
+  test("cast to a view row type in a SQL function body", async () => {
     const o = await order([
       "create function public.f() returns int language sql as 'select (null::public.base).x'",
       base,
@@ -398,16 +380,13 @@ describe("#654 / CLI-3271 type casts in views and SQL bodies are not dependencie
 });
 
 describe("#655 / CLI-3272 function DEFAULT arguments are not dependencies", () => {
-  test.failing(
-    "DEFAULT argument depends on the function it calls",
-    async () => {
-      const o = await order([
-        "create function public.f2(a int default public.f1()) returns int language sql as 'select a'",
-        "create function public.f1() returns int language sql as 'select 1'",
-      ]);
-      expect(before(o, "public.f1()", "public.f2")).toBe(true);
-    },
-  );
+  test("DEFAULT argument depends on the function it calls", async () => {
+    const o = await order([
+      "create function public.f2(a int default public.f1()) returns int language sql as 'select a'",
+      "create function public.f1() returns int language sql as 'select 1'",
+    ]);
+    expect(before(o, "public.f1()", "public.f2")).toBe(true);
+  });
 });
 
 describe("#656 / CLI-3273 ALTER TABLE forms naming an index do not depend on it", () => {
@@ -419,7 +398,7 @@ describe("#656 / CLI-3273 ALTER TABLE forms naming an index do not depend on it"
     "alter table public.t replica identity using index tbu",
     "alter table public.t cluster on tbu",
   ]) {
-    test.failing(alter, async () => {
+    test(alter, async () => {
       const o = await order([alter, ix, t]);
       expect(before(o, "create unique index", alter)).toBe(true);
     });
@@ -427,7 +406,7 @@ describe("#656 / CLI-3273 ALTER TABLE forms naming an index do not depend on it"
 });
 
 describe("#657 / CLI-3274 implicitly created objects are never provided", () => {
-  test.failing("identity sequence is provided by its table", async () => {
+  test("identity sequence is provided by its table", async () => {
     const o = await order([
       "alter sequence public.t_id_seq restart with 5",
       "create table public.t (id int generated always as identity)",
@@ -435,7 +414,7 @@ describe("#657 / CLI-3274 implicitly created objects are never provided", () => 
     expect(before(o, "create table", "alter sequence")).toBe(true);
   });
 
-  test.failing("array type is provided by its table", async () => {
+  test("array type is provided by its table", async () => {
     const o = await order([
       "create table public.c (xs public._t)",
       "create table public.t (id int)",
@@ -445,18 +424,15 @@ describe("#657 / CLI-3274 implicitly created objects are never provided", () => 
 });
 
 describe("#658 / CLI-3275 DO blocks are hoisted and scanned with a regex", () => {
-  test.failing(
-    "DO block is not hoisted above the table its body uses",
-    async () => {
-      const o = await order([
-        "do $$ begin if not exists (select 1 from pg_policies where policyname = 'p') then create policy p on public.t using (true); end if; end $$",
-        "create table public.t (a int)",
-      ]);
-      expect(before(o, "create table", "do $$")).toBe(true);
-    },
-  );
+  test("DO block is not hoisted above the table its body uses", async () => {
+    const o = await order([
+      "do $$ begin if not exists (select 1 from pg_policies where policyname = 'p') then create policy p on public.t using (true); end if; end $$",
+      "create table public.t (a int)",
+    ]);
+    expect(before(o, "create table", "do $$")).toBe(true);
+  });
 
-  test.failing("quoted enum created in a DO body is provided", async () => {
+  test("quoted enum created in a DO body is provided", async () => {
     const sql = [
       'create table public.c (s public."MyEnum")',
       `do $$ begin create type public."MyEnum" as enum ('a'); end $$`,
@@ -464,40 +440,31 @@ describe("#658 / CLI-3275 DO blocks are hoisted and scanned with a regex", () =>
     expect(await codes(sql, "UNRESOLVED_DEPENDENCY")).toEqual([]);
   });
 
-  test.failing(
-    "unqualified enum created in a DO body is provided",
-    async () => {
-      const sql = [
-        "create table public.c (s mood)",
-        "do $$ begin create type mood as enum ('a'); end $$",
-      ];
-      expect(await codes(sql, "UNRESOLVED_DEPENDENCY")).toEqual([]);
-    },
-  );
+  test("unqualified enum created in a DO body is provided", async () => {
+    const sql = [
+      "create table public.c (s mood)",
+      "do $$ begin create type mood as enum ('a'); end $$",
+    ];
+    expect(await codes(sql, "UNRESOLVED_DEPENDENCY")).toEqual([]);
+  });
 
-  test.failing(
-    "commented-out CREATE TYPE in a DO body is not a producer",
-    async () => {
-      const sql = [
-        "create type public.mood as enum ('a')",
-        "do $$ begin -- create type public.mood as enum ('x')\n perform 1; end $$",
-      ];
-      expect(await codes(sql, "DUPLICATE_PRODUCER")).toEqual([]);
-    },
-  );
+  test("commented-out CREATE TYPE in a DO body is not a producer", async () => {
+    const sql = [
+      "create type public.mood as enum ('a')",
+      "do $$ begin -- create type public.mood as enum ('x')\n perform 1; end $$",
+    ];
+    expect(await codes(sql, "DUPLICATE_PRODUCER")).toEqual([]);
+  });
 });
 
 describe("#660 / CLI-3277 unsupported statements sort before functions, views and indexes", () => {
-  test.failing(
-    "ALTER FUNCTION ... SET stays after CREATE FUNCTION",
-    async () => {
-      const o = await order([
-        "create function public.f() returns int language sql as 'select 1'",
-        "alter function public.f() set search_path = ''",
-      ]);
-      expect(before(o, "create function", "alter function")).toBe(true);
-    },
-  );
+  test("ALTER FUNCTION ... SET stays after CREATE FUNCTION", async () => {
+    const o = await order([
+      "create function public.f() returns int language sql as 'select 1'",
+      "alter function public.f() set search_path = ''",
+    ]);
+    expect(before(o, "create function", "alter function")).toBe(true);
+  });
 });
 
 describe("#661 / CLI-3278 source-order tie-break compares <input:N> as strings", () => {
@@ -512,7 +479,7 @@ describe("#661 / CLI-3278 source-order tie-break compares <input:N> as strings",
 });
 
 describe("#662 / CLI-3279 requires annotation signatures", () => {
-  test.failing("quoted type in the signature resolves", async () => {
+  test("quoted type in the signature resolves", async () => {
     const sql = [
       '-- pg-topo:requires function:public.f(public."My Type")\ncreate view public.v as select 1',
       'create type public."My Type" as (a int)',
@@ -522,7 +489,7 @@ describe("#662 / CLI-3279 requires annotation signatures", () => {
   });
 
   for (const spelled of ["decimal", "numeric(10,2)"]) {
-    test.failing(`${spelled} matches a numeric parameter`, async () => {
+    test(`${spelled} matches a numeric parameter`, async () => {
       const sql = [
         `-- pg-topo:requires function:public.f(${spelled})\ncreate view public.v as select 1`,
         "create function public.f(a numeric) returns int language sql as 'select 1'",
@@ -545,7 +512,7 @@ describe("#663 / CLI-3280 call argument types are inferred from literals and mat
       "public.g(1)",
     ],
   ] as const) {
-    test.failing(label, async () => {
+    test(label, async () => {
       const o = await order([
         `create function public.caller() returns int language sql as $q$ select ${call} $q$`,
         "create domain public.d as int",
@@ -557,7 +524,7 @@ describe("#663 / CLI-3280 call argument types are inferred from literals and mat
 });
 
 describe("#664 / CLI-3281 unqualified references in SQL function bodies are ignored", () => {
-  test.failing("unqualified function call", async () => {
+  test("unqualified function call", async () => {
     const o = await order([
       "create function public.c() returns int language sql as $q$ select g(1) $q$",
       "create function public.g(a int) returns int language sql as 'select 1'",
@@ -565,7 +532,7 @@ describe("#664 / CLI-3281 unqualified references in SQL function bodies are igno
     expect(before(o, "public.g(a int)", "public.c()")).toBe(true);
   });
 
-  test.failing("unqualified relation", async () => {
+  test("unqualified relation", async () => {
     const o = await order([
       "create function public.n() returns bigint language sql as $q$ select count(*) from v $q$",
       "create view public.v as select 1 as x",
@@ -641,7 +608,7 @@ describe("#667 / CLI-3284 ALTER SEQUENCE OWNER TO sorts after OWNED BY", () => {
 });
 
 describe("#668 / CLI-3285 primary key and unique index on the same columns", () => {
-  test.failing("not reported as DUPLICATE_PRODUCER", async () => {
+  test("not reported as DUPLICATE_PRODUCER", async () => {
     const sql = [
       "create table public.t (id int)",
       "alter table only public.t add constraint t_pkey primary key (id)",
@@ -650,22 +617,19 @@ describe("#668 / CLI-3285 primary key and unique index on the same columns", () 
     expect(await codes(sql)).toEqual([]);
   });
 
-  test.failing(
-    "duplicate key producer does not drag an FK ALTER past later readers",
-    async () => {
-      const o = await order([
-        "create materialized view public.mv as select c3 from public.t1",
-        "create unique index ux on public.t1 (c1)",
-        "alter table public.t1 add column c3 date references public.t1 (c1)",
-        "create table public.t1 (c1 date primary key)",
-      ]);
-      expect(before(o, "add column c3", "materialized view")).toBe(true);
-    },
-  );
+  test("duplicate key producer does not drag an FK ALTER past later readers", async () => {
+    const o = await order([
+      "create materialized view public.mv as select c3 from public.t1",
+      "create unique index ux on public.t1 (c1)",
+      "alter table public.t1 add column c3 date references public.t1 (c1)",
+      "create table public.t1 (c1 date primary key)",
+    ]);
+    expect(before(o, "add column c3", "materialized view")).toBe(true);
+  });
 });
 
 describe("#669 / CLI-3286 ALTER EVENT TRIGGER OWNER TO", () => {
-  test.failing("resolves the schema-less event trigger", async () => {
+  test("resolves the schema-less event trigger", async () => {
     const sql = [
       "alter event trigger e owner to postgres",
       "create event trigger e on ddl_command_end execute function public.f()",
@@ -676,7 +640,7 @@ describe("#669 / CLI-3286 ALTER EVENT TRIGGER OWNER TO", () => {
 });
 
 describe("#670 / CLI-3287 CREATE RECURSIVE VIEW", () => {
-  test.failing("does not report itself as unresolved", async () => {
+  test("does not report itself as unresolved", async () => {
     expect(
       await codes([
         "create recursive view public.rv (n) as select 1 union all select n + 1 from rv where n < 3",
@@ -686,7 +650,7 @@ describe("#670 / CLI-3287 CREATE RECURSIVE VIEW", () => {
 });
 
 describe("#671 / CLI-3288 SELECT ... INTO", () => {
-  test.failing("provides the table it creates", async () => {
+  test("provides the table it creates", async () => {
     const o = await order([
       "create view public.w as select * from public.newt",
       "select 1 as x into public.newt",
@@ -696,7 +660,7 @@ describe("#671 / CLI-3288 SELECT ... INTO", () => {
 });
 
 describe("#672 / CLI-3289 CREATE FOREIGN DATA WRAPPER ... HANDLER", () => {
-  test.failing("depends on the handler function", async () => {
+  test("depends on the handler function", async () => {
     const o = await order([
       "create foreign data wrapper w handler public.h",
       "create function public.h() returns fdw_handler language c as 'x'",
@@ -716,7 +680,7 @@ describe("#673 / CLI-3290 subscriptions require a local publication", () => {
 });
 
 describe("#674 / CLI-3291 externalProviders function entries", () => {
-  test.failing("signature-less provider satisfies a call", async () => {
+  test("signature-less provider satisfies a call", async () => {
     const r = await analyzeAndSort(
       ["create view public.v as select ext.f(1, 2)"],
       {

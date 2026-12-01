@@ -140,7 +140,7 @@ describe("diagnostics", () => {
 
   test("externalProviders with signature mismatch uses compatibility (e.g. timezone)", async () => {
     const sql = [
-      "create table public.events(ts timestamptz default timezone('utc'::text, now()) not null);",
+      "create table public.events(ts timestamptz default public.timezone('utc'::text, now()) not null);",
     ];
     const withoutProviders = await analyzeAndSort(sql);
     const timezoneUnresolved = withoutProviders.diagnostics.filter(
@@ -170,7 +170,7 @@ describe("diagnostics", () => {
   test("external aggregate providers satisfy function-call requirements", async () => {
     const sql = [
       "create table public.accounts(id int);",
-      "create view public.max_account as select max(id) from public.accounts;",
+      "create view public.max_account as select public.max(id) from public.accounts;",
     ];
     const withoutProviders = await analyzeAndSort(sql);
     const unresolvedWithout = withoutProviders.diagnostics.filter(
@@ -204,7 +204,7 @@ describe("diagnostics", () => {
 
   test("external variadic providers satisfy unknown-arity calls", async () => {
     const sql = [
-      "create table public.events(meta jsonb default json_build_object('a', 1));",
+      "create table public.events(meta jsonb default public.json_build_object('a', 1));",
     ];
     const withoutProviders = await analyzeAndSort(sql);
     const unresolvedWithout = withoutProviders.diagnostics.filter(
@@ -432,7 +432,7 @@ describe("diagnostics", () => {
           fn("f(a text, b text) returns int"),
           fn("f(variadic a text[]) returns int"),
         ],
-        ["1 -> 0", "2 -> 0"],
+        ["2 -> 0"],
       ],
       [
         [

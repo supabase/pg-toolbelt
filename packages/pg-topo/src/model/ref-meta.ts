@@ -73,8 +73,7 @@ const TYPE_ALIASES: Record<string, string> = {
   smallserial: "int2",
 };
 
-const canonicalTypeName = (name: string): string =>
-  TYPE_ALIASES[name] ?? name;
+const canonicalTypeName = (name: string): string => TYPE_ALIASES[name] ?? name;
 
 const POLYMORPHIC = new Set([
   "any",
