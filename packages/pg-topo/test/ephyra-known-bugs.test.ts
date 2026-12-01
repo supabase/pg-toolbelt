@@ -313,7 +313,7 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(r).toContain("type:public.ct");
   });
 
-  test.failing("trigger WHEN calls require the function", async () => {
+  test("trigger WHEN calls require the function", async () => {
     const r = await requiresOf(
       [
         "create trigger tr before insert on public.t for each row when (public.p(new.a)) execute function public.tf()",
@@ -321,7 +321,7 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
         "create function public.p(int) returns bool language sql as 'select true'",
         "create function public.tf() returns trigger language plpgsql as $$ begin return new; end $$",
       ],
-      "trigger",
+      "create trigger",
     );
     expect(r.some((x) => x.startsWith("function:public.p"))).toBe(true);
   });
