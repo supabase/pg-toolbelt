@@ -153,7 +153,7 @@ export const typeRules: Record<string, KindRules> = {
     },
     attributes: {
       values: {
-        alter: (fact, from, to, view, sourceView) => {
+        alter: (fact, from, to, view, sourceView, staysInPlace) => {
           const id = fact.id as { schema: string; name: string };
           const relName = rel(id.schema, id.name);
           const oldValues = (from as string[] | null) ?? [];
@@ -259,8 +259,9 @@ export const typeRules: Record<string, KindRules> = {
                 view.get(e.from) !== undefined &&
                 // a column that exists only in the DESIRED state is being
                 // created by this same plan (already with the new type) —
-                // there is nothing to migrate
-                sourceView.get(e.from) !== undefined,
+                // there is nothing to migrate; the same for one it rebuilds
+                sourceView.get(e.from) !== undefined &&
+                staysInPlace?.(e.from) !== false,
             )
             .map(
               (e) =>

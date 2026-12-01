@@ -95,6 +95,7 @@ describe("eventTrigger stays rebuildable (backing-function demolition)", () => {
         edge: { from: et.id, to: fnId, kind: "depends" },
         transition: "replaced",
         isRetyped: () => false,
+        isMigrated: () => false,
         source,
       }),
     ).toEqual({ kind: "rebuild" });

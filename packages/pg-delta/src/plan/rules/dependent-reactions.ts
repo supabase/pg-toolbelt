@@ -24,14 +24,19 @@ export type DependencyTransition = "replaced" | "recreatedInPlace" | "retyped";
  *    its satellites (stateless kinds, or a STORED generated column whose data
  *    is derived)
  *  - `migrate`: the dependent stays; an in-place statement moves it across.
- *    `renderedBy` says who renders it: the dependent's rule (`migrateAcross`)
- *    or the dependency's own alter (the enum rebuild's ALTER COLUMN TYPE). A
- *    migrated column is itself retyped, so its dependents are walked next.
+ *    `renderedBy` says who renders it: the dependent's rule (`migrateAcross`),
+ *    the dependency's own alter (the enum rebuild's ALTER COLUMN TYPE), or the
+ *    same migration of the inheritance parent's column, which PostgreSQL
+ *    recurses to the child. A migrated column is itself retyped, so its
+ *    dependents are walked next.
  *  - `postgresHandles`: nothing to do
  *  - `refuse`: plan-time error naming both objects */
 export type DependentReaction =
   | { kind: "rebuild" }
-  | { kind: "migrate"; renderedBy: "dependent" | "dependency" }
+  | {
+      kind: "migrate";
+      renderedBy: "dependent" | "dependency" | "inheritanceParent";
+    }
   | { kind: "postgresHandles" }
   | { kind: "refuse" };
 
@@ -44,6 +49,8 @@ export interface ReactionQuery {
   transition: DependencyTransition;
   /** encoded ids retyped by this plan (seeds + migrated columns) */
   isRetyped: (key: string) => boolean;
+  /** encoded ids of columns moved across a dependency by their own rule */
+  isMigrated: (key: string) => boolean;
   source: FactView;
 }
 
@@ -71,6 +78,7 @@ const STATELESS = [
   "index",
   "function",
   "procedure",
+  "aggregate",
   "view",
   "materializedView",
   "rule",
@@ -82,6 +90,43 @@ const STATELESS = [
 
 const isGenerated = (q: ReactionQuery): boolean =>
   p(q.dependent, "generatedExpr") != null;
+
+// A column redeclared by an inheritance child (or a partition) is the same
+// column as its parent's: PostgreSQL rejects ALTER COLUMN … TYPE on the child
+// ("cannot alter inherited column") and recurses the parent's to it.
+const inheritsMigratedColumn = (q: ReactionQuery): boolean => {
+  const col = q.dependent.id as { schema: string; table: string; name: string };
+  const seen = new Set<string>();
+  const parentsOf = (table: { schema: string; name: string }) => {
+    const fact = q.source.get({ kind: "table", ...table });
+    if (fact === undefined) return [];
+    return [
+      p(fact, "parentTable"),
+      ...((p(fact, "inheritsAlso") as unknown[] | undefined) ?? []),
+    ].filter((t) => t != null) as { schema: string; name: string }[];
+  };
+  const walk = (table: { schema: string; name: string }): boolean =>
+    parentsOf(table).some((parent) => {
+      const key = `${parent.schema}.${parent.name}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      const column = q.source.get({
+        kind: "column",
+        schema: parent.schema,
+        table: parent.name,
+        name: col.name,
+      });
+      if (column === undefined) return walk(parent);
+      return q.source
+        .outgoingEdges(column.id)
+        .some(
+          (e) =>
+            e.kind === "depends" &&
+            encodeId(e.to) === encodeId(q.dependency.id),
+        );
+    });
+  return walk({ schema: col.schema, name: col.table });
+};
 
 // PostgreSQL rebuilds a foreign key itself when ONE end is retyped, but checks
 // the pair at that moment: retyping both ends fails on the first ALTER
@@ -107,18 +152,27 @@ const REACTIONS: readonly ReactionEntry[] = [
     edges: "any",
     reaction: REBUILD,
   },
+  // A STORED generated column's data is derived: it is rebuilt across any
+  // change to what its expression reads (a function, a collation, a column).
+  {
+    dependents: ["column"],
+    on: ["function", "collation", "column"],
+    transitions: ["replaced"],
+    when: isGenerated,
+    reaction: REBUILD,
+  },
+  {
+    dependents: ["column"],
+    on: ["collation"],
+    transitions: ["replaced"],
+    when: inheritsMigratedColumn,
+    reaction: { kind: "migrate", renderedBy: "inheritanceParent" },
+  },
   {
     dependents: ["column"],
     on: ["collation"],
     transitions: ["replaced"],
     reaction: { kind: "migrate", renderedBy: "dependent" },
-  },
-  {
-    dependents: ["column"],
-    on: ["function"],
-    transitions: ["replaced"],
-    when: isGenerated,
-    reaction: REBUILD,
   },
   {
     dependents: ["column"],
@@ -139,6 +193,23 @@ const REACTIONS: readonly ReactionEntry[] = [
       "publicationRel",
     ],
     transitions: ["retyped"],
+    reaction: REBUILD,
+  },
+  {
+    dependents: ["column"],
+    on: ["column"],
+    transitions: ["retyped"],
+    when: isGenerated,
+    reaction: REBUILD,
+  },
+  // A column migrated across its collation passes through the default
+  // collation, under which a CHECK that relies on the collation (a
+  // case-insensitive IN list) can fail; it is re-added after the move back.
+  {
+    dependents: ["constraint"],
+    transitions: ["retyped"],
+    when: (q) =>
+      p(q.dependent, "type") === "c" && q.isMigrated(encodeId(q.dependency.id)),
     reaction: REBUILD,
   },
   {

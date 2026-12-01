@@ -98,6 +98,9 @@ export type AttributeRule =
         to: PayloadValue,
         view: FactView,
         sourceView: FactView,
+        /** whether the plan keeps a fact as it is, neither dropping nor
+         *  replacing it (see `drop`) */
+        staysInPlace?: (id: StableId) => boolean,
       ) => ActionSpec | ActionSpec[];
       /** How this in-place alter changes the fact for its surviving
        *  dependents; `rules/dependent-reactions` decides what each dependent

@@ -16,6 +16,7 @@ import { cascadesToChildren } from "../rule-flags.ts";
 import type { ReplaceRootChange, RulesForId } from "../rules.ts";
 import {
   type DependencyTransition,
+  type DependentReaction,
   DependentRefusedError,
   reactionFor,
   type Refusal,
@@ -192,31 +193,59 @@ export function expandReplacements(
   const migrations = new Map<string, Fact[]>();
   {
     const fullDestroy = new Set([...removed.keys(), ...replaceIds]);
-    const targets = new Set([...fullDestroy, ...transitionOf.keys()]);
     const isRetyped = (key: string): boolean =>
       transitionOf.get(key) === "retyped";
-    const refusals: Refusal[] = [];
+    // columns moved across a dependency by their own rule (`migrateAcross`)
+    const migrated = new Set<string>();
+    // A fact is walked once per state it reaches: changed (retyped or
+    // re-created in place), then again if it ends up destroyed, so every
+    // change that reaches a dependent gets its own reaction.
+    const walkedAs = new Map<string, "changed" | "destroyed">();
+    const worklist: string[] = [];
+    const enqueue = (key: string): void => {
+      const state = fullDestroy.has(key) ? "destroyed" : "changed";
+      const walked = walkedAs.get(key);
+      if (walked === state || walked === "destroyed") return;
+      walkedAs.set(key, state);
+      worklist.push(key);
+    };
+    // Migrate and refuse only stand while the dependent survives the plan; a
+    // later rebuild of the dependent, or of an ancestor, supersedes them.
+    const pending = new Map<
+      string,
+      {
+        fromKey: string;
+        toKey: string;
+        dependency: Fact;
+        transition: DependencyTransition;
+        reaction: Exclude<
+          DependentReaction,
+          { kind: "rebuild" | "postgresHandles" }
+        >;
+      }
+    >();
+    for (const key of fullDestroy) enqueue(key);
+    for (const key of transitionOf.keys()) enqueue(key);
     // Reverse-dependency reachability from the initial targets (O(reachable),
     // not O(edges × rounds)).
-    const worklist = [...targets];
     while (worklist.length > 0) {
       const toKey = worklist.pop() as string;
       // Scan childrenOf as well as incoming `depends`. Views/policies often
       // depend on columns, not the table; partitions hang off the schema and
-      // are found via inherit `depends` on the parent table itself. Children
-      // stay scan-only here — ancestor trim + subtree recreate own them.
+      // are found via inherit `depends` on the parent table itself. A child of
+      // a destroyed fact is destroyed with it; ancestor trim + subtree
+      // recreate own it.
       const toFact = source.getByEncoded(toKey);
       if (toFact !== undefined && fullDestroy.has(toKey)) {
         for (const child of source.childrenOf(toFact.id)) {
           const childKey = encodeId(child.id);
-          if (targets.has(childKey)) continue;
-          targets.add(childKey);
-          worklist.push(childKey);
+          fullDestroy.add(childKey);
+          enqueue(childKey);
         }
       }
       for (const edge of source.incomingEdgesByEncoded(toKey)) {
         const fromKey = encodeId(edge.from);
-        if (targets.has(fromKey)) continue;
+        if (fullDestroy.has(fromKey)) continue;
         const dependent = source.get(edge.from);
         if (!dependent || !desired.has(edge.from)) continue;
         // An extension MEMBER whose owning extension this plan DESTROYS (drop
@@ -239,12 +268,10 @@ export function expandReplacements(
           );
         if (vanishesWithExtension) {
           fullDestroy.add(fromKey);
-          targets.add(fromKey);
-          worklist.push(fromKey);
+          enqueue(fromKey);
           continue;
         }
         if (toFact === undefined) continue;
-        // a child of a destroyed fact is destroyed with it
         const transition = fullDestroy.has(toKey)
           ? "replaced"
           : (transitionOf.get(toKey) ?? "replaced");
@@ -254,14 +281,18 @@ export function expandReplacements(
           edge,
           transition,
           isRetyped,
+          isMigrated: (key) => migrated.has(key),
           source,
         });
-        if (reaction.kind === "postgresHandles") continue;
+        const pairKey = `${fromKey}\0${toKey}`;
+        if (reaction.kind === "postgresHandles") {
+          pending.delete(pairKey);
+          continue;
+        }
         if (reaction.kind === "rebuild") {
           replaceIds.add(fromKey);
           fullDestroy.add(fromKey);
-          targets.add(fromKey);
-          worklist.push(fromKey);
+          enqueue(fromKey);
           continue;
         }
         // Migrating or refusing only matters while the desired dependent still
@@ -270,20 +301,52 @@ export function expandReplacements(
         const keepsDependency = desired
           .outgoingEdges(edge.from)
           .some((e) => e.kind === edge.kind && encodeId(e.to) === toKey);
-        if (!keepsDependency || !desired.has(toFact.id)) continue;
-        if (reaction.kind === "refuse") {
-          refusals.push({ dependent: fromKey, dependency: toKey, transition });
+        if (!keepsDependency || !desired.has(toFact.id)) {
+          pending.delete(pairKey);
           continue;
         }
-        if (reaction.renderedBy === "dependent") {
-          const list = migrations.get(fromKey) ?? [];
-          list.push(toFact);
-          migrations.set(fromKey, list);
-        }
+        pending.set(pairKey, {
+          fromKey,
+          toKey,
+          dependency: toFact,
+          transition,
+          reaction,
+        });
+        if (reaction.kind === "refuse") continue;
         transitionOf.set(fromKey, "retyped");
-        targets.add(fromKey);
-        worklist.push(fromKey);
+        // a column first walked as retyped is walked again once it is also
+        // migrated: some dependents react to the migration itself
+        if (reaction.renderedBy === "dependent" && !migrated.has(fromKey)) {
+          migrated.add(fromKey);
+          if (walkedAs.get(fromKey) === "changed") worklist.push(fromKey);
+        }
+        enqueue(fromKey);
       }
+    }
+    const survives = (key: string): boolean => {
+      if (fullDestroy.has(key)) return false;
+      let ancestor = source.getByEncoded(key)?.parent;
+      while (ancestor !== undefined) {
+        if (fullDestroy.has(encodeId(ancestor))) return false;
+        ancestor = source.get(ancestor)?.parent;
+      }
+      return true;
+    };
+    const refusals: Refusal[] = [];
+    for (const p of pending.values()) {
+      if (!survives(p.fromKey)) continue;
+      if (p.reaction.kind === "refuse") {
+        refusals.push({
+          dependent: p.fromKey,
+          dependency: p.toKey,
+          transition: p.transition,
+        });
+        continue;
+      }
+      if (p.reaction.renderedBy !== "dependent") continue;
+      const list = migrations.get(p.fromKey) ?? [];
+      list.push(p.dependency);
+      migrations.set(p.fromKey, list);
     }
     if (refusals.length > 0) throw new DependentRefusedError(refusals);
     // ── survivors wiped as a side effect of a create / drop of this plan ───

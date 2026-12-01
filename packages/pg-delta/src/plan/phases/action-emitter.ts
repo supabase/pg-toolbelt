@@ -833,6 +833,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
         s.to,
         projectedDesired,
         source,
+        staysInPlace,
       );
       for (const spec of Array.isArray(specs) ? specs : [specs]) {
         pushAction("alter", spec, {

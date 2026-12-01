@@ -316,15 +316,8 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
         'cannot alter table "t2" because column "t1.r" uses its row type',
     },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/678 - the enum rebuild creates the type without its privileges, with a commit
-  // boundary in the plan (another enum gains a value).
-  [
-    "type-ops--enum-remove-label-keeps-public-revoke-with-add-value:forward",
-    {
-      failure: 'set acl:(type:public.mood).PUBLIC.privileges: ["USAGE"] -> []',
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/698 - a collation-only column change drops and re-adds the column, so its values are lost and any dependent blocks the drop.
+  // https://github.com/supabase/pg-toolbelt/issues/698 - a collation-only column change drops and re-adds the column, so its values
+  // are lost (a STORED generated column reading it and a publication row filter over it are rebuilt around the drop).
   [
     "alter-column-type--collation-change-keeps-data",
     { failure: '"public"."t": 1 -> 1 rows' },
@@ -333,15 +326,10 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "alter-column-type--collation-change-read-by-begin-atomic",
     { failure: '"public"."t": 1 -> 1 rows' },
   ],
-  // PG 15+ refuses the drop; PG 14 drops the generated column with it, so the proof reports drift.
   [
     "alter-column-type--collation-change-read-by-generated",
-    {
-      failure:
-        /cannot drop column c of table public\.t because other objects depend on it|proof failed\s+drift:\s+add column:public\.t\.g\b/,
-    },
+    { failure: '"public"."t": 1 -> 1 rows' },
   ],
-  // The publication membership is rebuilt around the column; the column's values are still lost.
   [
     "publication-operations--row-filter-column-collation-change",
     { failure: '"public"."t": 1 -> 1 rows' },
@@ -350,80 +338,25 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "alter-column-type--collation-fk-both-ends-nondeterministic",
     { failure: 'column "code" of relation "parent" contains null values' },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/635 - the collation is dropped and re-created while an index, a CHECK, a generated
-  // expression, or an inheritance child's redeclared column uses it. PG 14 drops the generated column with the collation instead.
+  // https://github.com/supabase/pg-toolbelt/issues/635 - the unique index is rebuilt across the collation re-create, which drops
+  // the table's REPLICA IDENTITY USING INDEX designation.
   [
     "collation-ops--locale-change-replica-identity-index",
     {
-      failure:
-        "cannot drop collation public.co because other objects depend on it",
+      failure: 'set table:public.t.replicaIdentityIndex: null -> "t_name_key"',
     },
   ],
-  [
-    "collation-ops--locale-change-used-by-check-column",
-    {
-      failure:
-        "cannot drop collation public.ci because other objects depend on it",
-    },
-  ],
-  [
-    "collation-ops--locale-change-redeclared-inherited-column",
-    {
-      failure:
-        "cannot drop collation public.co because other objects depend on it",
-    },
-  ],
-  [
-    "collation-ops--locale-change-used-in-generated-expression",
-    {
-      failure:
-        /cannot drop collation public\.co because other objects depend on it|proof failed\s+drift:\s+add column:public\.t\.g\b/,
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/635 - with the column also retyped, the collation re-create and the retype form a cycle.
+  // https://github.com/supabase/pg-toolbelt/issues/635 - with the column also retyped, the retype both releases and consumes the
+  // re-created collation, so it cycles with the collation's DROP + CREATE.
   [
     "collation-ops--locale-change-and-column-retype",
     { failure: /dependency cycle among[\s\S]*DROP COLLATION "public"\."co"/ },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/636 - the function is dropped while a generated column still calls it (here the
-  // column also uses a re-created collation, or an enum that loses a label). PG 14 drops the column with the function, so the proof
-  // reports drift, or the enum rebuild then retypes a column that no longer exists.
-  [
-    "collation-ops--locale-change-and-function-replace-used-by-generated",
-    {
-      failure:
-        /cannot drop function public\.norm\(text\) because other objects depend on it|proof failed\s+drift:\s+add column:public\.t\.g\b/,
-    },
-  ],
+  // https://github.com/supabase/pg-toolbelt/issues/636 - the STORED generated column is now rebuilt around the function replace,
+  // but the function body names the enum unqualified, and apply runs with search_path = pg_catalog.
   [
     "type-ops--enum-remove-label-and-function-replace-used-by-generated",
-    {
-      failure:
-        /cannot drop function public\.to_mood\(integer\) because other objects depend on it|column "m" does not exist|proof failed\s+drift:\s+add column:public\.t\.m\b/,
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/636 - with the generated column also retyped, the function replace and the retype form a cycle.
-  [
-    "function-ops--widen-return-and-generated-column",
-    {
-      failure:
-        /dependency cycle among[\s\S]*DROP FUNCTION "public"\."f"\(integer\)/,
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/699 - an aggregate is not rebuilt when its state function is dropped and re-created, so the drop is refused.
-  [
-    "aggregate-operations--sfunc-replaced",
-    {
-      failure:
-        "cannot drop function public.add_int(integer,integer) because other objects depend on it",
-    },
-  ],
-  [
-    "type-ops--enum-remove-label-used-by-aggregate-stype:forward",
-    {
-      failure:
-        "cannot drop function public.pick(public.mood,public.mood) because other objects depend on it",
-    },
+    { failure: 'type "mood" does not exist' },
   ],
   // https://github.com/supabase/pg-toolbelt/issues/701 - a typed table's column is added or dropped with ALTER TABLE as well as through ALTER TYPE ... CASCADE.
   [
