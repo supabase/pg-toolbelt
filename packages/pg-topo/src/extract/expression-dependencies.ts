@@ -25,7 +25,6 @@ import {
 } from "./shared-refs.ts";
 
 type ExpressionDependencyOptions = {
-  qualifiedOnly: boolean;
   /** Harvesting a routine body: unqualified names bind only locally. */
   inBody: boolean;
 };
@@ -200,8 +199,8 @@ const SKIPPED_FIELDS = new Set([
   // Extracted per element with the new schema as default.
   "CreateSchemaStmt.schemaElts",
 ]);
-const QUALIFIED_ONLY_FIELDS = new Set([
-  // Routine expressions follow the string-body policy.
+const BODY_FIELDS = new Set([
+  // Routine expressions follow the routine-body binding policy.
   "CreateFunctionStmt.sql_body",
   "FunctionParameter.defexpr",
 ]);
@@ -262,18 +261,18 @@ const DEF_ELEM_ARG_KINDS: Record<string, ObjectRef["kind"]> = {
   validator: "function",
 };
 
-type WalkScope = { qualifiedOnly: boolean; cteNames: Set<string> };
+type WalkScope = { inBody: boolean; cteNames: Set<string> };
 
 const scopeOf = (
   visit: AstVisit,
   options: ExpressionDependencyOptions,
 ): WalkScope => {
-  let qualifiedOnly = options.qualifiedOnly;
+  let inBody = options.inBody;
   const cteNames = new Set<string>();
   for (let current: AstVisit | undefined = visit; current; ) {
     const parent: AstVisit | undefined = current.parent;
-    if (parent && QUALIFIED_ONLY_FIELDS.has(`${parent.tag}.${current.field}`)) {
-      qualifiedOnly = true;
+    if (parent && BODY_FIELDS.has(`${parent.tag}.${current.field}`)) {
+      inBody = true;
     }
     const ctes = asRecord(current.node.withClause)?.ctes;
     for (const cte of Array.isArray(ctes) ? ctes : []) {
@@ -284,7 +283,7 @@ const scopeOf = (
     }
     current = parent;
   }
-  return { qualifiedOnly, cteNames };
+  return { inBody, cteNames };
 };
 
 const objtypeKind = (
@@ -366,7 +365,9 @@ const harvestReference = (
 ): boolean | void => {
   const requires = {
     push: (ref: ObjectRef) =>
-      sink.push(options.inBody ? withMeta(ref, { inBody: true }) : ref),
+      sink.push(
+        scopeOf(visit, options).inBody ? withMeta(ref, { inBody: true }) : ref,
+      ),
   };
   if (!visit.parent && SKIPPED_STATEMENTS.has(visit.tag)) {
     return false;
@@ -382,10 +383,9 @@ const harvestReference = (
   switch (visit.tag) {
     case "RangeVar": {
       if (typeof node.schemaname !== "string") {
-        const scope = scopeOf(visit, options);
         if (
-          scope.qualifiedOnly ||
-          (typeof node.relname === "string" && scope.cteNames.has(node.relname))
+          typeof node.relname === "string" &&
+          scopeOf(visit, options).cteNames.has(node.relname)
         ) {
           return;
         }
@@ -402,13 +402,6 @@ const harvestReference = (
       if (argKind === null) {
         return;
       }
-      const qualifiedParts = node.pct_type === true ? 3 : 2;
-      if (
-        nameParts.length < qualifiedParts &&
-        scopeOf(visit, options).qualifiedOnly
-      ) {
-        return;
-      }
       const ref =
         argKind && argKind !== "type"
           ? objectFromNameParts(argKind, nameParts)
@@ -420,10 +413,6 @@ const harvestReference = (
     }
     case "FuncCall": {
       const nameParts = extractNameParts(node.funcname);
-      const qualifiedOnly = scopeOf(visit, options).qualifiedOnly;
-      if (qualifiedOnly && nameParts.length < 2) {
-        return;
-      }
       const functionRefBase = objectFromNameParts("function", nameParts);
       if (functionRefBase) {
         requires.push(
@@ -441,7 +430,7 @@ const harvestReference = (
           ),
         );
       }
-      if (!qualifiedOnly && !options.inBody && nameParts.at(-1) === "nextval") {
+      if (!scopeOf(visit, options).inBody && nameParts.at(-1) === "nextval") {
         const sequenceRef = sequenceFromNextvalCall(node);
         if (sequenceRef) {
           requires.push(sequenceRef);
@@ -473,8 +462,7 @@ const harvestReference = (
       const name = nameParts.at(-1) ?? "";
       if (
         (kind !== "function" && kind !== "procedure" && kind !== "aggregate") ||
-        !/^[\p{L}_]/u.test(name) ||
-        (nameParts.length < 2 && scopeOf(visit, options).qualifiedOnly)
+        !/^[\p{L}_]/u.test(name)
       ) {
         return;
       }
@@ -531,7 +519,6 @@ export const addExpressionDependencies = (
   requires: ObjectRef[],
 ): void => {
   addExpressionDependenciesWithOptions(expressionNode, requires, {
-    qualifiedOnly: false,
     inBody: false,
   });
 };
@@ -541,7 +528,6 @@ const addBodyExpressionDependencies = (
   requires: ObjectRef[],
 ): void => {
   addExpressionDependenciesWithOptions(expressionNode, requires, {
-    qualifiedOnly: false,
     inBody: true,
   });
 };
