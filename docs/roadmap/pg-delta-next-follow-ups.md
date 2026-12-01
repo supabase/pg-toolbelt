@@ -2430,29 +2430,62 @@ updated.
 ## PR #680 review triage — pg-topo `grant … on all … in schema`
 
 PR #680 makes `GRANT` / `REVOKE … ON ALL … IN SCHEMA` depend on its schemas
-and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
+and marks them with `privilege.allInSchema`. The review identified these
+pre-existing issues on main:
 
-- **Deferred — tie the grant to the objects it covers** (Coly010). pg-topo
-  infers no dependency from the grant to the same-schema objects it covers. The
-  default `privileges` phase puts it after them, but an annotation or a cycle
-  can put it first. A false cycle is enough: two plpgsql functions that call
-  each other (`app.is_even` / `app.is_odd`) are valid SQL, but pg-topo reports
-  `CYCLE_DETECTED` and its cycles-last fallback puts
-  `revoke execute on all functions in schema app from public;` and
-  `grant execute on all functions in schema app to r;` before both functions.
-  Applied in that order on Postgres 17, both statements match no function:
-  `r` gets no grant of its own and PUBLIC keeps EXECUTE. Same on main and
-  1.0.0-alpha.8. Callers must handle `CYCLE_DETECTED` before running `ordered`.
-  The Supabase CLI's declarative sync does not use this fallback (it loads files
-  in input or manifest order and retries failures), so the CLI is not affected.
-  Coly's own example (`app.u` and `app.v` referencing each other inline) cannot
-  be created in any order. A fix needs its own design: Postgres applies the
-  grant only to objects that exist when it runs, so new edges can change which
-  objects it covers; "tables" spans views, partitions and foreign tables,
-  "routines" spans functions and procedures, and `serial` sequences are
-  provided only through an annotation; a grant with a `-- pg-topo:provides`
-  annotation can already have dependents, so new edges must not close a cycle.
-  The false cycle from plpgsql body references is the larger gap.
+- **Tie the grant to the objects it covers** (Coly010) — ✅ fixed for the
+  cycles-last fallback, the rest deferred. pg-topo infers no dependency from the
+  grant to the same-schema objects it covers; the default `privileges` phase
+  usually puts it after them. The fallback now does too: object grants and
+  revokes in that phase that nothing depends on go after the cyclic tail, unless
+  one that cannot move comes after them on the same family of objects (tables
+  and sequences, routines, or types and domains; any other kind counts as every
+  family). pg-topo drops a dependency inferred only from an executable PL/pgSQL
+  body expression when it would close a cycle, unless a statement that runs code
+  at load depends on that cyclic component (a populated `CREATE TABLE AS` or
+  materialized view, a `SELECT`, `UPDATE` or `DO`, or a routine or type a
+  `CREATE INDEX`, a `CREATE TABLE` with a stored generated column or an EXCLUDE
+  constraint, or an `ALTER TABLE` that adds a column, changes a column type or
+  generation expression, or adds a CHECK or EXCLUDE constraint requires, outside
+  its own component); such a component keeps the dependencies it already
+  selected and reports its cycle. For example, plpgsql `app.is_even` /
+  `app.is_odd` calling each other, or a column default or inline CHECK calling a
+  plpgsql function that reads the table, now sort with no cycle, and `revoke
+  execute on all functions in schema app from public;` or `grant select on all
+  tables in schema app` runs after the objects it covers. By design: a phase
+  annotation out of `privileges`, or a `-- pg-topo:provides` that another
+  statement requires, keeps that grant, and same-family grants placed before it,
+  in fallback order. Still open: dependencies extracted from `language sql`
+  bodies stay hard and can still form cycles; `check_function_bodies = off` lets
+  PostgreSQL create string-form SQL routines before objects their bodies need,
+  and pg-delta's loader sets it. PostgreSQL resolves `BEGIN ATOMIC` dependencies
+  at `CREATE`, and PL/pgSQL declaration types such as `%TYPE` and `%ROWTYPE` at
+  `CREATE` when body checking is on; these must stay hard dependencies once
+  pg-topo extracts them. Callers must still handle `CYCLE_DETECTED` before
+  running `ordered`; the Supabase CLI's declarative sync starts in input or
+  manifest order and uses pg-topo's statement order only for load hints and
+  diagnostics. Coly's own example (`app.u` and `app.v` referencing each other
+  inline) cannot be created in any order.
+- **Deferred from #687 review (Coly010).** A dropped PL/pgSQL body dependency
+  leaves no trace in `graph.edges` or the diagnostics; `schema lint` renders
+  every non-cycle pg-topo diagnostic outside its error codes as a warning, so
+  reporting one needs an info severity first. A component a load-time statement
+  reaches keeps all its edges, which also reports a cycle when that statement
+  only reads a table whose default calls a recursive routine, or is a `CREATE
+  TABLE` or `ALTER TABLE` that names such a routine in a default beside an
+  expression that runs or adds a CHECK (even `NOT VALID`) calling it; ordering
+  just the statement after the dropped dependency's producer would avoid that.
+  The guard misses what pg-topo does not extract: `DO` body calls, index
+  expressions and predicates, `SET EXPRESSION` and inline `CREATE TABLE`
+  `EXCLUDE` expressions, partition bound expressions (`PARTITION OF … FOR
+  VALUES`, `ATTACH PARTITION`), casts to user types, and the link from `VALIDATE
+  CONSTRAINT` to its `ADD`; it also misses annotated statements pg-topo does not
+  classify, such as `INSERT` or `CALL`, and a cycle a routine in the table's own
+  component calls into, such as a generated column calling a function that reads
+  the table and also calls a recursive pair, or a phase annotation that moves
+  the table into the component it calls. In the cycle fallback a `GRANT CREATE
+  ON SCHEMA` can move after an `ALTER … OWNER` that needs it, which fails for a
+  non-superuser loader.
 - **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
   the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
   `create schema authorization app` does not provide `schema:app`, external
