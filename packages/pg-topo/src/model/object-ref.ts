@@ -65,9 +65,56 @@ const BUILTIN_TYPES = new Set([
   "bit",
   "void",
   "xml",
+  "anycompatible",
+  "anycompatiblearray",
+  "anycompatiblemultirange",
+  "anycompatiblenonarray",
+  "anycompatiblerange",
+  "anyenum",
+  "anymultirange",
+  "anynonarray",
+  "anyrange",
+  "cid",
+  "cstring",
+  "datemultirange",
+  "fdw_handler",
+  "index_am_handler",
+  "int4multirange",
+  "int8multirange",
+  "jsonpath",
+  "language_handler",
+  "macaddr8",
+  "nummultirange",
+  "pg_lsn",
+  "pg_snapshot",
+  "regcollation",
+  "table_am_handler",
+  "tid",
+  "timetz",
+  "tsm_handler",
+  "tsmultirange",
+  "tstzmultirange",
+  "txid_snapshot",
+  "xid",
+  "xid8",
 ]);
 
 export const DEFAULT_SCHEMA = "public";
+
+const SCHEMALESS_KINDS = new Set<ObjectKind>([
+  "schema",
+  "language",
+  "extension",
+  "foreign_data_wrapper",
+  "foreign_server",
+  "publication",
+  "subscription",
+  "role",
+  "event_trigger",
+]);
+
+export const isSchemalessKind = (kind: ObjectKind): boolean =>
+  SCHEMALESS_KINDS.has(kind);
 
 type IdentifierSource = "raw" | "ast";
 

@@ -3,11 +3,11 @@ import {
   parseSql as parseSqlScriptSync,
 } from "plpgsql-parser";
 import {
-  createObjectRef,
   createObjectRefFromAst,
   DEFAULT_SCHEMA,
   splitQualifiedName,
 } from "../model/object-ref.ts";
+import { type CallShape, metaOf, withMeta } from "../model/ref-meta.ts";
 import type { ObjectRef } from "../model/types.ts";
 import { asRecord } from "../utils/ast.ts";
 import { type AstVisit, walkAst } from "./ast-walk.ts";
@@ -21,10 +21,39 @@ import {
   relationFromRangeVarNode,
   roleNameFromRoleSpec,
   typeFromTypeNameNode,
+  typeKeyFromTypeNameNode,
 } from "./shared-refs.ts";
 
 type ExpressionDependencyOptions = {
   qualifiedOnly: boolean;
+  /** Harvesting a routine body: unqualified names bind only locally. */
+  inBody: boolean;
+  /** CTE names anywhere in the body: an unqualified match is not a table. */
+  cteNames?: Set<string>;
+};
+
+const collectCteNames = (
+  node: unknown,
+  names = new Set<string>(),
+): Set<string> => {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectCteNames(item, names);
+    }
+    return names;
+  }
+  const record = asRecord(node);
+  if (!record) {
+    return names;
+  }
+  const cte = asRecord(record.CommonTableExpr);
+  if (typeof cte?.ctename === "string") {
+    names.add(cte.ctename);
+  }
+  for (const value of Object.values(record)) {
+    collectCteNames(value, names);
+  }
+  return names;
 };
 
 const signaturePartFromTypeRef = (typeRef: ObjectRef): string =>
@@ -164,6 +193,27 @@ const inferFunctionCallSignature = (
     return part.endsWith("[]") ? `variadic ${part}` : "unknown";
   });
   return `(${signatureParts.join(",")})`;
+};
+
+const callShape = (functionCallNode: Record<string, unknown>): CallShape => {
+  const args = Array.isArray(functionCallNode.args)
+    ? functionCallNode.args
+    : [];
+  let named = false;
+  const castTypes = args.map((argNode) => {
+    if (asRecord(asRecord(argNode)?.NamedArgExpr)) {
+      named = true;
+      return null;
+    }
+    const typeCastNode = typeCastNodeFromExpression(argNode);
+    return typeCastNode ? typeKeyFromTypeNameNode(typeCastNode.typeName) : null;
+  });
+  return {
+    argc: args.length,
+    castTypes,
+    named,
+    variadic: functionCallNode.func_variadic === true,
+  };
 };
 
 // Where the node tag alone gives the wrong object kind or scope. Everything
@@ -329,15 +379,21 @@ const sequenceFromNextvalCall = (
   if (typeof constValue !== "string") {
     return null;
   }
+  // splitQualifiedName already applied identifier folding; folding again
+  // would lowercase a quoted name.
   const { schema, name } = splitQualifiedName(constValue, "raw");
-  return createObjectRef("sequence", name, schema ?? DEFAULT_SCHEMA);
+  return createObjectRefFromAst("sequence", name, schema ?? DEFAULT_SCHEMA);
 };
 
 const harvestReference = (
   visit: AstVisit,
-  requires: ObjectRef[],
+  sink: ObjectRef[],
   options: ExpressionDependencyOptions,
 ): boolean | void => {
+  const requires = {
+    push: (ref: ObjectRef) =>
+      sink.push(options.inBody ? withMeta(ref, { inBody: true }) : ref),
+  };
   if (!visit.parent && SKIPPED_STATEMENTS.has(visit.tag)) {
     return false;
   }
@@ -355,7 +411,9 @@ const harvestReference = (
         const scope = scopeOf(visit, options);
         if (
           scope.qualifiedOnly ||
-          (typeof node.relname === "string" && scope.cteNames.has(node.relname))
+          (typeof node.relname === "string" &&
+            (scope.cteNames.has(node.relname) ||
+              options.cteNames?.has(node.relname)))
         ) {
           return;
         }
@@ -397,15 +455,21 @@ const harvestReference = (
       const functionRefBase = objectFromNameParts("function", nameParts);
       if (functionRefBase) {
         requires.push(
-          createObjectRefFromAst(
-            "function",
-            functionRefBase.name,
-            functionRefBase.schema,
-            inferFunctionCallSignature(node),
+          withMeta(
+            createObjectRefFromAst(
+              "function",
+              functionRefBase.name,
+              functionRefBase.schema,
+              inferFunctionCallSignature(node),
+            ),
+            {
+              unqualified: metaOf(functionRefBase).unqualified,
+              call: callShape(node),
+            },
           ),
         );
       }
-      if (!qualifiedOnly && nameParts.at(-1) === "nextval") {
+      if (!qualifiedOnly && !options.inBody && nameParts.at(-1) === "nextval") {
         const sequenceRef = sequenceFromNextvalCall(node);
         if (sequenceRef) {
           requires.push(sequenceRef);
@@ -496,15 +560,19 @@ export const addExpressionDependencies = (
 ): void => {
   addExpressionDependenciesWithOptions(expressionNode, requires, {
     qualifiedOnly: false,
+    inBody: false,
   });
 };
 
-const addQualifiedExpressionDependencies = (
+const addBodyExpressionDependencies = (
   expressionNode: unknown,
   requires: ObjectRef[],
+  cteNames: Set<string>,
 ): void => {
   addExpressionDependenciesWithOptions(expressionNode, requires, {
-    qualifiedOnly: true,
+    qualifiedOnly: false,
+    inBody: true,
+    cteNames,
   });
 };
 
@@ -583,10 +651,11 @@ const pickPlpgsqlDelimiter = (bodyBlock: string): string => {
 const addHydratedPlpgsqlDependencies = (
   hydratedNode: unknown,
   requires: ObjectRef[],
+  cteNames: Set<string>,
 ): void => {
   if (Array.isArray(hydratedNode)) {
     for (const item of hydratedNode) {
-      addHydratedPlpgsqlDependencies(item, requires);
+      addHydratedPlpgsqlDependencies(item, requires, cteNames);
     }
     return;
   }
@@ -606,13 +675,13 @@ const addHydratedPlpgsqlDependencies = (
       record.valueExpr,
     ]) {
       if (sqlAst) {
-        addQualifiedExpressionDependencies(sqlAst, requires);
+        addBodyExpressionDependencies(sqlAst, requires, cteNames);
       }
     }
     return;
   }
   for (const child of Object.values(record)) {
-    addHydratedPlpgsqlDependencies(child, requires);
+    addHydratedPlpgsqlDependencies(child, requires, cteNames);
   }
 };
 
@@ -627,7 +696,11 @@ const addSqlRoutineBodyDependencies = (
   for (const parsedStatement of statements) {
     const statementAst = asRecord(parsedStatement)?.stmt;
     if (statementAst) {
-      addQualifiedExpressionDependencies(statementAst, requires);
+      addBodyExpressionDependencies(
+        statementAst,
+        requires,
+        collectCteNames(statementAst),
+      );
     }
   }
 };
@@ -660,7 +733,11 @@ const addPlpgsqlRoutineBodyDependencies = (
     asRecord(parsedFunction)?.plpgsql,
   )?.hydrated;
   if (hydratedPlpgsqlAst) {
-    addHydratedPlpgsqlDependencies(hydratedPlpgsqlAst, requires);
+    addHydratedPlpgsqlDependencies(
+      hydratedPlpgsqlAst,
+      requires,
+      collectCteNames(hydratedPlpgsqlAst),
+    );
   }
 };
 

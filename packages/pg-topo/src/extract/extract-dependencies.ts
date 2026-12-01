@@ -9,6 +9,7 @@ import {
   dedupeObjectRefs,
   splitQualifiedName,
 } from "../model/object-ref.ts";
+import { metaOf, type Params, withMeta } from "../model/ref-meta.ts";
 import type {
   AnnotationHints,
   ObjectRef,
@@ -33,12 +34,82 @@ import {
   relationFromRangeVarNode,
   roleNameFromRoleSpec,
   typeFromTypeNameNode,
+  typeKeyFromTypeNameNode,
 } from "./shared-refs.ts";
 
 type ExtractDependenciesResult = {
   provides: ObjectRef[];
   requires: ObjectRef[];
   privilege?: PrivilegeTarget;
+};
+
+const SERIAL_TYPES = new Set([
+  "serial",
+  "serial4",
+  "bigserial",
+  "serial8",
+  "smallserial",
+  "serial2",
+]);
+
+/** Objects PostgreSQL creates beside a column: identity/serial sequences. */
+const addImplicitColumnDeclarations = (
+  tableRef: ObjectRef,
+  columnDefinition: Record<string, unknown>,
+  provides: ObjectRef[],
+): void => {
+  const columnName = columnDefinition.colname;
+  if (typeof columnName !== "string") {
+    return;
+  }
+  const typeNames = extractNameParts(
+    asRecord(columnDefinition.typeName)?.names,
+  );
+  const isSerial =
+    typeNames.length === 1 && SERIAL_TYPES.has(typeNames[0] ?? "");
+  const constraints = Array.isArray(columnDefinition.constraints)
+    ? columnDefinition.constraints
+    : [];
+  const isIdentity =
+    (typeof columnDefinition.identity === "string" &&
+      columnDefinition.identity.length > 0) ||
+    constraints.some(
+      (item) =>
+        asRecord(asRecord(item)?.Constraint)?.contype === "CONSTR_IDENTITY",
+    );
+  if (isSerial || isIdentity) {
+    provides.push(
+      withMeta(
+        createObjectRefFromAst(
+          "sequence",
+          `${tableRef.name}_${columnName}_seq`,
+          tableRef.schema,
+        ),
+        { implicit: true },
+      ),
+    );
+  }
+};
+
+/** The index behind a PRIMARY KEY / UNIQUE constraint. */
+const addImplicitKeyIndex = (
+  tableRef: ObjectRef,
+  constraint: Record<string, unknown>,
+  columns: string[],
+  provides: ObjectRef[],
+): void => {
+  const explicitName =
+    typeof constraint.conname === "string" ? constraint.conname : undefined;
+  const name =
+    explicitName ??
+    (constraint.contype === "CONSTR_PRIMARY"
+      ? `${tableRef.name}_pkey`
+      : `${tableRef.name}_${columns.join("_")}_key`);
+  provides.push(
+    withMeta(createObjectRefFromAst("index", name, tableRef.schema), {
+      implicit: true,
+    }),
+  );
 };
 
 const privilegeObjectKindFromObjType = (objtype: unknown): string => {
@@ -138,16 +209,15 @@ const addKeyDependencies = (
     (constraint.contype === "CONSTR_PRIMARY" ||
       constraint.contype === "CONSTR_UNIQUE")
   ) {
-    const providedKey = keyRefForTableColumns(
-      tableRef,
-      constraintKeyColumns(
-        constraint,
-        typeof columnName === "string" ? columnName : undefined,
-      ),
+    const keyColumns = constraintKeyColumns(
+      constraint,
+      typeof columnName === "string" ? columnName : undefined,
     );
+    const providedKey = keyRefForTableColumns(tableRef, keyColumns);
     if (providedKey) {
       provides.push(providedKey);
     }
+    addImplicitKeyIndex(tableRef, constraint, keyColumns, provides);
   }
 };
 
@@ -177,6 +247,9 @@ const addTableElementKeys = (
     provides,
     requires,
   );
+  if (tableRef && columnDefinition) {
+    addImplicitColumnDeclarations(tableRef, columnDefinition, provides);
+  }
 };
 
 const extractCreateTableDependencies = (
@@ -279,6 +352,13 @@ const extractCreateFunctionDependencies = (
     ? statementNode.parameters
     : [];
   const signatureParts: string[] = [];
+  const params: Params = {
+    types: [],
+    minArgs: 0,
+    maxArgs: 0,
+    variadic: false,
+  };
+  let sawDefault = false;
 
   for (const parameterNode of parameters) {
     const functionParameter = asRecord(
@@ -297,16 +377,29 @@ const extractCreateFunctionDependencies = (
     signatureParts.push(
       argType ? parameterSignaturePart(argType, functionParameter) : "unknown",
     );
+    params.types.push(typeKeyFromTypeNameNode(functionParameter?.argType));
+    params.maxArgs += 1;
+    if (mode === "FUNC_PARAM_VARIADIC") {
+      params.variadic = true;
+      params.maxArgs = Number.POSITIVE_INFINITY;
+    } else if (functionParameter?.defexpr !== undefined) {
+      sawDefault = true;
+    } else if (!sawDefault) {
+      params.minArgs += 1;
+    }
   }
 
   const functionRef = objectFromNameParts(kind, functionNameParts);
   if (functionRef) {
     provides.push(
-      createObjectRefFromAst(
-        kind,
-        functionRef.name,
-        functionRef.schema,
-        `(${signatureParts.join(",")})`,
+      withMeta(
+        createObjectRefFromAst(
+          kind,
+          functionRef.name,
+          functionRef.schema,
+          `(${signatureParts.join(",")})`,
+        ),
+        { params },
       ),
     );
   }
@@ -734,6 +827,7 @@ const extractCreateRangeDependencies = (
     ? statementNode.params
     : [];
   let subtypeSignature = "unknown";
+  let subtypeKey: ReturnType<typeof typeKeyFromTypeNameNode> = null;
   for (const paramNode of params) {
     const defElem = asRecord(asRecord(paramNode)?.DefElem);
     if (!defElem || typeof defElem.defname !== "string") {
@@ -746,22 +840,40 @@ const extractCreateRangeDependencies = (
         ? `${typeRef.schema}.${typeRef.name}`
         : typeRef.name;
       subtypeSignature = `${subtypeName}${arraySuffixFromTypeNameNode(typeName)}`;
+      subtypeKey = typeKeyFromTypeNameNode(typeName);
     }
   }
 
   // PostgreSQL also creates range(lower, upper) and range(lower, upper, bounds)
   // constructor functions named after the range type.
   if (rangeRef) {
-    for (const signature of [
-      `(${subtypeSignature},${subtypeSignature})`,
-      `(${subtypeSignature},${subtypeSignature},text)`,
-    ]) {
+    for (const [signature, types] of [
+      [`(${subtypeSignature},${subtypeSignature})`, [subtypeKey, subtypeKey]],
+      [
+        `(${subtypeSignature},${subtypeSignature},text)`,
+        [
+          subtypeKey,
+          subtypeKey,
+          { schema: "pg_catalog", name: "text", array: false },
+        ],
+      ],
+    ] as const) {
       provides.push(
-        createObjectRefFromAst(
-          "function",
-          rangeRef.name,
-          rangeRef.schema,
-          signature,
+        withMeta(
+          createObjectRefFromAst(
+            "function",
+            rangeRef.name,
+            rangeRef.schema,
+            signature,
+          ),
+          {
+            params: {
+              types: [...types],
+              minArgs: types.length,
+              maxArgs: types.length,
+              variadic: false,
+            },
+          },
         ),
       );
     }
@@ -793,12 +905,27 @@ const extractCreateAggregateDependencies = (
   }
 
   if (aggregateRef) {
+    const aggregateArgTypes = argItems.map((argNode) =>
+      typeKeyFromTypeNameNode(
+        asRecord(asRecord(argNode)?.FunctionParameter)?.argType,
+      ),
+    );
     provides.push(
-      createObjectRefFromAst(
-        "aggregate",
-        aggregateRef.name,
-        aggregateRef.schema,
-        signatureParts.length > 0 ? `(${signatureParts.join(",")})` : "()",
+      withMeta(
+        createObjectRefFromAst(
+          "aggregate",
+          aggregateRef.name,
+          aggregateRef.schema,
+          signatureParts.length > 0 ? `(${signatureParts.join(",")})` : "()",
+        ),
+        {
+          params: {
+            types: aggregateArgTypes,
+            minArgs: aggregateArgTypes.length,
+            maxArgs: aggregateArgTypes.length,
+            variadic: false,
+          },
+        },
       ),
     );
   }
@@ -822,9 +949,10 @@ const extractAlterSequenceDependencies = (
     }
 
     const listItems = asRecord(defElem.arg)?.List;
+    // OWNED BY [schema.]table.column: the last part is the column.
     const nameParts = extractNameParts(asRecord(listItems)?.items);
     if (nameParts.length >= 2) {
-      const tableRef = objectFromNameParts("table", nameParts.slice(0, 2));
+      const tableRef = objectFromNameParts("table", nameParts.slice(0, -1));
       if (tableRef) {
         requires.push(tableRef);
       }
@@ -1324,22 +1452,51 @@ const filterSupersededRequires = (
   });
 };
 
+/** Every top-level DDL node that can carry IF NOT EXISTS. */
+const hasIfNotExists = (ast: unknown): boolean => {
+  const root = asRecord(ast);
+  if (!root) {
+    return false;
+  }
+  const inner = asRecord(Object.values(root)[0]);
+  return inner?.if_not_exists === true;
+};
+
 export const extractDependencies = (
   statementClass: StatementClass,
   ast: unknown,
   annotations: AnnotationHints,
-): ExtractDependenciesResult => {
+): ExtractDependenciesResult & {
+  declarations: ObjectRef[];
+  references: ObjectRef[];
+} => {
   const extracted = extractStatementRefs(statementClass, ast);
+  if (hasIfNotExists(ast)) {
+    for (const ref of extracted.provides) {
+      withMeta(ref, { ifNotExists: true });
+    }
+  }
+  const declarations = dedupeObjectRefs([
+    ...extracted.provides,
+    ...annotations.provides,
+  ]);
+  const references = [
+    ...filterSupersededRequires(extracted.requires, annotations.requires),
+    ...annotations.requires,
+    ...annotations.dependsOn,
+  ];
+  // The public lists stay as before: implicit children and unqualified body
+  // names are binding input only.
   return {
-    provides: dedupeObjectRefs([
-      ...extracted.provides,
-      ...annotations.provides,
-    ]),
-    requires: dedupeObjectRefs([
-      ...filterSupersededRequires(extracted.requires, annotations.requires),
-      ...annotations.requires,
-      ...annotations.dependsOn,
-    ]),
+    provides: declarations.filter((ref) => !metaOf(ref).implicit),
+    requires: dedupeObjectRefs(
+      references.filter((ref) => {
+        const meta = metaOf(ref);
+        return !(meta.inBody && meta.unqualified);
+      }),
+    ),
+    declarations,
+    references,
     ...(extracted.privilege === undefined
       ? {}
       : { privilege: extracted.privilege }),
