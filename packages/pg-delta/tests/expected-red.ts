@@ -345,33 +345,32 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
       failure: 'set acl:(type:public.mood).PUBLIC.privileges: ["USAGE"] -> []',
     },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/698 - a collation-only column change drops and re-adds the column, so its values are lost and any dependent blocks the drop.
-  [
-    "alter-column-type--collation-change-keeps-data",
-    { failure: '"public"."t": 1 -> 1 rows' },
-  ],
+  // https://github.com/supabase/pg-toolbelt/issues/698 - a collation-only column change runs in place (ALTER COLUMN ... TYPE <same>
+  // COLLATE ...), but PostgreSQL refuses it while a dependent reads the column; the dependent must be dropped and re-created around it (#684).
   [
     "alter-column-type--collation-change-read-by-begin-atomic",
-    { failure: '"public"."t": 1 -> 1 rows' },
+    {
+      failure: "cannot alter type of a column used by a function or procedure",
+    },
   ],
-  // PG 15+ refuses the drop; PG 14 drops the generated column with it, so the proof reports drift.
   [
     "alter-column-type--collation-change-read-by-generated",
-    {
-      failure:
-        /cannot drop column c of table public\.t because other objects depend on it|proof failed\s+drift:\s+add column:public\.t\.g\b/,
-    },
+    { failure: "cannot alter type of a column used by a generated column" },
   ],
   [
     "publication-operations--row-filter-column-collation-change",
     {
       failure:
-        "cannot drop column c of table public.t because other objects depend on it",
+        "cannot alter type of a column used by a publication WHERE clause",
     },
   ],
+  // PG 18 requires both ends of a foreign key to share a nondeterministic collation, so neither end can change first with the key in place.
   [
     "alter-column-type--collation-fk-both-ends-nondeterministic",
-    { failure: 'column "code" of relation "parent" contains null values' },
+    {
+      minMajor: 18,
+      failure: 'foreign key constraint "child_code_fkey" cannot be implemented',
+    },
   ],
   // https://github.com/supabase/pg-toolbelt/issues/635 - the collation is dropped and re-created while an index, a CHECK, a generated
   // expression, or an inheritance child's redeclared column uses it. PG 14 drops the generated column with the collation instead.

@@ -873,6 +873,8 @@ function columnRef(fact: Fact): {
  *  moment: a default that cannot be cast to the new type is dropped before
  *  TYPE and set after it, ADD IDENTITY needs NOT NULL and the final integer
  *  type, and an identity column rejects DROP DEFAULT and DROP NOT NULL.
+ *  DROP NOT NULL precedes TYPE because the cast can turn values into NULL
+ *  (a user-defined cast, or jsonb null on PG 18).
  *  Narrowing identity bounds precede the TYPE they would overflow, widening
  *  ones follow it. SET DEFAULT and SET NOT NULL share a rank: neither needs
  *  the other, and their default-first order (`after`) gives way to declared
@@ -880,13 +882,13 @@ function columnRef(fact: Fact): {
 export const COLUMN_STEP_RANK = {
   dropIdentity: 0,
   dropDefault: 1,
+  dropNotNull: 1,
   narrowBounds: 2,
   type: 3,
   widenBounds: 4,
   setDefault: 5,
   setNotNull: 5,
   addIdentity: 6,
-  dropNotNull: 7,
 } as const;
 export type ColumnStep = keyof typeof COLUMN_STEP_RANK;
 
