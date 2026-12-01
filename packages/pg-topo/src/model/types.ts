@@ -113,7 +113,8 @@ export type Diagnostic = {
 export type GraphEdgeReason =
   | "requires"
   | "requires_constraint_key"
-  | "requires_compatible";
+  | "requires_compatible"
+  | "all_in_schema_order";
 
 export type GraphEdge = {
   from: StatementId;

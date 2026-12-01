@@ -382,12 +382,12 @@ describe("privilege statements in the cycle fallback", () => {
       order: [0, 1, 5, 2, 3, 6, 4],
     },
     {
-      name: "a grant annotated into the bootstrap phase stays first",
+      name: "a grant annotated into the bootstrap phase still follows the functions it reaches",
       sql: [
         ...cycle,
         "-- pg-topo:phase bootstrap\ngrant execute on all functions in schema app to anon;",
       ],
-      order: [0, 3, 1, 2],
+      order: [0, 1, 2, 3],
     },
     {
       name: "a grant that provides what a view requires stays before it",
@@ -396,7 +396,7 @@ describe("privilege statements in the cycle fallback", () => {
         "-- pg-topo:provides table:app.marker\ngrant execute on all functions in schema app to anon;",
         "-- pg-topo:requires table:app.marker\ncreate view app.w as select 1 as x;",
       ],
-      order: [0, 3, 4, 1, 2],
+      order: [0, 1, 2, 3, 4],
     },
     ...[
       [
@@ -406,7 +406,7 @@ describe("privilege statements in the cycle fallback", () => {
         "revoke usage on sequence app.s from anon;",
       ],
       [
-        "procedure revoke holds a revoke on all functions",
+        "procedure revoke does not hold a revoke on all functions before the functions",
         "create procedure app.p() language sql as $$ select 1 $$;",
         "revoke execute on all functions in schema app from public;",
         "revoke execute on procedure app.p() from anon;",
@@ -418,7 +418,7 @@ describe("privilege statements in the cycle fallback", () => {
         "revoke usage on domain app.d from anon;",
       ],
       [
-        "schema grant holds a revoke on all functions",
+        "schema grant does not hold a revoke on all functions before the functions",
         "create table app.t(id int);",
         "revoke execute on all functions in schema app from public;",
         "grant usage on schema app to anon;",
@@ -434,7 +434,9 @@ describe("privilege statements in the cycle fallback", () => {
         `-- pg-topo:provides table:app.marker\n${pinned}`,
         "-- pg-topo:requires table:app.marker\ncreate view app.v as select app.is_even(2) as e;",
       ],
-      order: [0, 1, 4, 5, 2, 3, 6],
+      order: movable?.includes("on all functions")
+        ? [0, 1, 5, 2, 3, 6, 4]
+        : [0, 1, 4, 5, 2, 3, 6],
     })),
   ];
 

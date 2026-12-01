@@ -6,6 +6,7 @@ import { isBuiltInObjectRef, objectRefKey } from "../model/object-ref.ts";
 import type {
   Diagnostic,
   GraphEdgeReason,
+  ObjectKind,
   ObjectRef,
   StatementNode,
 } from "../model/types.ts";
@@ -223,6 +224,210 @@ const calledKinds: ReadonlySet<string> = new Set([
   "type",
   "domain",
 ]);
+
+type PrivilegeFamily = "relations" | "routines";
+
+const FAMILY_KINDS: Record<PrivilegeFamily, ObjectKind[]> = {
+  relations: ["table", "view", "materialized_view", "sequence"],
+  routines: ["function", "procedure", "aggregate"],
+};
+
+/** Object kinds each `ON ALL <objectKind> IN SCHEMA` form reaches in Postgres. */
+const ALL_IN_SCHEMA_TARGETS: Record<
+  string,
+  { family: PrivilegeFamily; covers: ObjectKind[] }
+> = {
+  tables: {
+    family: "relations",
+    covers: ["table", "view", "materialized_view"],
+  },
+  // A table can own serial and identity sequences.
+  sequences: { family: "relations", covers: ["sequence", "table"] },
+  functions: { family: "routines", covers: ["function", "aggregate"] },
+  procedures: { family: "routines", covers: ["procedure"] },
+  routines: {
+    family: "routines",
+    covers: ["function", "procedure", "aggregate"],
+  },
+};
+
+const isObjectPrivilege = (node: StatementNode): boolean =>
+  node.privilege?.kind === "grant" || node.privilege?.kind === "revoke";
+
+const reachableFrom = (
+  start: number,
+  adjacency: Map<number, Set<number>>,
+): Set<number> => {
+  const seen = new Set<number>([start]);
+  const stack = [start];
+  while (stack.length > 0) {
+    const current = stack.pop() as number;
+    for (const next of adjacency.get(current) ?? []) {
+      if (!seen.has(next)) {
+        seen.add(next);
+        stack.push(next);
+      }
+    }
+  }
+  return seen;
+};
+
+const reversedEdges = (
+  edges: Map<number, Set<number>>,
+): Map<number, Set<number>> => {
+  const reversed = new Map<number, Set<number>>();
+  for (const [fromIndex, toIndices] of edges) {
+    for (const toIndex of toIndices) {
+      const sources = reversed.get(toIndex) ?? new Set<number>();
+      sources.add(fromIndex);
+      reversed.set(toIndex, sources);
+    }
+  }
+  return reversed;
+};
+
+const sqlBodyLabel = (node: StatementNode): string => {
+  const body = node.sql
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n");
+  return `${node.id.filePath}:${node.id.statementIndex} (${sqlExcerpt(body)})`;
+};
+
+/**
+ * Orders each `ON ALL … IN SCHEMA` statement after the creates it reaches, and a
+ * bulk GRANT before every per-object grant and revoke on its object family.
+ * An edge that would close a cycle is skipped and reported.
+ */
+const addAllInSchemaOrderEdges = (
+  nodes: StatementNode[],
+  graphState: GraphState,
+): void => {
+  const bulks: {
+    index: number;
+    isGrant: boolean;
+    familyKinds: ObjectKind[];
+    covers: ObjectKind[];
+    schemas: Set<string>;
+  }[] = [];
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
+    const target = node?.privilege?.allInSchema
+      ? ALL_IN_SCHEMA_TARGETS[node.privilege.objectKind]
+      : undefined;
+    if (node?.privilege && target && isObjectPrivilege(node)) {
+      bulks.push({
+        index,
+        isGrant: node.privilege.kind === "grant",
+        familyKinds: FAMILY_KINDS[target.family],
+        covers: target.covers,
+        schemas: new Set(node.privilege.schemas),
+      });
+    }
+  }
+  if (bulks.length === 0) {
+    return;
+  }
+
+  const skip = (
+    fromIndex: number,
+    toIndex: number,
+    objectRef: ObjectRef,
+    consequence: string,
+  ): void => {
+    const fromNode = nodes[fromIndex];
+    const toNode = nodes[toIndex];
+    if (!fromNode || !toNode) {
+      return;
+    }
+    graphState.diagnostics.push({
+      code: "CYCLE_EDGE_SKIPPED",
+      message:
+        `Skipped ordering ${sqlBodyLabel(toNode)} after ${sqlBodyLabel(fromNode)}: ` +
+        `it already has to run first, so ${consequence}`,
+      statementId: toNode.id,
+      objectRefs: [objectRef],
+      suggestedFix:
+        "Check pg-topo annotations that make a GRANT or REVOKE provide an object other statements depend on.",
+      details: { producerStatementId: fromNode.id },
+    });
+  };
+
+  const addOrderEdge = (
+    fromIndex: number,
+    toIndex: number,
+    objectRef: ObjectRef,
+  ): void => {
+    if (!graphState.edges.get(fromIndex)?.has(toIndex)) {
+      addEdge(graphState, fromIndex, toIndex, {
+        reason: "all_in_schema_order",
+        objectRef,
+      });
+    }
+  };
+
+  for (const bulk of bulks) {
+    if (!bulk.isGrant) {
+      continue;
+    }
+    const ancestors = reachableFrom(
+      bulk.index,
+      reversedEdges(graphState.edges),
+    );
+    for (let index = 0; index < nodes.length; index += 1) {
+      const node = nodes[index];
+      if (!node || node.privilege?.allInSchema || !isObjectPrivilege(node)) {
+        continue;
+      }
+      // Any schema: unqualified names resolve through search_path, which is unknown here.
+      const targetRef = node.requires.find((ref) =>
+        bulk.familyKinds.includes(ref.kind),
+      );
+      if (!targetRef) {
+        continue;
+      }
+      if (ancestors.has(index)) {
+        skip(
+          bulk.index,
+          index,
+          targetRef,
+          `the bulk GRANT may re-open ${objectRefKey(targetRef)}.`,
+        );
+        continue;
+      }
+      addOrderEdge(bulk.index, index, targetRef);
+    }
+  }
+
+  for (const bulk of bulks) {
+    const descendants = reachableFrom(bulk.index, graphState.edges);
+    for (let index = 0; index < nodes.length; index += 1) {
+      const node = nodes[index];
+      if (!node || node.privilege || index === bulk.index) {
+        continue;
+      }
+      const createdRef = node.provides.find(
+        (ref) =>
+          ref.schema != null &&
+          bulk.covers.includes(ref.kind) &&
+          bulk.schemas.has(ref.schema),
+      );
+      if (!createdRef) {
+        continue;
+      }
+      if (descendants.has(index)) {
+        skip(
+          index,
+          bulk.index,
+          createdRef,
+          `the bulk statement may miss ${objectRefKey(createdRef)}.`,
+        );
+        continue;
+      }
+      addOrderEdge(index, bulk.index, createdRef);
+    }
+  }
+};
 
 export const buildGraph = (
   nodes: StatementNode[],
@@ -555,6 +760,8 @@ export const buildGraph = (
       addEdge(graphState, producerIndex, consumerIndex, metadata);
     }
   }
+
+  addAllInSchemaOrderEdges(nodes, graphState);
 
   return graphState;
 };

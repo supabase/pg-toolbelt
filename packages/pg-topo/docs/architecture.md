@@ -111,7 +111,7 @@ Each statement yields:
 
 - `provides: ObjectRef[]`
 - `requires: ObjectRef[]`
-- optional `privilege` for `GrantStmt` / `AlterDefaultPrivilegesStmt` (direction, roles, schemas, object kind, privilege list). Graph edges stay on `requires` / `provides`; `ALTER_DEFAULT_PRIVILEGES` is not split by GRANT vs REVOKE.
+- optional `privilege` for `GrantStmt` / `AlterDefaultPrivilegesStmt` (direction, roles, schemas, object kind, privilege list). Graph edges come from `requires` / `provides`, plus the `ON ALL … IN SCHEMA` ordering pass in graph build (5.5); `ALTER_DEFAULT_PRIVILEGES` is not split by GRANT vs REVOKE.
 
 Extractor internals are split for readability:
 
@@ -173,6 +173,12 @@ Compatibility highlights:
 - type requirements accept type/domain/relation rowtype providers
 - signature matching supports wildcard-like matching for `unknown` argument positions
 - constraint requirements with multiple providers fan out to all matching producers (`requires_constraint_key`)
+
+After requirements, an ordering pass handles `GRANT` / `REVOKE … ON ALL <kind> IN SCHEMA` (reason `all_in_schema_order`):
+
+- every statement that creates an object the bulk form reaches in its schemas runs first (`tables` reaches tables, views and materialized views; `sequences` reaches sequences and tables, which can own them; `functions` reaches functions and aggregates; `procedures` reaches procedures; `routines` reaches all three)
+- a bulk `GRANT` runs before every per-object grant or revoke on the same family (tables, views and sequences, or routines) in any schema, because unqualified names resolve through `search_path`; a bulk `REVOKE` gets no such edges, since moving it first would let a per-object grant survive it
+- an edge that would close a cycle is skipped with `CYCLE_EDGE_SKIPPED`
 
 No static extension inventory heuristics are implemented in graph build.
 
