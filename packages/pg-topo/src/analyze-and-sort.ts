@@ -4,7 +4,11 @@ import {
   statementClassAstNode,
 } from "./classify/classify-statement.ts";
 import { extractDependencies } from "./extract/extract-dependencies.ts";
-import { buildGraph, type EdgeMetadata } from "./graph/build-graph.ts";
+import {
+  buildGraph,
+  type EdgeMetadata,
+  type LoadTimeCaller,
+} from "./graph/build-graph.ts";
 import { compareStatementIndices, topoSort } from "./graph/topo-sort.ts";
 import { type ParsedStatement, parseSqlContent } from "./ingest/parse.ts";
 import { objectRefKey } from "./model/object-ref.ts";
@@ -115,6 +119,49 @@ const EMPTY_RESULT: AnalyzeResult = {
   },
 };
 
+// Adding a column, changing a column type or generation expression, or adding
+// an EXCLUDE or CHECK constraint evaluates expressions (a NOT VALID CHECK once
+// validated); setting a default does not.
+const alterTableRunsExpressions = (ast: unknown): boolean => {
+  const commands = asRecord(asRecord(ast)?.AlterTableStmt)?.cmds;
+  return (
+    Array.isArray(commands) &&
+    commands.some((commandNode) => {
+      const command = asRecord(asRecord(commandNode)?.AlterTableCmd);
+      const constraint = asRecord(asRecord(command?.def)?.Constraint);
+      return (
+        command?.subtype === "AT_AddColumn" ||
+        command?.subtype === "AT_AlterColumnType" ||
+        command?.subtype === "AT_SetExpression" ||
+        constraint?.contype === "CONSTR_CHECK" ||
+        constraint?.contype === "CONSTR_EXCLUSION"
+      );
+    })
+  );
+};
+
+// Postgres can compute a stored generated column or an EXCLUDE constraint's
+// expressions when it creates the table.
+const createTableRunsExpressions = (ast: unknown): boolean => {
+  const elements = asRecord(asRecord(ast)?.CreateStmt)?.tableElts;
+  return (
+    Array.isArray(elements) &&
+    elements.some((element) => {
+      const constraints = asRecord(asRecord(element)?.ColumnDef)?.constraints;
+      return (
+        asRecord(asRecord(element)?.Constraint)?.contype ===
+          "CONSTR_EXCLUSION" ||
+        (Array.isArray(constraints) &&
+          constraints.some(
+            (constraint) =>
+              asRecord(asRecord(constraint)?.Constraint)?.contype ===
+              "CONSTR_GENERATED",
+          ))
+      );
+    })
+  );
+};
+
 export const analyzeAndSort = async (
   sql: string[],
   options?: AnalyzeOptions,
@@ -141,6 +188,8 @@ export const analyzeAndSort = async (
   }
 
   const statementNodes: StatementNode[] = [];
+  const runtimeRequireKeys: Set<string>[] = [];
+  const loadTimeCallers = new Map<number, LoadTimeCaller>();
   // statement index -> position-free AST and annotations of a `create … if not exists`
   const ifNotExistsStatements = new Map<number, string>();
   for (const parsedStatement of parsedStatements) {
@@ -159,6 +208,24 @@ export const analyzeAndSort = async (
     }
 
     const statementClass = classifyStatement(parsedStatement.ast);
+    const createAs = asRecord(asRecord(parsedStatement.ast)?.CreateTableAsStmt);
+    if (
+      createAs
+        ? !asRecord(createAs.into)?.skipData
+        : statementClass === "SELECT" ||
+          statementClass === "UPDATE" ||
+          statementClass === "DO"
+    ) {
+      loadTimeCallers.set(statementNodes.length, "statement");
+    } else if (
+      statementClass === "CREATE_INDEX" ||
+      (statementClass === "CREATE_TABLE" &&
+        createTableRunsExpressions(parsedStatement.ast)) ||
+      (statementClass === "ALTER_TABLE" &&
+        alterTableRunsExpressions(parsedStatement.ast))
+    ) {
+      loadTimeCallers.set(statementNodes.length, "calls");
+    }
     if (statementClass === "UNKNOWN") {
       diagnostics.push({
         code: "UNKNOWN_STATEMENT_CLASS",
@@ -173,6 +240,9 @@ export const analyzeAndSort = async (
       parsedStatement.annotations,
     );
 
+    runtimeRequireKeys.push(
+      new Set((extraction.runtimeRequires ?? []).map(objectRefKey)),
+    );
     statementNodes.push({
       id: parsedStatement.id,
       sql: parsedStatement.sql,
@@ -192,6 +262,8 @@ export const analyzeAndSort = async (
   const graphState = buildGraph(
     statementNodes,
     options?.externalProviders,
+    runtimeRequireKeys,
+    loadTimeCallers,
     ifNotExistsStatements,
   );
   diagnostics.push(...graphState.diagnostics);

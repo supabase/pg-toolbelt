@@ -10,6 +10,9 @@
  *
  * An extension whose members are only functions/types (citext) stays
  * non-destructive — the companion case that keeps the flag from over-firing.
+ * So does relocating one: the column retype onto the moved type keeps it,
+ * while a retype between two same-named member types in other schemas, or
+ * between arrays whose generated names match, does not.
  */
 import { describe, expect, test } from "bun:test";
 import { extract } from "../src/extract/extract.ts";
@@ -60,6 +63,102 @@ describe("DROP EXTENSION data-loss (member closure, live extract)", () => {
       expect(citextDrop!.dataLoss).toBe("none");
       // the aggregate safety report reflects exactly the one destructive drop
       expect(thePlan.safetyReport.destructiveActions).toBe(1);
+    } finally {
+      await source.drop();
+      await desired.drop();
+    }
+  }, 60_000);
+
+  test("relocating an extension keeps a column of its type non-destructive", async () => {
+    const source = await createTestDb("ext_reloc_src");
+    const desired = await createTestDb("ext_reloc_dst");
+    try {
+      // A member domain over an array moves with the extension too.
+      const setup = (schema: string) => `CREATE SCHEMA IF NOT EXISTS extensions;
+        CREATE EXTENSION citext SCHEMA ${schema};
+        CREATE DOMAIN ${schema}.tags AS text[];
+        ALTER EXTENSION citext ADD DOMAIN ${schema}.tags;
+        CREATE TABLE public.t (v ${schema}.citext, w ${schema}.tags)`;
+      await source.pool.query(setup("public"));
+      await desired.pool.query(setup("extensions"));
+
+      const thePlan = plan(
+        (await extract(source.pool)).factBase,
+        (await extract(desired.pool)).factBase,
+      );
+
+      expect(thePlan.actions.some((a) => /SET SCHEMA/.test(a.sql))).toBe(true);
+      const retypes = thePlan.actions.filter((a) => / TYPE /.test(a.sql));
+      expect(retypes.map((a) => a.dataLoss)).toEqual(["none", "none"]);
+      expect(thePlan.safetyReport.destructiveActions).toBe(0);
+    } finally {
+      await source.drop();
+      await desired.drop();
+    }
+  }, 60_000);
+
+  test("same-named extension member types in other schemas are not one type", async () => {
+    const source = await createTestDb("ext_same_src");
+    const desired = await createTestDb("ext_same_dst");
+    const members = `CREATE EXTENSION hstore;
+      CREATE SCHEMA wide; CREATE SCHEMA narrow;
+      CREATE DOMAIN wide.amount AS numeric(10,2);
+      CREATE DOMAIN narrow.amount AS numeric(10,0);
+      ALTER EXTENSION hstore ADD DOMAIN wide.amount;
+      ALTER EXTENSION hstore ADD DOMAIN narrow.amount;
+      CREATE DOMAIN pg_catalog."hstore.amount" AS numeric(10,2);
+      CREATE DOMAIN public.amount AS numeric(10,0);
+      ALTER EXTENSION hstore ADD DOMAIN public.amount;`;
+    try {
+      await source.pool.query(
+        `${members} CREATE TABLE public.t (v wide.amount, u pg_catalog."hstore.amount")`,
+      );
+      await desired.pool.query(
+        `${members} CREATE TABLE public.t (v narrow.amount, u public.amount)`,
+      );
+
+      const thePlan = plan(
+        (await extract(source.pool)).factBase,
+        (await extract(desired.pool)).factBase,
+      );
+
+      // neither a member outside hstore's schema nor a user domain in
+      // pg_catalog shares a key with an hstore member
+      expect(thePlan.safetyReport.destructiveActions).toBe(2);
+    } finally {
+      await source.drop();
+      await desired.drop();
+    }
+  }, 60_000);
+
+  test("an extension array type is keyed by its element, not its generated name", async () => {
+    const source = await createTestDb("ext_arr_src");
+    const desired = await createTestDb("ext_arr_dst");
+    // Created in opposite orders, amount[] (source) and amount_1[] (desired)
+    // both get the generated array name _amount_1.
+    const members = (first: string, second: string) => `CREATE EXTENSION hstore;
+      CREATE DOMAIN _amount AS integer;
+      CREATE DOMAIN ${first}; CREATE DOMAIN ${second};
+      ALTER EXTENSION hstore ADD DOMAIN amount;
+      ALTER EXTENSION hstore ADD DOMAIN amount_1;`;
+    const wide = "amount AS numeric(10,2)";
+    const narrow = "amount_1 AS numeric(10,0)";
+    try {
+      await source.pool.query(
+        `${members(wide, narrow)} CREATE TABLE public.t (v amount[])`,
+      );
+      await desired.pool.query(
+        `${members(narrow, wide)} CREATE TABLE public.t (v amount_1[])`,
+      );
+
+      const thePlan = plan(
+        (await extract(source.pool)).factBase,
+        (await extract(desired.pool)).factBase,
+      );
+
+      expect(thePlan.actions.find((a) => / TYPE /.test(a.sql))?.dataLoss).toBe(
+        "destructive",
+      );
     } finally {
       await source.drop();
       await desired.drop();

@@ -1,5 +1,3 @@
-import type { GraphState } from "../../../src/graph/build-graph";
-import { topoSort } from "../../../src/graph/topo-sort";
 import { objectRefKey } from "../../../src/model/object-ref";
 import type { StatementNode } from "../../../src/model/types";
 import { withPostgresValidationDatabase } from "./postgres-container";
@@ -15,8 +13,6 @@ import {
 import type { RuntimeDiagnostic } from "./postgres-types";
 
 type ValidationResult = {
-  orderedIndices: number[];
-  cycleGroups: number[][];
   diagnostics: RuntimeDiagnostic[];
 };
 
@@ -24,33 +20,24 @@ type PostgresValidatorOptions = {
   initialMigrationSql?: string;
 };
 
+// Replays `nodes` in the order given.
 export const validateWithPostgres = async (
   nodes: StatementNode[],
-  graphState: Pick<GraphState, "edges">,
   options: PostgresValidatorOptions = {},
 ): Promise<ValidationResult> => {
   const { initialMigrationSql } = options;
   const diagnostics: RuntimeDiagnostic[] = [];
-  const topoResult = topoSort(nodes, graphState.edges);
-  if (topoResult.cycleGroups.length > 0) {
-    return {
-      orderedIndices: topoResult.orderedIndices,
-      cycleGroups: topoResult.cycleGroups,
-      diagnostics,
-    };
-  }
-
-  const orderPositionByIndex = new Map<number, number>();
-  topoResult.orderedIndices.forEach((nodeIndex, orderPosition) => {
-    orderPositionByIndex.set(nodeIndex, orderPosition);
-  });
   let aborted = false;
 
   await withPostgresValidationDatabase(
     async (db) => {
       await db.query("set check_function_bodies = off");
 
-      for (const statementIndex of topoResult.orderedIndices) {
+      for (
+        let statementIndex = 0;
+        statementIndex < nodes.length;
+        statementIndex += 1
+      ) {
         if (aborted) {
           break;
         }
@@ -172,13 +159,7 @@ export const validateWithPostgres = async (
             break;
           }
 
-          const producerOrderPosition = orderPositionByIndex.get(producerIndex);
-          const currentOrderPosition = orderPositionByIndex.get(statementIndex);
-          if (
-            typeof producerOrderPosition === "number" &&
-            typeof currentOrderPosition === "number" &&
-            producerOrderPosition < currentOrderPosition
-          ) {
+          if (producerIndex < statementIndex) {
             diagnostics.push({
               code: "RUNTIME_ASSUMED_EXTERNAL_DEPENDENCY",
               message:
@@ -218,9 +199,5 @@ export const validateWithPostgres = async (
     { initialMigrationSql },
   );
 
-  return {
-    orderedIndices: topoResult.orderedIndices,
-    cycleGroups: topoResult.cycleGroups,
-    diagnostics,
-  };
+  return { diagnostics };
 };

@@ -106,7 +106,11 @@ describe("extract: fixture ring", () => {
       table: "users",
       name: "score",
     });
-    expect(score?.payload).toMatchObject({ type: "numeric(10,2)" });
+    expect(score?.payload).toMatchObject({
+      type: "numeric(10,2)",
+      _typeName: "numeric",
+      _typmod: ((10 << 16) | 2) + 4,
+    });
   });
 
   test("defaults are their own facts (pg_attrdef model)", () => {

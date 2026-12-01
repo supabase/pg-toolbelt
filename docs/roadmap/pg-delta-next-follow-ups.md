@@ -414,7 +414,8 @@ role membership SET/INHERIT options (`3530186654`), database-scoped role GUCs
 matview populated state `WITH [NO] DATA` (`3530186683`), user-defined base types
 (`3530186693`), user-rule dependency resolution to rule facts (`3530186701`), custom
 identity sequence names (`3530186709`), foreign-column FDW options `attfdwoptions`
-(`3530186714`), PG18 virtual generated columns (`3530186719`), publication
+(`3530186714`), ~~PG18 virtual generated columns (`3530186719`)~~ ✅ resolved
+(`relations.ts:292`, `tables.ts:802`), publication
 `publish_generated_columns` (`3530186730`), role connection limits `rolconnlimit`
 (`3530186736`), multiple-inheritance parents (`3536715681`), foreign-table partition
 attachments (`3536715689`), non-relocatable extension `SET SCHEMA` (`3536715698`),
@@ -2336,3 +2337,158 @@ whenever it could reorder what main applies. These gaps are deferred.
   Main gets this right only through the tie-break's table-name order. A fix
   counts a parent's new column against each inheriting table in
   `columnCreatesByTable`.
+
+## PR #607 review triage — generated columns in inheritance trees
+
+#607 orders a replaced column's parent `DROP COLUMN` before a redeclaring
+`INHERITS` child's, and the child's `ADD COLUMN` before the parent's. It also
+refuses a `STORED`/`VIRTUAL` change when a partition or `INHERITS` child
+overrides the generation expression on a column it does not declare
+(`_generatedOverride`), on either side: an export drops the override, so the
+desired side alone cannot tell a removed override from a lost one. That also
+refuses a plan that drops the override, its child, or the generation
+(`VIRTUAL` to plain) on purpose. Left as they
+are on main:
+
+- **A partition's own generation expression is not extracted** (nor an
+  `INHERITS` child's `SET EXPRESSION` on an inherited column). Its column is
+  not local, so it is no fact. A from-empty create and a parent expression
+  change (`generatedExpr: "replace"`) both leave the partition with the
+  parent's expression, and the next plan reports 0 actions. A fix extracts the
+  override, renders it in `PARTITION OF (... WITH OPTIONS ...)`, and restores
+  it after a parent replace (`SET EXPRESSION`, PG 17+). The #607 guard then
+  goes away.
+- **Replacing only the child's redeclared column fails.** A child-only
+  expression change emits `DROP COLUMN` on the child while the parent keeps
+  the column ("cannot drop inherited column"). `SET EXPRESSION` (PG 17+) is the
+  in-place form.
+- **Child-only state on an inherited column is lost when the parent's column
+  is replaced.** `ALTER TABLE ONLY child ALTER COLUMN v SET NOT NULL` on a
+  column the child does not declare is no fact, so replacing the parent's
+  column drops it and the next plan reports 0 actions. Any parent
+  column replace does this (an expression change on main too). The override
+  guard compares generation expressions only.
+- **A table rename in the same plan drops the add-side order.** The create
+  rule looks the desired parent table up on the source, so a renamed parent
+  reads as new and the tie-break orders the two `ADD COLUMN`s.
+- **A child default that depends on the parent's column fails at plan time.**
+  With `x serial` on the parent and `DEFAULT nextval('parent_x_seq')` on a
+  redeclaring child, dropping `x` from both needs the parent's `DROP COLUMN`
+  first (inheritance) and the child's first (its default depends on the
+  sequence the parent's column owns). #607's order turns main's apply failure
+  ("cannot drop inherited column") into a guardrail-4 cycle. Adding `x` to
+  both, with a child default that calls a function reading the parent's `x`,
+  cycles the same way (main: "column already exists" at apply). A fix handles
+  the child's default as its own step, or refuses the shape by name.
+- **A dropped child whose column type carries the dependency still fails.**
+  With `x s.d` on both tables and `ALTER DOMAIN s.d SET DEFAULT s.f()` where
+  `s.f` reads the child, dropping the child and the parent's `x` emits a
+  standalone `DROP COLUMN` on the child before the parent's ("cannot drop
+  inherited column"), on main too.
+- **A column rename with a kind change bypasses the override guard.** With
+  `renames: "auto"` (or a confirmed prompt) the pair is no rename candidate,
+  so it plans as `DROP COLUMN v` + `ADD COLUMN w`, and a partition's own
+  expression resets to the parent's while the proof passes. A rename with an
+  expression change does the same on main; extracting the override (first
+  item) covers both.
+
+## Redeclared inherited columns
+
+An inheritance child can declare a column it also inherits (`attislocal` and
+`attinhcount > 0`). The corpus could not hold such a child before, so CI never
+saw these shapes. Each gap below is now a corpus scenario pinned with its
+expected error, in `tests/expected-red.ts` (engine) and `KNOWN_GAPS` of
+`tests/export-roundtrip-corpus.test.ts` (export, every layout). A fix that
+makes one pass, or makes it fail differently, fails the suite until the pin is
+updated.
+
+- **Creating the child** (`table-ops--inherits-redeclared-column`,
+  `-parent-default`, `-multi-parent`; reverse direction and export of side
+  `a`). The child renders as `CREATE TABLE c () INHERITS (p)` followed by
+  `ADD COLUMN` for its local columns, and Postgres rejects the ADD for an
+  inherited name. Suggested fix: write all of an INHERITS child's local
+  columns into its `CREATE TABLE`, with their defaults (two parents with
+  conflicting defaults only accept the child's default inline), plus
+  `DEFAULT NULL` when a parent has a default and the child has none (otherwise
+  Postgres copies the parent default and the proof reports drift). The child
+  create must also run after any same-plan change to the matching parent
+  columns.
+- ~~**Parent and kept child change the column together**~~ ✅ resolved in
+  #607 (`-add-with-parent`, `-drop-with-parent`; forward, no longer pinned).
+  The column rule now orders the child's ADD before the parent's (Postgres
+  merges the parent ADD into the child column), and the child's DROP after
+  the parent's. Each scenario names the tables so the name tie-break alone
+  would pick the wrong order.
+- **An existing child starts or stops redeclaring**
+  (`-on-existing-child`, both directions). Neither `ADD COLUMN` nor
+  `DROP COLUMN` on the child expresses it; the only DDL is recreating the
+  child (or `NO INHERIT` + `INHERIT`, which leaves the column local).
+- **Not covered by a scenario.** A redeclared generated column (PG 14 and 15
+  reject a child generation expression on an inherited generated column), and
+  a partition with its own generation expression.
+
+## PR #680 review triage — pg-topo `grant … on all … in schema`
+
+PR #680 makes `GRANT` / `REVOKE … ON ALL … IN SCHEMA` depend on its schemas
+and marks them with `privilege.allInSchema`. The review identified these
+pre-existing issues on main:
+
+- **Tie the grant to the objects it covers** (Coly010) — ✅ fixed for the
+  cycles-last fallback, the rest deferred. pg-topo infers no dependency from the
+  grant to the same-schema objects it covers; the default `privileges` phase
+  usually puts it after them. The fallback now does too: object grants and
+  revokes in that phase that nothing depends on go after the cyclic tail, unless
+  one that cannot move comes after them on the same family of objects (tables
+  and sequences, routines, or types and domains; any other kind counts as every
+  family). pg-topo drops a dependency inferred only from an executable PL/pgSQL
+  body expression when it would close a cycle, unless a statement that runs code
+  at load depends on that cyclic component (a populated `CREATE TABLE AS` or
+  materialized view, a `SELECT`, `UPDATE` or `DO`, or a routine or type a
+  `CREATE INDEX`, a `CREATE TABLE` with a stored generated column or an EXCLUDE
+  constraint, or an `ALTER TABLE` that adds a column, changes a column type or
+  generation expression, or adds a CHECK or EXCLUDE constraint requires, outside
+  its own component); such a component keeps the dependencies it already
+  selected and reports its cycle. For example, plpgsql `app.is_even` /
+  `app.is_odd` calling each other, or a column default or inline CHECK calling a
+  plpgsql function that reads the table, now sort with no cycle, and `revoke
+  execute on all functions in schema app from public;` or `grant select on all
+  tables in schema app` runs after the objects it covers. By design: a phase
+  annotation out of `privileges`, or a `-- pg-topo:provides` that another
+  statement requires, keeps that grant, and same-family grants placed before it,
+  in fallback order. Still open: dependencies extracted from `language sql`
+  bodies stay hard and can still form cycles; `check_function_bodies = off` lets
+  PostgreSQL create string-form SQL routines before objects their bodies need,
+  and pg-delta's loader sets it. PostgreSQL resolves `BEGIN ATOMIC` dependencies
+  at `CREATE`, and PL/pgSQL declaration types such as `%TYPE` and `%ROWTYPE` at
+  `CREATE` when body checking is on; these must stay hard dependencies once
+  pg-topo extracts them. Callers must still handle `CYCLE_DETECTED` before
+  running `ordered`; the Supabase CLI's declarative sync starts in input or
+  manifest order and uses pg-topo's statement order only for load hints and
+  diagnostics. Coly's own example (`app.u` and `app.v` referencing each other
+  inline) cannot be created in any order.
+- **Deferred from #687 review (Coly010).** A dropped PL/pgSQL body dependency
+  leaves no trace in `graph.edges` or the diagnostics; `schema lint` renders
+  every non-cycle pg-topo diagnostic outside its error codes as a warning, so
+  reporting one needs an info severity first. A component a load-time statement
+  reaches keeps all its edges, which also reports a cycle when that statement
+  only reads a table whose default calls a recursive routine, or is a `CREATE
+  TABLE` or `ALTER TABLE` that names such a routine in a default beside an
+  expression that runs or adds a CHECK (even `NOT VALID`) calling it; ordering
+  just the statement after the dropped dependency's producer would avoid that.
+  The guard misses what pg-topo does not extract: `DO` body calls, index
+  expressions and predicates, `SET EXPRESSION` and inline `CREATE TABLE`
+  `EXCLUDE` expressions, partition bound expressions (`PARTITION OF … FOR
+  VALUES`, `ATTACH PARTITION`), casts to user types, and the link from `VALIDATE
+  CONSTRAINT` to its `ADD`; it also misses annotated statements pg-topo does not
+  classify, such as `INSERT` or `CALL`, and a cycle a routine in the table's own
+  component calls into, such as a generated column calling a function that reads
+  the table and also calls a recursive pair, or a phase annotation that moves
+  the table into the component it calls. In the cycle fallback a `GRANT CREATE
+  ON SCHEMA` can move after an `ALTER … OWNER` that needs it, which fails for a
+  non-superuser loader.
+- **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
+  the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
+  `create schema authorization app` does not provide `schema:app`, external
+  schema providers match case-insensitively, and `" app "` is trimmed to
+  `app`. Each behaves the same for `grant usage on schema` and `alter default
+  privileges` on main.

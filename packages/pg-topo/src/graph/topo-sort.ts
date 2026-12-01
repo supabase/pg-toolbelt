@@ -120,7 +120,7 @@ const insertSorted = (
   queue.splice(insertIndex, 0, value);
 };
 
-const stronglyConnectedComponents = (
+export const stronglyConnectedComponents = (
   edges: Map<number, Set<number>>,
   activeNodeIndices: Set<number>,
 ): number[][] => {
@@ -131,60 +131,74 @@ const stronglyConnectedComponents = (
   const components: number[][] = [];
   let currentIndex = 0;
 
-  const visit = (nodeIndex: number): void => {
+  // Tarjan's algorithm on an explicit stack of frames, so a long dependency
+  // chain cannot overflow the call stack.
+  type Frame = { node: number; neighbors: Iterator<number> };
+  const frames: Frame[] = [];
+  const enter = (nodeIndex: number): void => {
     indexByNode.set(nodeIndex, currentIndex);
     lowLinkByNode.set(nodeIndex, currentIndex);
     currentIndex += 1;
 
     stack.push(nodeIndex);
     onStack.add(nodeIndex);
-
-    const neighbors = edges.get(nodeIndex) ?? new Set<number>();
-    for (const neighbor of neighbors) {
-      if (!activeNodeIndices.has(neighbor)) {
-        continue;
-      }
-
-      if (!indexByNode.has(neighbor)) {
-        visit(neighbor);
-        lowLinkByNode.set(
-          nodeIndex,
-          Math.min(
-            lowLinkByNode.get(nodeIndex) ?? Number.POSITIVE_INFINITY,
-            lowLinkByNode.get(neighbor) ?? Number.POSITIVE_INFINITY,
-          ),
-        );
-      } else if (onStack.has(neighbor)) {
-        lowLinkByNode.set(
-          nodeIndex,
-          Math.min(
-            lowLinkByNode.get(nodeIndex) ?? Number.POSITIVE_INFINITY,
-            indexByNode.get(neighbor) ?? Number.POSITIVE_INFINITY,
-          ),
-        );
-      }
-    }
-
-    if (lowLinkByNode.get(nodeIndex) !== indexByNode.get(nodeIndex)) {
-      return;
-    }
-
-    const component: number[] = [];
-    while (stack.length > 0) {
-      const stackNode = stack.pop() as number;
-      onStack.delete(stackNode);
-      component.push(stackNode);
-      if (stackNode === nodeIndex) {
-        break;
-      }
-    }
-    components.push(component);
+    frames.push({
+      node: nodeIndex,
+      neighbors: (edges.get(nodeIndex) ?? new Set<number>()).values(),
+    });
+  };
+  const lowerLowLink = (nodeIndex: number, value: number | undefined): void => {
+    lowLinkByNode.set(
+      nodeIndex,
+      Math.min(
+        lowLinkByNode.get(nodeIndex) ?? Number.POSITIVE_INFINITY,
+        value ?? Number.POSITIVE_INFINITY,
+      ),
+    );
   };
 
   const nodes = [...activeNodeIndices].sort((left, right) => left - right);
-  for (const nodeIndex of nodes) {
-    if (!indexByNode.has(nodeIndex)) {
-      visit(nodeIndex);
+  for (const rootIndex of nodes) {
+    if (indexByNode.has(rootIndex)) {
+      continue;
+    }
+    enter(rootIndex);
+    while (frames.length > 0) {
+      const { node: nodeIndex, neighbors } = frames[frames.length - 1] as Frame;
+      const next = neighbors.next();
+      if (!next.done) {
+        const neighbor = next.value;
+        if (!activeNodeIndices.has(neighbor)) {
+          continue;
+        }
+        if (!indexByNode.has(neighbor)) {
+          enter(neighbor);
+        } else if (onStack.has(neighbor)) {
+          lowerLowLink(nodeIndex, indexByNode.get(neighbor));
+        }
+        continue;
+      }
+
+      // Every neighbor is done: hand the low link to the caller's frame.
+      frames.pop();
+      const parent = frames[frames.length - 1];
+      if (parent) {
+        lowerLowLink(parent.node, lowLinkByNode.get(nodeIndex));
+      }
+      if (lowLinkByNode.get(nodeIndex) !== indexByNode.get(nodeIndex)) {
+        continue;
+      }
+
+      const component: number[] = [];
+      while (stack.length > 0) {
+        const stackNode = stack.pop() as number;
+        onStack.delete(stackNode);
+        component.push(stackNode);
+        if (stackNode === nodeIndex) {
+          break;
+        }
+      }
+      components.push(component);
     }
   }
 
@@ -366,5 +380,55 @@ export const topoSort = (
     }
   }
 
-  return { orderedIndices, cycleGroups };
+  // The Kahn prefix can emit an object GRANT / REVOKE before the objects in
+  // the cyclic tail. Move the ones in the privileges phase that nothing
+  // depends on to the end, in source order. One that cannot move also pins
+  // every object grant and revoke on the same family of objects placed before
+  // it, so their relative order holds. ALTER DEFAULT PRIVILEGES stays put: it
+  // covers later objects only.
+  const isGrantOrRevoke = (index: number): boolean => {
+    const kind = nodes[index]?.privilege?.kind;
+    return kind === "grant" || kind === "revoke";
+  };
+  const canMove = (index: number): boolean =>
+    isGrantOrRevoke(index) &&
+    nodes[index]?.phase === "privileges" &&
+    !edges.get(index)?.size;
+  // ON TABLE can name a sequence, ON ROUTINE a function or procedure, and
+  // ON TYPE a domain; any other kind is treated as touching every family.
+  const family = (index: number): string => {
+    switch (nodes[index]?.privilege?.objectKind) {
+      case "tables":
+      case "sequences":
+        return "relations";
+      case "functions":
+      case "procedures":
+      case "routines":
+        return "routines";
+      case "types":
+      case "domain":
+        return "types";
+      default:
+        return "";
+    }
+  };
+  const movableFrom = new Map<string, number>();
+  orderedIndices.forEach((index, position) => {
+    if (isGrantOrRevoke(index) && !canMove(index)) {
+      movableFrom.set(family(index), position + 1);
+    }
+  });
+  const pinnedUntil = (index: number): number =>
+    family(index) === ""
+      ? Math.max(0, ...movableFrom.values())
+      : Math.max(movableFrom.get(family(index)) ?? 0, movableFrom.get("") ?? 0);
+  const moves = (index: number, position: number): boolean =>
+    canMove(index) && position >= pinnedUntil(index);
+  return {
+    orderedIndices: [
+      ...orderedIndices.filter((index, position) => !moves(index, position)),
+      ...orderedIndices.filter(moves).sort((left, right) => left - right),
+    ],
+    cycleGroups,
+  };
 };
