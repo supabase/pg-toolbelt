@@ -212,7 +212,8 @@ const producerIndicesForRequirement = (
 };
 
 // A statement that runs code at load: all of it ("statement"), or only the
-// routines and types it requires ("calls", as for ALTER TABLE and CREATE INDEX).
+// routines and types it requires outside its own component ("calls", as for a
+// generated column that reads the table it belongs to).
 export type LoadTimeCaller = "statement" | "calls";
 
 const calledKinds: ReadonlySet<string> = new Set([
@@ -505,7 +506,8 @@ export const buildGraph = (
         reached.add(consumerIndex);
       } else if (
         caller === "calls" &&
-        calledKinds.has(metadata.objectRef?.kind ?? "")
+        calledKinds.has(metadata.objectRef?.kind ?? "") &&
+        !sameComponent(producerIndex, consumerIndex)
       ) {
         reached.add(producerIndex);
       }

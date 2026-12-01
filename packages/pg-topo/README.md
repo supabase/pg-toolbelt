@@ -154,18 +154,21 @@ extract them. A cyclic strongly connected component keeps the dependencies
 pg-topo already selected, and its cycle is reported, when a statement that runs
 code at load depends on it, directly or transitively: a populated `CREATE TABLE
 AS` or materialized view, a `SELECT`, `UPDATE` or `DO`, or a routine or type
-that a `CREATE INDEX` requires, or an `ALTER TABLE` requires when it adds a
-column, changes a column type or adds a validated CHECK or an EXCLUDE
-constraint. With a cycle, the fallback drains the acyclic prefix and appends the
-residual cycle components and any descendants they block in condensation-DAG
-order. It then moves object `GRANT` / `REVOKE`
-statements in the `privileges` phase that nothing depends on to the end in
-source order, unless an object grant or revoke that cannot move comes after
-them on the same family of objects (tables and sequences, routines, or types
-and domains; any other kind counts as every family). Tie-breaks between ready
-components and the order within each cycle are deterministic; the order within
-a cycle is not a topological order. Cycles are still reported through
-`CYCLE_DETECTED` and `graph.cycleGroups`.
+that a `CREATE INDEX`, a `CREATE TABLE` with a stored generated column or an
+EXCLUDE constraint, or an `ALTER TABLE` that adds a column, changes a column
+type or generation expression, or adds a CHECK or EXCLUDE constraint requires,
+outside its own component. pg-topo reads no routine or relation references from
+`DO` bodies or index expressions, so those count only through `--
+pg-topo:requires` annotations. With a cycle, the fallback drains the acyclic
+prefix and appends the residual cycle components and any descendants they block
+in condensation-DAG order. It then moves object `GRANT` / `REVOKE` statements in
+the `privileges` phase that nothing depends on to the end in source order,
+unless an object grant or revoke that cannot move comes after them on the same
+family of objects (tables and sequences, routines, or types and domains; any
+other kind counts as every family). Tie-breaks between ready components and the
+order within each cycle are deterministic; the order within a cycle is not a
+topological order. Cycles are still reported through `CYCLE_DETECTED` and
+`graph.cycleGroups`.
 
 ### `diagnostics`
 

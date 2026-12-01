@@ -119,8 +119,9 @@ const EMPTY_RESULT: AnalyzeResult = {
   },
 };
 
-// Adding a column, changing a column type, or adding a validated CHECK or an
-// EXCLUDE constraint evaluates expressions; setting a default does not.
+// Adding a column, changing a column type or generation expression, or adding
+// an EXCLUDE or CHECK constraint evaluates expressions (a NOT VALID CHECK once
+// validated); setting a default does not.
 const alterTableRunsExpressions = (ast: unknown): boolean => {
   const commands = asRecord(asRecord(ast)?.AlterTableStmt)?.cmds;
   return (
@@ -131,9 +132,31 @@ const alterTableRunsExpressions = (ast: unknown): boolean => {
       return (
         command?.subtype === "AT_AddColumn" ||
         command?.subtype === "AT_AlterColumnType" ||
-        (constraint?.contype === "CONSTR_CHECK" &&
-          !constraint.skip_validation) ||
+        command?.subtype === "AT_SetExpression" ||
+        constraint?.contype === "CONSTR_CHECK" ||
         constraint?.contype === "CONSTR_EXCLUSION"
+      );
+    })
+  );
+};
+
+// Postgres can compute a stored generated column or an EXCLUDE constraint's
+// expressions when it creates the table.
+const createTableRunsExpressions = (ast: unknown): boolean => {
+  const elements = asRecord(asRecord(ast)?.CreateStmt)?.tableElts;
+  return (
+    Array.isArray(elements) &&
+    elements.some((element) => {
+      const constraints = asRecord(asRecord(element)?.ColumnDef)?.constraints;
+      return (
+        asRecord(asRecord(element)?.Constraint)?.contype ===
+          "CONSTR_EXCLUSION" ||
+        (Array.isArray(constraints) &&
+          constraints.some(
+            (constraint) =>
+              asRecord(asRecord(constraint)?.Constraint)?.contype ===
+              "CONSTR_GENERATED",
+          ))
       );
     })
   );
@@ -180,6 +203,8 @@ export const analyzeAndSort = async (
       loadTimeCallers.set(statementNodes.length, "statement");
     } else if (
       statementClass === "CREATE_INDEX" ||
+      (statementClass === "CREATE_TABLE" &&
+        createTableRunsExpressions(parsedStatement.ast)) ||
       (statementClass === "ALTER_TABLE" &&
         alterTableRunsExpressions(parsedStatement.ast))
     ) {
