@@ -341,12 +341,10 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
         /cannot drop column c of table public\.t because other objects depend on it|proof failed\s+drift:\s+add column:public\.t\.g\b/,
     },
   ],
+  // The publication membership is rebuilt around the column; the column's values are still lost.
   [
     "publication-operations--row-filter-column-collation-change",
-    {
-      failure:
-        "cannot drop column c of table public.t because other objects depend on it",
-    },
+    { failure: '"public"."t": 1 -> 1 rows' },
   ],
   [
     "alter-column-type--collation-fk-both-ends-nondeterministic",
@@ -425,14 +423,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     {
       failure:
         "cannot drop function public.pick(public.mood,public.mood) because other objects depend on it",
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/700 - the retype runs while a publication row filter still reads the column (the filter text is unchanged).
-  [
-    "publication-operations--row-filter-column-retype",
-    {
-      failure:
-        "cannot alter type of a column used by a publication WHERE clause",
     },
   ],
   // https://github.com/supabase/pg-toolbelt/issues/701 - a typed table's column is added or dropped with ALTER TABLE as well as through ALTER TYPE ... CASCADE.

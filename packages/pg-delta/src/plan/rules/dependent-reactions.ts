@@ -126,18 +126,18 @@ const REACTIONS: readonly ReactionEntry[] = [
     transitions: ["recreatedInPlace"],
     reaction: { kind: "migrate", renderedBy: "dependency" },
   },
-  // pg_publication_rel rows are attributed to the publication; DROP TABLE
-  // removes them and the `publicationRel` fact re-adds the membership.
-  {
-    dependents: ["publication"],
-    on: ["table"],
-    transitions: ["replaced"],
-    reaction: HANDLED,
-  },
   // ── a retyped column (ALTER COLUMN … TYPE) ────────────────────────────
-  // PostgreSQL refuses the retype while one of these references the column.
+  // PostgreSQL refuses the retype while one of these references the column
+  // (a publication membership through its column list or row filter).
   {
-    dependents: ["view", "materializedView", "rule", "policy", "trigger"],
+    dependents: [
+      "view",
+      "materializedView",
+      "rule",
+      "policy",
+      "trigger",
+      "publicationRel",
+    ],
     transitions: ["retyped"],
     reaction: REBUILD,
   },
@@ -149,7 +149,7 @@ const REACTIONS: readonly ReactionEntry[] = [
   },
   // rebuilt or re-cooked by ALTER COLUMN … TYPE itself
   {
-    dependents: ["constraint", "index", "default", "sequence", "publication"],
+    dependents: ["constraint", "index", "default", "sequence"],
     transitions: ["retyped"],
     reaction: HANDLED,
   },
