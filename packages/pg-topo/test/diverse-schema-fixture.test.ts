@@ -11,7 +11,7 @@ import { analyzeAndSortFromRandomizedStatements } from "./support/randomized-run
 
 const fixtureRoot = path.resolve(import.meta.dir, "fixtures/diverse-schema");
 const baselineFingerprint =
-  "d0019346f133f610fef545a7212996e72f88c84018d32c9621916222cac79ff3";
+  "010f683e762acddf4c13c56384e2a955b5ec3cd6c9fbae81a9c5cb7d15b571e8";
 
 let baselineResult: AnalyzeResult;
 let looseValidationDiagnosticsPromise: Promise<RuntimeDiagnostic[]> | null =

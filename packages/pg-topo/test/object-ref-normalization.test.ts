@@ -41,8 +41,13 @@ describe("object reference normalization", () => {
   test("isBuiltInObjectRef treats common pg_catalog types as built-in", () => {
     expect(isBuiltInObjectRef({ kind: "type", name: "inet" })).toBe(true);
     expect(
-      isBuiltInObjectRef({ kind: "type", name: "name", schema: "public" }),
+      isBuiltInObjectRef({ kind: "type", name: "name", schema: "pg_catalog" }),
     ).toBe(true);
+    // An explicitly qualified or quoted name is not the pg_catalog type.
+    expect(
+      isBuiltInObjectRef({ kind: "type", name: "name", schema: "public" }),
+    ).toBe(false);
+    expect(isBuiltInObjectRef({ kind: "type", name: "Text" })).toBe(false);
     expect(isBuiltInObjectRef({ kind: "type", name: "event_trigger" })).toBe(
       true,
     );
