@@ -143,13 +143,13 @@ const KNOWN_GAPS = new Map<string, KnownGap>([
         },
       ] as const,
   ),
-  // Issue to be filed: a typed table (CREATE TABLE ... OF type) is exported as
+  // https://github.com/supabase/pg-toolbelt/issues/701 - a typed table (CREATE TABLE ... OF type) is exported as
   // a plain table.
   ...(["a", "b"] as const).map(
     (side) =>
       [
         `type-ops--composite-add-attribute-typed-table/${side}`,
-        { ref: "typed tables are not modeled (issue to be filed)" },
+        { ref: "https://github.com/supabase/pg-toolbelt/issues/701" },
       ] as const,
   ),
   // #638: the partition's index name is not exported, so a custom name is lost.

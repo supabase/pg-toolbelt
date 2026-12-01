@@ -369,7 +369,7 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
       failure: 'set acl:(type:public.mood).PUBLIC.privileges: ["USAGE"] -> []',
     },
   ],
-  // issue to be filed: a collation-only column change drops and re-adds the column, so its values are lost and any dependent blocks the drop.
+  // https://github.com/supabase/pg-toolbelt/issues/698 - a collation-only column change drops and re-adds the column, so its values are lost and any dependent blocks the drop.
   [
     "alter-column-type--collation-change-keeps-data",
     { failure: '"public"."t": 1 -> 1 rows' },
@@ -457,7 +457,7 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
         /dependency cycle among[\s\S]*DROP FUNCTION "public"\."f"\(integer\)/,
     },
   ],
-  // issue to be filed: an aggregate is not rebuilt when its state function is dropped and re-created, so the drop is refused.
+  // https://github.com/supabase/pg-toolbelt/issues/699 - an aggregate is not rebuilt when its state function is dropped and re-created, so the drop is refused.
   [
     "aggregate-operations--sfunc-replaced",
     {
@@ -472,7 +472,7 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
         "cannot drop function public.pick(public.mood,public.mood) because other objects depend on it",
     },
   ],
-  // issue to be filed: the retype runs while a publication row filter still reads the column (the filter text is unchanged).
+  // https://github.com/supabase/pg-toolbelt/issues/700 - the retype runs while a publication row filter still reads the column (the filter text is unchanged).
   [
     "publication-operations--row-filter-column-retype",
     {
@@ -480,7 +480,7 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
         "cannot alter type of a column used by a publication WHERE clause",
     },
   ],
-  // issue to be filed: a typed table's column is added or dropped with ALTER TABLE as well as through ALTER TYPE ... CASCADE.
+  // https://github.com/supabase/pg-toolbelt/issues/701 - a typed table's column is added or dropped with ALTER TABLE as well as through ALTER TYPE ... CASCADE.
   [
     "type-ops--composite-add-attribute-typed-table:forward",
     { failure: "cannot add column to typed table" },
