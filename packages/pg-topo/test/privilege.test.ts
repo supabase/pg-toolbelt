@@ -606,6 +606,143 @@ describe("plpgsql body references", () => {
       ],
       order: [0, 1, 2, 3],
     },
+    {
+      name: "a SELECT keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "select app.f(3);",
+        "create function app.g(n int) returns int language plpgsql as $$ begin if n = 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create function app.f(n int) returns int language plpgsql as $$ begin if n = 0 then return 0; end if; return app.g(n - 1); end $$;",
+      ],
+      order: [0, 2, 3, 1],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "an UPDATE keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "create table app.t as select 1 as x;",
+        "update app.t set x = app.f(3);",
+        "create function app.g(n int) returns int language plpgsql as $$ begin if n = 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create function app.f(n int) returns int language plpgsql as $$ begin if n = 0 then return 0; end if; return app.g(n - 1); end $$;",
+      ],
+      order: [0, 1, 3, 4, 2],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "an ALTER COLUMN TYPE keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "create table app.t as select 3 as x;",
+        "alter table app.t alter column x type bigint using app.f(x)::bigint;",
+        "create function app.g(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create function app.f(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 0; end if; return app.g(n - 1); end $$;",
+      ],
+      order: [0, 1, 3, 4, 2],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "a validated ALTER TABLE CHECK keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "create table app.t as select 3 as x;",
+        "alter table app.t add constraint k check (app.f(x) >= 0);",
+        "create function app.g(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create function app.f(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 0; end if; return app.g(n - 1); end $$;",
+      ],
+      order: [0, 1, 3, 4, 2],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "an ALTER TABLE EXCLUDE keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "create table app.t as select 3 as x;",
+        "alter table app.t add constraint k exclude using btree ((app.f(x)) with =);",
+        "create function app.g(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create function app.f(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 0; end if; return app.g(n - 1); end $$;",
+      ],
+      order: [0, 1, 3, 4, 2],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "a NOT VALID ALTER TABLE CHECK keeps the cycle of a plpgsql function it names",
+      sql: [
+        "create schema app;",
+        "create table app.t as select 3 as x;",
+        "alter table app.t add constraint k check (app.f(x) >= 0) not valid;",
+        "create function app.g(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create function app.f(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 0; end if; return app.g(n - 1); end $$;",
+      ],
+      order: [0, 1, 3, 4, 2],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "a CREATE TABLE AS WITH NO DATA does not keep the cycle",
+      sql: [
+        "create schema app;",
+        "create table app.t as select app.f(3) as x with no data;",
+        "create function app.g(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create function app.f(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 0; end if; return app.g(n - 1); end $$;",
+      ],
+      order: [0, 2, 3, 1],
+    },
+    {
+      name: "a stored generated column keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "create function app.is_even(n int) returns bool language plpgsql immutable as $$ begin if n <= 0 then return true; end if; return app.is_odd(n - 1); end $$;",
+        "create function app.is_odd(n int) returns bool language plpgsql immutable as $$ begin if n <= 0 then return false; end if; return app.is_even(n - 1); end $$;",
+        "create table app.t(n int, c int generated always as (case when app.is_even(2) then n * 2 else n end) stored);",
+      ],
+      order: [0, 1, 2, 3],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "a stored generated column that calls a plpgsql function reading its own table is not a cycle",
+      sql: [
+        "create schema app;",
+        "create function app.f() returns int language plpgsql immutable as $$ begin return (select count(b) from app.t); end $$;",
+        "create table app.t(id int, g int generated always as (app.f()) stored, b int);",
+      ],
+      order: [0, 1, 2],
+    },
+    {
+      name: "an ALTER TABLE default keeps the cycle through a view its function reads",
+      sql: [
+        "create schema app;",
+        "create function app.n() returns int language plpgsql stable as $$ begin return (select count(*) from app.v); end $$;",
+        "create table app.t(id int default app.n());",
+        "create view app.v as select id from app.t;",
+        "alter table app.t add column d int default app.n();",
+      ],
+      order: [0, 2, 1, 3, 4],
+      diagnostics: ["CYCLE_DETECTED"],
+      loads: false,
+    },
+    {
+      name: "an ALTER TABLE SET EXPRESSION keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "create function app.is_even(n int) returns bool language plpgsql immutable as $$ begin if n <= 0 then return true; end if; return app.is_odd(n - 1); end $$;",
+        "create function app.is_odd(n int) returns bool language plpgsql immutable as $$ begin if n <= 0 then return false; end if; return app.is_even(n - 1); end $$;",
+        "create table app.t(n int, c int generated always as (n * 2) stored);",
+        "alter table app.t alter column n set default app.is_even(0)::int, alter column c set expression as (case when app.is_even(2) then n * 3 else n end);",
+      ],
+      order: [0, 3, 1, 2, 4],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "a CREATE TABLE EXCLUDE keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "create function app.is_even(n int) returns bool language plpgsql immutable as $$ begin if n <= 0 then return true; end if; return app.is_odd(n - 1); end $$;",
+        "create function app.is_odd(n int) returns bool language plpgsql immutable as $$ begin if n <= 0 then return false; end if; return app.is_even(n - 1); end $$;",
+        "create table app.t(n int default app.is_even(0)::int, exclude using btree ((app.is_even(2)) with =));",
+      ],
+      order: [0, 1, 2, 3],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
   ];
 
   for (const { name, sql, order, diagnostics = [], loads = true } of cases) {
