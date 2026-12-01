@@ -18,7 +18,7 @@ const bulkOrderEdges = (result: AnalyzeResult) =>
   result.graph.edges.filter((edge) => edge.reason === "all_in_schema_order");
 
 type BulkCase = {
-  kind: string;
+  name: string;
   create: string;
   perObject: string;
   bulk: string;
@@ -26,35 +26,48 @@ type BulkCase = {
 
 const BULK_CASES: BulkCase[] = [
   {
-    kind: "tables",
+    name: "tables",
     create: "create table app.secret (id int);",
     perObject: "revoke all on table app.secret from anon;",
     bulk: "grant select on all tables in schema app to anon;",
   },
   {
-    kind: "sequences",
+    name: "sequences",
     create: "create sequence app.secret_seq;",
     perObject: "revoke all on sequence app.secret_seq from anon;",
     bulk: "grant usage on all sequences in schema app to anon;",
   },
   {
-    kind: "functions",
+    name: "functions",
     create:
       "create function app.secret() returns int language sql as 'select 1';",
     perObject: "revoke all on function app.secret() from public, anon;",
     bulk: "grant execute on all functions in schema app to anon;",
   },
   {
-    kind: "procedures",
+    name: "functions, revoked on routine",
+    create:
+      "create function app.secret() returns int language sql as 'select 1';",
+    perObject: "revoke all on routine app.secret() from public, anon;",
+    bulk: "grant execute on all functions in schema app to anon;",
+  },
+  {
+    name: "procedures",
     create: "create procedure app.secret() language sql as 'select 1';",
     perObject: "revoke all on procedure app.secret() from public, anon;",
     bulk: "grant execute on all procedures in schema app to anon;",
   },
   {
-    kind: "routines",
+    name: "routines",
     create:
       "create function app.secret() returns int language sql as 'select 1';",
     perObject: "revoke all on function app.secret() from public, anon;",
+    bulk: "grant execute on all routines in schema app to anon;",
+  },
+  {
+    name: "routines, revoked on routine",
+    create: "create procedure app.secret() language sql as 'select 1';",
+    perObject: "revoke all on routine app.secret() from public, anon;",
     bulk: "grant execute on all routines in schema app to anon;",
   },
 ];
@@ -67,7 +80,7 @@ describe("ON ALL … IN SCHEMA ordering", () => {
   });
 
   for (const bulkCase of BULK_CASES) {
-    describe(`on all ${bulkCase.kind}`, () => {
+    describe(`grant on all ${bulkCase.name}`, () => {
       const objectFile = `${bulkCase.create}\n${bulkCase.perObject}`;
       const inputOrders: [string, string[]][] = [
         ["object file first", [objectFile, bulkCase.bulk]],
@@ -75,7 +88,7 @@ describe("ON ALL … IN SCHEMA ordering", () => {
       ];
 
       for (const [label, files] of inputOrders) {
-        test(`orders the bulk statement between the create and the per-object revoke (${label})`, async () => {
+        test(`orders the bulk grant between the create and the per-object revoke (${label})`, async () => {
           const result = await analyzeAndSort(["create schema app;", ...files]);
 
           const create = positionOf(result, bulkCase.create);
@@ -86,35 +99,49 @@ describe("ON ALL … IN SCHEMA ordering", () => {
         });
       }
 
-      test("links the create and the per-object statement to the bulk statement", async () => {
+      test("links the create and the per-object revoke to the bulk grant", async () => {
         const result = await analyzeAndSort([
           "create schema app;",
           objectFile,
           bulkCase.bulk,
         ]);
 
-        const pairs = bulkOrderEdges(result).map((edge) => [
+        const edges = bulkOrderEdges(result).map((edge) => [
+          edge.from.filePath,
           edge.from.statementIndex,
+          edge.to.filePath,
           edge.to.statementIndex,
         ]);
-        expect(pairs).toEqual([
-          [0, 0],
-          [0, 1],
+        expect(edges).toEqual([
+          ["<input:1>", 0, "<input:2>", 0],
+          ["<input:2>", 0, "<input:1>", 1],
         ]);
       });
     });
   }
 
-  test("a per-object grant still wins over a bulk revoke in a later file", async () => {
+  test("a bulk revoke follows the creates but keeps its written order against per-object grants", async () => {
     const result = await analyzeAndSort([
       "create schema app;",
-      "create table app.a (id int);\ngrant select on table app.a to anon;",
-      "revoke all on all tables in schema app from anon;",
+      [
+        "create table app.t (id int);",
+        "grant select on table app.t to anon;",
+        "revoke all on all tables in schema app from anon;",
+      ].join("\n"),
     ]);
 
+    expect(result.ordered.map((node) => node.sql)).toEqual([
+      "create schema app;",
+      "create table app.t (id int);",
+      "grant select on table app.t to anon;",
+      "revoke all on all tables in schema app from anon;",
+    ]);
     expect(
-      positionOf(result, "revoke all on all tables in schema app"),
-    ).toBeLessThan(positionOf(result, "grant select on table app.a"));
+      bulkOrderEdges(result).map((edge) => [
+        edge.from.statementIndex,
+        edge.to.statementIndex,
+      ]),
+    ).toEqual([[0, 2]]);
   });
 
   test("the reported repro keeps public.secret() revoked whatever the file names", async () => {
@@ -143,10 +170,15 @@ describe("ON ALL … IN SCHEMA ordering", () => {
     }
   });
 
-  test("a per-object statement with an unqualified name follows the bulk statement for its producer's schema", async () => {
+  test("a per-object revoke on an unqualified name under set search_path follows the bulk grant", async () => {
     const result = await analyzeAndSort([
-      "create function public.secret() returns int language sql as 'select 1';\nrevoke all on function secret() from anon;",
-      "grant execute on all functions in schema public to anon;",
+      "create schema app;",
+      [
+        "set search_path = app;",
+        "create function secret() returns int language sql as 'select 1';",
+        "revoke all on function secret() from anon;",
+      ].join("\n"),
+      "grant execute on all functions in schema app to anon;",
     ]);
 
     expect(positionOf(result, "grant execute on all functions")).toBeLessThan(
@@ -154,7 +186,7 @@ describe("ON ALL … IN SCHEMA ordering", () => {
     );
   });
 
-  test("ignores objects in other schemas and other object families", async () => {
+  test("orders per-object statements on the same family in any schema, and ignores other families", async () => {
     const result = await analyzeAndSort([
       "create schema app;\ncreate schema other;",
       [
@@ -166,7 +198,38 @@ describe("ON ALL … IN SCHEMA ordering", () => {
       "grant select on all tables in schema app to anon;",
     ]);
 
-    expect(bulkOrderEdges(result)).toEqual([]);
+    expect(
+      bulkOrderEdges(result).map((edge) => [
+        edge.from.filePath,
+        edge.from.statementIndex,
+        edge.to.filePath,
+        edge.to.statementIndex,
+      ]),
+    ).toEqual([["<input:2>", 0, "<input:1>", 1]]);
+  });
+
+  test("a bulk grant on several schemas follows the creates in each", async () => {
+    const result = await analyzeAndSort([
+      "create schema app;\ncreate schema other;",
+      "create table app.a (id int);\ncreate table other.b (id int);",
+      "grant select on all tables in schema app, other to anon;",
+    ]);
+
+    expect(
+      bulkOrderEdges(result).map((edge) => edge.objectRef?.schema),
+    ).toEqual(["app", "other"]);
+  });
+
+  test("a bulk grant on a quoted schema follows the creates in it", async () => {
+    const result = await analyzeAndSort([
+      'create schema "My App";',
+      'create table "My App".t (id int);',
+      'grant select on all tables in schema "My App" to anon;',
+    ]);
+
+    expect(
+      bulkOrderEdges(result).map((edge) => edge.objectRef?.schema),
+    ).toEqual(["My App"]);
   });
 
   test("bulk tables also follow views and materialized views in the schema", async () => {
@@ -231,7 +294,7 @@ describe("ON ALL … IN SCHEMA ordering", () => {
     expect(positionOf(result, "create view app.b")).toBeLessThan(bulk);
   });
 
-  test("skips an ordering edge that would close a cycle and reports it", async () => {
+  test("skips a create edge that would close a cycle and keeps the revoke after the bulk grant", async () => {
     const result = await analyzeAndSort([
       "create schema app;",
       [
@@ -245,8 +308,51 @@ describe("ON ALL … IN SCHEMA ordering", () => {
     expect(result.diagnostics.some((d) => d.code === "CYCLE_DETECTED")).toBe(
       false,
     );
-    expect(
-      result.diagnostics.filter((d) => d.code === "CYCLE_EDGE_SKIPPED"),
-    ).toHaveLength(1);
+    const skipped = result.diagnostics.filter(
+      (d) => d.code === "CYCLE_EDGE_SKIPPED",
+    );
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]?.statementId).toMatchObject({
+      filePath: "<input:2>",
+      statementIndex: 0,
+    });
+    expect(skipped[0]?.details?.producerStatementId).toMatchObject({
+      filePath: "<input:1>",
+      statementIndex: 2,
+    });
+    expect(skipped[0]?.message).toContain("create function app.g()");
+    expect(skipped[0]?.message).not.toContain("pg-topo:");
+    expect(positionOf(result, "grant execute on all functions")).toBeLessThan(
+      positionOf(result, "revoke all on function app.f()"),
+    );
+  });
+
+  test("skips a per-object edge that would close a cycle and warns the object may be re-opened", async () => {
+    const result = await analyzeAndSort([
+      "create schema app;",
+      [
+        "create function app.f() returns int language sql as 'select 1';",
+        "-- pg-topo:provides table:app.marker\nrevoke all on function app.f() from anon;",
+      ].join("\n"),
+      "-- pg-topo:depends_on app.marker\ngrant execute on all functions in schema app to anon;",
+    ]);
+
+    expect(result.diagnostics.some((d) => d.code === "CYCLE_DETECTED")).toBe(
+      false,
+    );
+    const skipped = result.diagnostics.filter(
+      (d) => d.code === "CYCLE_EDGE_SKIPPED",
+    );
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]?.statementId).toMatchObject({
+      filePath: "<input:1>",
+      statementIndex: 1,
+    });
+    expect(skipped[0]?.details?.producerStatementId).toMatchObject({
+      filePath: "<input:2>",
+      statementIndex: 0,
+    });
+    expect(skipped[0]?.message).toContain("may re-open function:app:f");
+    expect(skipped[0]?.message).not.toContain("pg-topo:");
   });
 });
