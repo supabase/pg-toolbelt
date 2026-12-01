@@ -15,6 +15,11 @@ on:
     branches:
       - main
   workflow_call:
+    inputs:
+      full:
+        description: Run every job on a draft PR, ignoring change detection (set by run-ci.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,7 +30,7 @@ concurrency:
 
 jobs:
   detect-changes:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full)
     name: Detect changes
     runs-on: ubuntu-latest
     permissions:
@@ -34,12 +39,12 @@ jobs:
       # (merge_group events carry no pull_request payload).
       pull-requests: read
     outputs:
-      pg-delta: ${{ github.event_name == 'merge_group' && 'true' || steps.changes.outputs.pg-delta }}
-      pg-delta-package-json: ${{ github.event_name == 'merge_group' && 'true' || steps.changes.outputs.pg-delta-package-json }}
-      pg-topo: ${{ github.event_name == 'merge_group' && 'true' || steps.changes.outputs.pg-topo }}
-      pg-topo-package-json: ${{ github.event_name == 'merge_group' && 'true' || steps.changes.outputs.pg-topo-package-json }}
-      pg-checks: ${{ github.event_name == 'merge_group' && 'true' || steps.changes.outputs.pg-checks }}
-      root: ${{ github.event_name == 'merge_group' && 'true' || steps.changes.outputs.root }}
+      pg-delta: ${{ (github.event_name == 'merge_group' || inputs.full) && 'true' || steps.changes.outputs.pg-delta }}
+      pg-delta-package-json: ${{ (github.event_name == 'merge_group' || inputs.full) && 'true' || steps.changes.outputs.pg-delta-package-json }}
+      pg-topo: ${{ (github.event_name == 'merge_group' || inputs.full) && 'true' || steps.changes.outputs.pg-topo }}
+      pg-topo-package-json: ${{ (github.event_name == 'merge_group' || inputs.full) && 'true' || steps.changes.outputs.pg-topo-package-json }}
+      pg-checks: ${{ (github.event_name == 'merge_group' || inputs.full) && 'true' || steps.changes.outputs.pg-checks }}
+      root: ${{ (github.event_name == 'merge_group' || inputs.full) && 'true' || steps.changes.outputs.root }}
       # 'true' only when the PR is authored by the changesets release bot AND
       # every changed file is in the release-PR whitelist (CHANGELOGs,
       # package.json version bumps, .changeset state). Both guards must hold:
@@ -101,7 +106,7 @@ jobs:
   check-types:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full))
     needs: detect-changes
     name: Check types
     runs-on: ubuntu-latest
@@ -133,7 +138,7 @@ jobs:
   format-and-lint:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full))
     needs: detect-changes
     name: Format and lint
     runs-on: ubuntu-latest
@@ -157,7 +162,7 @@ jobs:
   knip:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full))
     needs: detect-changes
     name: Knip
     runs-on: ubuntu-latest
@@ -179,7 +184,7 @@ jobs:
   pg-delta-unit:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full)) &&
       (needs.detect-changes.outputs.pg-delta == 'true' || needs.detect-changes.outputs.pg-topo == 'true' || needs.detect-changes.outputs.root == 'true')
     needs: detect-changes
     name: "pg-delta: Unit tests"
@@ -197,7 +202,7 @@ jobs:
   pg-delta-corpus:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full)) &&
       (needs.detect-changes.outputs.pg-delta == 'true' || needs.detect-changes.outputs.pg-topo == 'true' || needs.detect-changes.outputs.root == 'true')
     needs: detect-changes
     name: "pg-delta: Corpus (PG ${{ matrix.postgres_version }}, shard ${{ matrix.shard }})"
@@ -239,7 +244,7 @@ jobs:
   pg-delta-export-roundtrip:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full)) &&
       (needs.detect-changes.outputs.pg-delta == 'true' || needs.detect-changes.outputs.pg-topo == 'true' || needs.detect-changes.outputs.root == 'true')
     needs: detect-changes
     name: "pg-delta: Export round-trip (PG ${{ matrix.postgres_version }}, shard ${{ matrix.shard }})"
@@ -268,7 +273,7 @@ jobs:
   pg-delta-integration:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full)) &&
       (needs.detect-changes.outputs.pg-delta == 'true' || needs.detect-changes.outputs.pg-topo == 'true' || needs.detect-changes.outputs.root == 'true')
     needs: detect-changes
     name: "pg-delta: Integration (PG ${{ matrix.postgres_version }}, group ${{ matrix.group }})"
@@ -324,7 +329,7 @@ jobs:
   # matrices produce per-version/per-shard job names that are unstable to
   # require directly, so these aggregators expose a fixed pass/fail signal.
   pg-delta-integration-pg15-compat:
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: always() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full))
     needs:
       # detect-changes must be a direct dependency so this aggregator can tell
       # "no pg-delta changes → matrices legitimately skipped" (stay green) apart
@@ -368,7 +373,7 @@ jobs:
           fi
 
   pg-delta-integration-pg17-compat:
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: always() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full))
     needs:
       # detect-changes must be a direct dependency so this aggregator can tell
       # "no pg-delta changes → matrices legitimately skipped" (stay green) apart
@@ -414,7 +419,7 @@ jobs:
   pg-topo-tests:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full)) &&
       (needs.detect-changes.outputs.pg-topo == 'true' || needs.detect-changes.outputs.root == 'true')
     needs: detect-changes
     name: "pg-topo: Tests"
@@ -534,7 +539,7 @@ jobs:
   deno2-library-e2e:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full)) &&
       (
         needs.detect-changes.outputs.pg-delta-package-json == 'true' ||
         needs.detect-changes.outputs.pg-topo-package-json == 'true'

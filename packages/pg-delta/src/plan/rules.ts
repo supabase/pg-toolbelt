@@ -54,6 +54,13 @@ export interface ActionSpec {
   /** ids this statement stops referencing (e.g. the OLD owner of an
    *  ALTER … OWNER TO) — the action must run before their destroyer */
   releases?: StableId[];
+  /** ids whose create/alter in this plan should run first when that closes
+   *  no cycle, the plan runs in one transaction and new columns keep their
+   *  declared order. Cosmetic order only: never an evaluator input, and
+   *  dropped instead of failing the plan. On an alter it also lifts the edges
+   *  that would run this alter before those ids' create/alter, so declare
+   *  only ids whose statements never need this alter's effect */
+  after?: StableId[];
   dataLoss?: "none" | "destructive";
   rewriteRisk?: boolean;
   /** lock-class override for this specific DDL form (defaults come from
@@ -161,8 +168,14 @@ export interface KindRules {
   /** `view` is the resolved SOURCE (target) view the dropped fact lives in, so a
    *  rule can derive drop metadata from the view — e.g. DROP EXTENSION reading
    *  its reference-only members' `memberOfExtension` edges to flag data-loss.
+   *  `staysInPlace` tells whether the plan keeps a fact as it is, neither
+   *  dropping nor replacing it.
    *  Optional so existing single-arg drop rules stay type-compatible. */
-  drop(fact: Fact, view?: FactView): ActionSpec;
+  drop(
+    fact: Fact,
+    view?: FactView,
+    staysInPlace?: (id: StableId) => boolean,
+  ): ActionSpec;
   /** Facts this kind's create AND drop statements wipe as a side effect
    *  although they are not its descendants — an object-level acl's `REVOKE
    *  ALL ON <rel> FROM <role>` also revokes that role's column acls on the

@@ -414,7 +414,8 @@ role membership SET/INHERIT options (`3530186654`), database-scoped role GUCs
 matview populated state `WITH [NO] DATA` (`3530186683`), user-defined base types
 (`3530186693`), user-rule dependency resolution to rule facts (`3530186701`), custom
 identity sequence names (`3530186709`), foreign-column FDW options `attfdwoptions`
-(`3530186714`), PG18 virtual generated columns (`3530186719`), publication
+(`3530186714`), ~~PG18 virtual generated columns (`3530186719`)~~ ✅ resolved
+(`relations.ts:292`, `tables.ts:802`), publication
 `publish_generated_columns` (`3530186730`), role connection limits `rolconnlimit`
 (`3530186736`), multiple-inheritance parents (`3536715681`), foreign-table partition
 attachments (`3536715689`), non-relocatable extension `SET SCHEMA` (`3536715698`),
@@ -2241,3 +2242,220 @@ case still drops and recreates it, deferred.
   OR REPLACE spec alone cannot help. A fix would skip a dependent in that walk
   when its in-place def alter no longer needs the dropped object, and give the
   alter `releases` of its source-side deps so it runs before the drop.
+
+## PR #584 review triage — assumed-schema seed gaps
+
+#584 omits a seed candidate whose dependency was pruned from the managed view.
+Neighbouring shapes still replay a candidate the shadow cannot create. Each
+behaves the same on `main` before #584 unless noted.
+
+- **Assumed table or view with a managed satellite.** A managed in-view child
+  (e.g. its ACL) makes the candidate a shell, so pass (1) never checks its own
+  `depends` edges and a view reading a pruned or managed relation is still
+  replayed. Narrowing shells to `publicationRel` is not enough: the omitted
+  candidate's managed ACL then plans a spurious `REVOKE`. A fix needs the diff to
+  treat satellites of a seed-omitted candidate as reference-only too.
+- **Assumed extension installed in a pruned custom schema.** The install-schema
+  pass treats a schema absent from the view as ambient, which holds only for
+  `public` and `pg_catalog` in the template0 shadow. A policy-pruned custom
+  install schema (e.g. an excluded `extensions`) is never created there, so the
+  seed's `CREATE EXTENSION … SCHEMA extensions` fails at replay. A fix treats a
+  pruned install schema as ambient only when the shadow template ships it.
+- **Publication shell with a kept membership on a managed column.** A MANAGED
+  `publicationRel` makes its publication a shell, and a shell skips every
+  outgoing edge, including the column-list and row-filter edges a kept
+  membership folds onto it. If `p` publishes `platform.t (id, later)` and a
+  managed `app.t`, with `platform.t.later` managed, the seed emits `CREATE
+  PUBLICATION p FOR TABLE platform.t (id, later)` before `later` exists. A fix
+  skips only the edges from memberships the seed leaves out. The same
+  happens through a pruned partition membership: #593 waives its root's
+  column edges, which a kept sibling partition's column list shares.
+- **Extension member provenance.** Extract folds member references onto the
+  extension id, so the seed cannot tell an `ALTER EXTENSION … ADD` member from
+  one the install script creates. #593 seeds an extension whose folded edges
+  reach pruned non-extension facts and omits every candidate that uses it.
+  A candidate using only stock members (a `public.hstore` column) is omitted,
+  as on `main`; an extension whose own install script needs a pruned plain
+  object is now seeded and fails `CREATE EXTENSION` (`main` omitted it), though
+  no assumed extension does this. A fix needs member provenance from extract.
+- **Extension `requires` has no edge.** Extract emits no edge for an
+  extension's `requires` list, so an assumed `A` that requires `B` reaches `B`
+  only through folded member edges. If `A`'s only edge into `B` is to one of
+  `B`'s tables, pass (1) accepts it while `B` is still a candidate. When the
+  install-schema pass then drops `B` (its schema is managed), the cascade does
+  not check an extension's member edges, so `A` stays seeded and `CREATE
+  EXTENSION A` fails without `B`. `main` fails the same way when `A` has no added member; #593 also seeds
+  `A` when it has an added member on a pruned type, which `main` omitted. A fix
+  emits a `requires` edge from extract.
+- **Assumed schema whose own schema fact is not excluded.** A filter matching
+  only `{ schema: [...] }` (the #578 repro's policy) excludes the objects in an
+  assumed schema but not the schema itself, so the schema stays managed while
+  its tables are reference-only. The seed then throws `FactBase: fact table:…
+  references missing parent schema:…` (same on `main`). Matching
+  `{ name: [...] }` too avoids it; a fix should report the policy mistake
+  instead of the raw error.
+
+## PR #587 review triage — default-first and unrelated commits
+
+#587 runs `SET DEFAULT` before `SET NOT NULL` on the same column through a
+soft edge (`addSoftEdges` in `src/plan/internal.ts`). The edge is dropped
+whenever it could reorder what main applies. These gaps are deferred.
+
+- **Any commit in the plan turns default-first off.** The edge is kept only
+  when the whole plan runs in one transaction, so an enum `ADD VALUE` or a
+  concurrent index, related or not, brings back `SET NOT NULL` first. With a
+  commit, the delay changes what is committed before a failure: it can move
+  the `newSegmentBefore` mark of an `ADD VALUE` onto `SET DEFAULT`, or run
+  `SET DEFAULT` and unrelated statements before a failing concurrent index. A
+  narrower check would compare the full segment layout with and without the
+  edge and keep it only when they match. The opt-in lock-budget split
+  (`splitPlan`, `apply --split-to-fit` / `--max-locks`) adds commits after
+  planning and can still separate the pair; its extra commits are already
+  documented as unsafe.
+- **A default that can run a user function keeps `SET NOT NULL` first.** Such
+  a `SET DEFAULT` (a function call, or a domain whose CHECK calls one) is an
+  evaluator, so the tie-break sinks it below every definition. The edge would
+  sink `SET NOT NULL` and its dependents with it, past an evaluator that reads
+  one of them (an `ADD COLUMN` whose plpgsql default reads a view over the
+  column), so it is skipped. A fix would check that no evaluator outside the
+  edge's reach reads what the edge delays.
+- **A retyped column re-sets its default before a new type it casts to.**
+  `column.type.alter` re-emits `SET DEFAULT` with no `consumes`, so
+  `integer DEFAULT 1` to `text DEFAULT 'calm'::mood` with a new `mood` fails at
+  apply, as on main. Adding `dependencyConsumes` to that spec would order it
+  after `CREATE TYPE`.
+- **Default-first is off whenever `SET NOT NULL` reaches a new column.** This
+  holds even when the table's new columns are already chained, as in
+  `t(s text)` to `t(s text NOT NULL DEFAULT 'new', g ... AS (upper(s)), h text)`.
+  Checking only that each delayed column reaches the next one declared is not
+  enough: an earlier evaluator column has no chain edge, so a delayed later
+  column it reads could be added after it. A narrower check must also keep the
+  unreached earlier columns ahead of the delayed ones.
+- **Columns appended through inheritance are grouped by the table the action
+  names.** A parent's recursive `ADD COLUMN` and an inheriting table's own
+  `ADD COLUMN` both append to the child, so delaying one can swap them there.
+  Main gets this right only through the tie-break's table-name order. A fix
+  counts a parent's new column against each inheriting table in
+  `columnCreatesByTable`.
+
+## PR #607 review triage — generated columns in inheritance trees
+
+#607 orders a replaced column's parent `DROP COLUMN` before a redeclaring
+`INHERITS` child's, and the child's `ADD COLUMN` before the parent's. It also
+refuses a `STORED`/`VIRTUAL` change when a partition or `INHERITS` child
+overrides the generation expression on a column it does not declare
+(`_generatedOverride`), on either side: an export drops the override, so the
+desired side alone cannot tell a removed override from a lost one. That also
+refuses a plan that drops the override, its child, or the generation
+(`VIRTUAL` to plain) on purpose. Left as they
+are on main:
+
+- **A partition's own generation expression is not extracted** (nor an
+  `INHERITS` child's `SET EXPRESSION` on an inherited column). Its column is
+  not local, so it is no fact. A from-empty create and a parent expression
+  change (`generatedExpr: "replace"`) both leave the partition with the
+  parent's expression, and the next plan reports 0 actions. A fix extracts the
+  override, renders it in `PARTITION OF (... WITH OPTIONS ...)`, and restores
+  it after a parent replace (`SET EXPRESSION`, PG 17+). The #607 guard then
+  goes away.
+- **Replacing only the child's redeclared column fails.** A child-only
+  expression change emits `DROP COLUMN` on the child while the parent keeps
+  the column ("cannot drop inherited column"). `SET EXPRESSION` (PG 17+) is the
+  in-place form.
+- **Child-only state on an inherited column is lost when the parent's column
+  is replaced.** `ALTER TABLE ONLY child ALTER COLUMN v SET NOT NULL` on a
+  column the child does not declare is no fact, so replacing the parent's
+  column drops it and the next plan reports 0 actions. Any parent
+  column replace does this (an expression change on main too). The override
+  guard compares generation expressions only.
+- **A table rename in the same plan drops the add-side order.** The create
+  rule looks the desired parent table up on the source, so a renamed parent
+  reads as new and the tie-break orders the two `ADD COLUMN`s.
+- **A child default that depends on the parent's column fails at plan time.**
+  With `x serial` on the parent and `DEFAULT nextval('parent_x_seq')` on a
+  redeclaring child, dropping `x` from both needs the parent's `DROP COLUMN`
+  first (inheritance) and the child's first (its default depends on the
+  sequence the parent's column owns). #607's order turns main's apply failure
+  ("cannot drop inherited column") into a guardrail-4 cycle. Adding `x` to
+  both, with a child default that calls a function reading the parent's `x`,
+  cycles the same way (main: "column already exists" at apply). A fix handles
+  the child's default as its own step, or refuses the shape by name.
+- **A dropped child whose column type carries the dependency still fails.**
+  With `x s.d` on both tables and `ALTER DOMAIN s.d SET DEFAULT s.f()` where
+  `s.f` reads the child, dropping the child and the parent's `x` emits a
+  standalone `DROP COLUMN` on the child before the parent's ("cannot drop
+  inherited column"), on main too.
+- **A column rename with a kind change bypasses the override guard.** With
+  `renames: "auto"` (or a confirmed prompt) the pair is no rename candidate,
+  so it plans as `DROP COLUMN v` + `ADD COLUMN w`, and a partition's own
+  expression resets to the parent's while the proof passes. A rename with an
+  expression change does the same on main; extracting the override (first
+  item) covers both.
+
+## Redeclared inherited columns
+
+An inheritance child can declare a column it also inherits (`attislocal` and
+`attinhcount > 0`). The corpus could not hold such a child before, so CI never
+saw these shapes. Each gap below is now a corpus scenario pinned with its
+expected error, in `tests/expected-red.ts` (engine) and `KNOWN_GAPS` of
+`tests/export-roundtrip-corpus.test.ts` (export, every layout). A fix that
+makes one pass, or makes it fail differently, fails the suite until the pin is
+updated.
+
+- **Creating the child** (`table-ops--inherits-redeclared-column`,
+  `-parent-default`, `-multi-parent`; reverse direction and export of side
+  `a`). The child renders as `CREATE TABLE c () INHERITS (p)` followed by
+  `ADD COLUMN` for its local columns, and Postgres rejects the ADD for an
+  inherited name. Suggested fix: write all of an INHERITS child's local
+  columns into its `CREATE TABLE`, with their defaults (two parents with
+  conflicting defaults only accept the child's default inline), plus
+  `DEFAULT NULL` when a parent has a default and the child has none (otherwise
+  Postgres copies the parent default and the proof reports drift). The child
+  create must also run after any same-plan change to the matching parent
+  columns.
+- ~~**Parent and kept child change the column together**~~ ✅ resolved in
+  #607 (`-add-with-parent`, `-drop-with-parent`; forward, no longer pinned).
+  The column rule now orders the child's ADD before the parent's (Postgres
+  merges the parent ADD into the child column), and the child's DROP after
+  the parent's. Each scenario names the tables so the name tie-break alone
+  would pick the wrong order.
+- **An existing child starts or stops redeclaring**
+  (`-on-existing-child`, both directions). Neither `ADD COLUMN` nor
+  `DROP COLUMN` on the child expresses it; the only DDL is recreating the
+  child (or `NO INHERIT` + `INHERIT`, which leaves the column local).
+- **Not covered by a scenario.** A redeclared generated column (PG 14 and 15
+  reject a child generation expression on an inherited generated column), and
+  a partition with its own generation expression.
+
+## PR #680 review triage — pg-topo `grant … on all … in schema`
+
+PR #680 makes `GRANT` / `REVOKE … ON ALL … IN SCHEMA` depend on its schemas
+and marks them with `privilege.allInSchema`. Deferred, all pre-existing on main:
+
+- **Deferred — tie the grant to the objects it covers** (Coly010). pg-topo
+  infers no dependency from the grant to the same-schema objects it covers. The
+  default `privileges` phase puts it after them, but an annotation or a cycle
+  can put it first. A false cycle is enough: two plpgsql functions that call
+  each other (`app.is_even` / `app.is_odd`) are valid SQL, but pg-topo reports
+  `CYCLE_DETECTED` and its cycles-last fallback puts
+  `revoke execute on all functions in schema app from public;` and
+  `grant execute on all functions in schema app to r;` before both functions.
+  Applied in that order on Postgres 17, both statements match no function:
+  `r` gets no grant of its own and PUBLIC keeps EXECUTE. Same on main and
+  1.0.0-alpha.8. Callers must handle `CYCLE_DETECTED` before running `ordered`.
+  The Supabase CLI's declarative sync does not use this fallback (it loads files
+  in input or manifest order and retries failures), so the CLI is not affected.
+  Coly's own example (`app.u` and `app.v` referencing each other inline) cannot
+  be created in any order. A fix needs its own design: Postgres applies the
+  grant only to objects that exist when it runs, so new edges can change which
+  objects it covers; "tables" spans views, partitions and foreign tables,
+  "routines" spans functions and procedures, and `serial` sequences are
+  provided only through an annotation; a grant with a `-- pg-topo:provides`
+  annotation can already have dependents, so new edges must not close a cycle.
+  The false cycle from plpgsql body references is the larger gap.
+- **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
+  the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
+  `create schema authorization app` does not provide `schema:app`, external
+  schema providers match case-insensitively, and `" app "` is trimmed to
+  `app`. Each behaves the same for `grant usage on schema` and `alter default
+  privileges` on main.

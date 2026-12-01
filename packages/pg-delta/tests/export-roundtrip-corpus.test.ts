@@ -20,7 +20,10 @@ import {
   exportSqlFiles,
   type ExportOptions,
 } from "../src/frontends/export-sql-files.ts";
-import { loadSqlFiles } from "../src/frontends/load-sql-files.ts";
+import {
+  loadSqlFiles,
+  ShadowLoadError,
+} from "../src/frontends/load-sql-files.ts";
 import { settleDesired } from "../src/frontends/settle-desired.ts";
 import { type Cluster, startStockCluster } from "./containers.ts";
 import {
@@ -36,19 +39,124 @@ const LAYOUTS: NonNullable<ExportOptions["layout"]>[] = [
   "grouped",
 ];
 
-/** `<scenario>/<a|b>` → tracking reference. A listed case must still fail, so a
- *  fix that makes it pass forces the entry's removal. */
+/** `<scenario>/<a|b>` → tracking reference and the failure every layout must
+ *  report (default: a hash mismatch). A listed case must still fail exactly so,
+ *  so a fix that makes it pass forces the entry's removal. */
 const HASH_MISMATCH = "rootHash differs after reload";
 const FOLLOW_UPS =
   "docs/roadmap/pg-delta-next-follow-ups.md#pr-550--export-round-trip-gate-known-gaps";
-const KNOWN_GAPS = new Map<string, string>([
+const REDECLARED =
+  "docs/roadmap/pg-delta-next-follow-ups.md#redeclared-inherited-columns";
+// The exported child is CREATE TABLE ... INHERITS plus ADD COLUMN for the name
+// it also inherits, which the shadow load cannot apply.
+const REDECLARED_ADD = 'column "x" of relation "z_child" already exists';
+const ISSUE_622 = "https://github.com/supabase/pg-toolbelt/issues/622";
+const ISSUE_638 = "https://github.com/supabase/pg-toolbelt/issues/638";
+const ISSUE_641 = "https://github.com/supabase/pg-toolbelt/issues/641";
+const ISSUE_630 = "https://github.com/supabase/pg-toolbelt/issues/630";
+const ISSUE_677 = "https://github.com/supabase/pg-toolbelt/issues/677";
+interface KnownGap {
+  ref: string;
+  failure?: string;
+  /** The gap applies only on PostgreSQL majors <= this; above it the case must pass. */
+  maxMajor?: number;
+  /** The layouts that fail (default: all); the others must pass. */
+  layouts?: readonly (typeof LAYOUTS)[number][];
+}
+const KNOWN_GAPS = new Map<string, KnownGap>([
+  // PG 14 keeps an ICU collation's locale in collcollate, so the extractor reads null.
+  [
+    "collation-ops--icu-create/b",
+    { ref: ISSUE_641, maxMajor: 14, failure: "expected a scalar, got null" },
+  ],
   [
     "partitioned-table-operations--subpartition-index-own-options/a",
-    FOLLOW_UPS,
+    { ref: FOLLOW_UPS },
   ],
   [
     "partitioned-table-operations--subpartition-index-own-options/b",
-    FOLLOW_UPS,
+    { ref: FOLLOW_UPS },
+  ],
+  [
+    "table-ops--inherits-redeclared-column/a",
+    { ref: REDECLARED, failure: REDECLARED_ADD },
+  ],
+  [
+    "table-ops--inherits-redeclared-column-parent-default/a",
+    { ref: REDECLARED, failure: REDECLARED_ADD },
+  ],
+  [
+    "table-ops--inherits-redeclared-column-multi-parent/a",
+    {
+      ref: REDECLARED,
+      failure: 'column "x" inherits conflicting default values',
+    },
+  ],
+  [
+    "table-ops--inherits-redeclared-column-add-with-parent/b",
+    { ref: REDECLARED, failure: REDECLARED_ADD },
+  ],
+  [
+    "table-ops--inherits-redeclared-column-drop-with-parent/a",
+    {
+      ref: REDECLARED,
+      failure: 'column "x" of relation "a_child" already exists',
+    },
+  ],
+  [
+    "table-ops--inherits-redeclared-column-on-existing-child/b",
+    { ref: REDECLARED, failure: REDECLARED_ADD },
+  ],
+  // #622: both sides redeclare the inherited column, so the export is the same
+  // CREATE TABLE ... INHERITS plus ADD COLUMN.
+  [
+    "table-ops--inherits-redeclared-column-retype/a",
+    { ref: ISSUE_622, failure: REDECLARED_ADD },
+  ],
+  [
+    "table-ops--inherits-redeclared-column-retype/b",
+    { ref: ISSUE_622, failure: REDECLARED_ADD },
+  ],
+  [
+    "table-ops--inherits-parent-drop-not-null/a",
+    {
+      ref: ISSUE_622,
+      failure: 'column "a" of relation "c" already exists',
+    },
+  ],
+  [
+    "table-ops--inherits-parent-drop-not-null/b",
+    {
+      ref: ISSUE_622,
+      failure: 'column "a" of relation "c" already exists',
+    },
+  ],
+  // #638: the partition's index name is not exported, so a custom name is lost.
+  [
+    "partitioned-table-operations--partition-index-rename/b",
+    { ref: ISSUE_638 },
+  ],
+  [
+    "partitioned-table-operations--new-partition-custom-index-name/b",
+    { ref: ISSUE_638 },
+  ],
+  // #630: a default privilege a role holds on its own objects does not survive
+  // export and reload.
+  [
+    "default-privileges-edge-case--global-revoke-from-self/b",
+    { ref: ISSUE_630 },
+  ],
+  ["default-privileges-edge-case--schema-grant-to-self/b", { ref: ISSUE_630 }],
+  // #677: t2's domain column is exported as a trailing ADD COLUMN, which the
+  // load runs after t1 uses t2's row type. Grouped keeps t2 whole and passes.
+  [
+    "table-ops--rowtype-column-blocks-add-domain-column/b",
+    {
+      ref: ISSUE_677,
+      failure:
+        'cannot alter table "t2" because column "t1.r" uses its row type',
+      layouts: ["by-object", "ordered"],
+    },
   ],
 ]);
 
@@ -126,7 +234,16 @@ async function roundTrip(
         }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
-        failures.push(`${layout}: ${msg.split("\n").slice(0, 5).join("\n")}`);
+        const causes =
+          error instanceof ShadowLoadError
+            ? error.details
+                .filter((d) => d.severity === "error")
+                .map((d) => `\n    ${d.message.split("\n")[0]}`)
+                .join("")
+            : "";
+        failures.push(
+          `${layout}: ${msg.split("\n").slice(0, 5).join("\n")}${causes}`,
+        );
       } finally {
         await dst.drop();
         await shadow.dropRolesExcept(baseRoles, { strict: true });
@@ -163,16 +280,30 @@ describe("export: corpus round-trip fidelity (all layouts)", () => {
           } finally {
             await source.dropRolesExcept(baseRoles, { strict: true });
           }
-          const known = KNOWN_GAPS.get(key);
+          const pinned = KNOWN_GAPS.get(key);
+          const known =
+            pinned?.maxMajor !== undefined && major > pinned.maxMajor
+              ? undefined
+              : pinned;
           if (known !== undefined) {
             // A pinned gap must still fail exactly as recorded on every
             // layout; any other outcome is a fix or a new regression.
-            const pinned = LAYOUTS.map((l) => `${l}: ${HASH_MISMATCH}`);
             if (failures.length === 0) {
-              unexpectedPass.push(`${key} (${known})`);
+              unexpectedPass.push(`${key} (${known.ref})`);
               continue;
             }
-            if (failures.join("\n") === pinned.join("\n")) continue;
+            const failing = known.layouts ?? LAYOUTS;
+            const asPinned =
+              known.failure === undefined
+                ? failures.join("\n") ===
+                  failing.map((l) => `${l}: ${HASH_MISMATCH}`).join("\n")
+                : failures.length === failing.length &&
+                  failing.every(
+                    (l, i) =>
+                      failures[i]?.startsWith(`${l}: `) === true &&
+                      failures[i]?.includes(known.failure as string) === true,
+                  );
+            if (asPinned) continue;
           }
           if (failures.length > 0) {
             const detail = `${key}\n  ${failures.join("\n  ")}`;

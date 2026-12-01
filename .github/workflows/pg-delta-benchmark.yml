@@ -28,6 +28,13 @@ on:
   # pull_request only: a privileged trigger (workflow_dispatch, push) would run
   # benchmarked code with write access to the default branch's Actions cache.
   # A PR that leaves pg-delta's engine untouched is the A/A calibration run.
+  # workflow_call is safe: its only caller, run-ci.yml, runs on pull_request.
+  workflow_call:
+    inputs:
+      full:
+        description: Benchmark a draft PR (set by run-ci.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,7 +46,7 @@ concurrency:
 jobs:
   measure:
     if: >-
-      github.event.pull_request.draft == false &&
+      (github.event.pull_request.draft == false || inputs.full) &&
       !(github.event.pull_request.head.ref == 'changeset-release/main' &&
         github.event.pull_request.head.repo.full_name == github.repository)
     name: Measure
@@ -75,9 +82,13 @@ jobs:
         working-directory: packages/pg-delta
         env:
           PGDELTA_TEST_IMAGE: postgres:17-alpine
-        # 6 rounds (~15 s each) keep the verdict stable; --budget is the hard cap
-        # if a slow head stretches the rounds.
-        run: bun scripts/bench/run.ts --base ../../.bench-base --rounds 6 --budget 150 --out "$RUNNER_TEMP/bench-results.json"
+        # Two worker pairs of 2 rounds each (~25 s per round, and as much per
+        # pair to set up): a second pair steadies the verdict more than extra
+        # rounds from the first. --budget is the hard cap if a slow head
+        # stretches the rounds. With 4 rounds the 80% consistency rule needs
+        # the head slower in every round (3/3 if the budget trims one): no
+        # fast-outlier tolerance, by choice, so one biased pair cannot fail it.
+        run: bun scripts/bench/run.ts --base ../../.bench-base --rounds 4 --restart-every 2 --budget 150 --out "$RUNNER_TEMP/bench-results.json"
       - name: Upload results
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:

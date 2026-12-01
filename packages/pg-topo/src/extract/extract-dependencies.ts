@@ -19,7 +19,9 @@ import {
 import {
   addForeignConstraintDependencies,
   addSchemaDependencyIfNeeded,
+  arraySuffixFromTypeNameNode,
   constraintKeyColumns,
+  dependencyFromTypeNameNode,
   extractNameParts,
   extractStringValue,
   keyRefForTableColumns,
@@ -352,6 +354,21 @@ const extractAlterTableDependencies = (
   return { provides, requires };
 };
 
+// An array parameter is its own argument type (`uuid[]`, not `uuid`). A
+// variadic one is marked, so callers can pass it elements.
+const parameterSignaturePart = (
+  argType: ObjectRef,
+  functionParameter: Record<string, unknown> | undefined,
+): string => {
+  const name = argType.schema
+    ? `${argType.schema}.${argType.name}`
+    : argType.name;
+  const part = `${name}${arraySuffixFromTypeNameNode(functionParameter?.argType)}`;
+  return functionParameter?.mode === "FUNC_PARAM_VARIADIC"
+    ? `variadic ${part}`
+    : part;
+};
+
 const extractCreateFunctionDependencies = (
   statementNode: Record<string, unknown>,
   kind: "function" | "procedure",
@@ -370,14 +387,24 @@ const extractCreateFunctionDependencies = (
       asRecord(parameterNode)?.FunctionParameter,
     );
     const argType = typeFromTypeNameNode(functionParameter?.argType);
-    if (argType) {
-      requires.push(argType);
-      signatureParts.push(
-        argType.schema ? `${argType.schema}.${argType.name}` : argType.name,
-      );
-    } else {
-      signatureParts.push("unknown");
+    const argDependency = dependencyFromTypeNameNode(
+      functionParameter?.argType,
+    );
+    if (argDependency) {
+      requires.push(argDependency);
     }
+    // Callers name a function by its input arguments only. A procedure can
+    // also be named with its output ones, so it keeps them.
+    const mode = functionParameter?.mode;
+    if (
+      kind === "function" &&
+      (mode === "FUNC_PARAM_OUT" || mode === "FUNC_PARAM_TABLE")
+    ) {
+      continue;
+    }
+    signatureParts.push(
+      argType ? parameterSignaturePart(argType, functionParameter) : "unknown",
+    );
   }
 
   const functionRef = objectFromNameParts(kind, functionNameParts);
@@ -395,9 +422,9 @@ const extractCreateFunctionDependencies = (
     }
   }
 
-  const returnType = typeFromTypeNameNode(statementNode.returnType);
-  if (returnType) {
-    requires.push(returnType);
+  const returnDependency = dependencyFromTypeNameNode(statementNode.returnType);
+  if (returnDependency) {
+    requires.push(returnDependency);
   }
 
   addRoutineBodyDependencies(statementNode, requires);
@@ -533,23 +560,52 @@ const extractPolicyDependencies = (
   return { provides, requires };
 };
 
+/** Each IN SCHEMA name is a required schema and is listed on the privilege. */
+const addSchemaRefs = (
+  names: string[],
+  requires: ObjectRef[],
+  schemas: string[],
+): void => {
+  for (const schemaName of names) {
+    const ref = createObjectRefFromAst("schema", schemaName);
+    requires.push(ref);
+    schemas.push(ref.name);
+  }
+};
+
 const extractGrantDependencies = (
   statementNode: Record<string, unknown>,
 ): ExtractDependenciesResult => {
   const provides: ObjectRef[] = [];
   const requires: ObjectRef[] = [];
+  const privilege = privilegeFromGrantAction(
+    statementNode.is_grant === true ? "grant" : "revoke",
+    statementNode,
+    [],
+    [],
+  );
 
-  const objectKind = objectKindFromObjType(statementNode.objtype);
-  const objects = Array.isArray(statementNode.objects)
-    ? statementNode.objects
-    : [];
-  for (const objectNode of objects) {
-    if (!objectKind) {
-      continue;
-    }
-    const objectRef = parseNamedObjectRef(objectNode, objectKind);
-    if (objectRef) {
-      requires.push(objectRef);
+  if (statementNode.targtype === "ACL_TARGET_ALL_IN_SCHEMA") {
+    // ON ALL … IN SCHEMA: `objects` holds schema names, not objects.
+    privilege.allInSchema = true;
+    addSchemaRefs(
+      extractNameParts(statementNode.objects),
+      requires,
+      privilege.schemas,
+    );
+  } else {
+    const objectKind = objectKindFromObjType(statementNode.objtype);
+    const objects = Array.isArray(statementNode.objects)
+      ? statementNode.objects
+      : [];
+    for (const objectNode of objects) {
+      if (!objectKind) {
+        continue;
+      }
+      const objectRef = parseNamedObjectRef(objectNode, objectKind);
+      if (objectRef) {
+        requires.push(objectRef);
+      }
     }
   }
 
@@ -557,17 +613,7 @@ const extractGrantDependencies = (
     requires.push(createObjectRefFromAst("role", roleName));
   }
 
-  const isGrant = statementNode.is_grant === true;
-  return {
-    provides,
-    requires,
-    privilege: privilegeFromGrantAction(
-      isGrant ? "grant" : "revoke",
-      statementNode,
-      [],
-      [],
-    ),
-  };
+  return { provides, requires, privilege };
 };
 
 const extractCommentDependencies = (
@@ -848,9 +894,10 @@ const extractCreateRangeDependencies = (
       const typeRef = typeFromTypeNameNode(typeName);
       if (typeRef) {
         requires.push(typeRef);
-        subtypeSignature = typeRef.schema
+        const subtypeName = typeRef.schema
           ? `${typeRef.schema}.${typeRef.name}`
           : typeRef.name;
+        subtypeSignature = `${subtypeName}${arraySuffixFromTypeNameNode(typeName)}`;
       }
       continue;
     }
@@ -919,9 +966,7 @@ const extractCreateAggregateDependencies = (
     const argType = typeFromTypeNameNode(functionParameter?.argType);
     if (argType) {
       requires.push(argType);
-      signatureParts.push(
-        argType.schema ? `${argType.schema}.${argType.name}` : argType.name,
-      );
+      signatureParts.push(parameterSignaturePart(argType, functionParameter));
     }
   }
 
@@ -1066,12 +1111,7 @@ const extractAlterDefaultPrivilegesDependencies = (
 
     if (defElem.defname === "schemas") {
       const schemaItems = asRecord(asRecord(defElem.arg)?.List)?.items;
-      const names = extractNameParts(schemaItems);
-      for (const schemaName of names) {
-        const ref = createObjectRefFromAst("schema", schemaName);
-        requires.push(ref);
-        schemas.push(ref.name);
-      }
+      addSchemaRefs(extractNameParts(schemaItems), requires, schemas);
     }
   }
 

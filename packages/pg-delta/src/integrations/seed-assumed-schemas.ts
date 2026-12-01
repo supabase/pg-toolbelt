@@ -26,8 +26,9 @@
  *
  * The seed is a REPLAYABLE SUBSET of the reference-only facts, not all of them.
  * It replays FIRST, into an empty shadow; the MANAGED objects only come into
- * existence afterwards, when the declarative files load. So a reference-only
- * overlay that DEPENDS on managed state (the field case: a policy on an assumed
+ * existence afterwards, when the declarative files load, and objects pruned
+ * from the view never exist there. So a reference-only overlay that DEPENDS on
+ * managed or pruned state (the field case: a policy on an assumed
  * `storage.objects` whose expression calls a user function in a managed `app`
  * schema) simply cannot replay during the seed phase — PostgreSQL fails the
  * whole seed with `schema "app" does not exist`. Such a candidate is OMITTED
@@ -68,18 +69,23 @@
  * error beats rewritten SQL). `susetGucs` absent ⇒ nothing is skipped for this
  * reason (byte-identical behavior).
  *
- * All omission reasons (managed dependency, suset-GUC routine, ADP, extension
+ * All omission reasons (unseeded dependency, suset-GUC routine, ADP, extension
  * member) feed ONE exclusion closure, so a fact that depends on — or is
  * structurally contained by — an omitted fact is omitted too, whatever the
  * original reason was.
  */
-import { buildFactBase, type Fact, type FactBase } from "../core/fact.ts";
+import {
+  buildFactBase,
+  type DependencyEdge,
+  type Fact,
+  type FactBase,
+} from "../core/fact.ts";
 import { encodeId, type StableId } from "../core/stable-id.ts";
 import { plan } from "../plan/plan.ts";
 import { renderPlanSql } from "../plan/render-sql.ts";
 import type { ApplierCapability } from "../policy/capability.ts";
 import { type Policy, resolveView } from "../policy/policy.ts";
-import { extensionMemberReferenceOnly } from "../policy/view.ts";
+import { extensionMemberClosure } from "../policy/view.ts";
 
 export interface AssumedSchemaSeed {
   /** Replayable SQL that creates the assumed-schema objects; `""` when nothing
@@ -174,9 +180,9 @@ export function deriveAssumedSchemaSeed(
   // target so baseline-identical platform objects (auth.users) stay in the view
   // and get seeded. See the module doc (Codex #323 finding 3).
   const view = resolveView(targetFb, opts.policy, opts.capability);
-  const members = extensionMemberReferenceOnly(targetFb);
+  const memberExts = extensionMemberClosure(targetFb);
   const seedIds = new Set(
-    [...view.referenceOnly].filter((id) => !members.has(id)),
+    [...view.referenceOnly].filter((id) => !memberExts.has(id)),
   );
   if (seedIds.size === 0) return emptySeed();
 
@@ -218,29 +224,119 @@ export function deriveAssumedSchemaSeed(
   // cascade logic.
   const excludedIds = new Set<string>();
 
-  // (1) MANAGED dependency: the candidate `depends` on a fact that is in the
-  //     managed view but is neither a seed candidate nor reference-only, i.e. an
-  //     object the declarative files create LATER. The seed replays into an empty
-  //     shadow, so that object does not exist yet and the statement fails (field
-  //     case: `schema "app" does not exist`). Two target classes stay allowed:
-  //       - a reference-only NON-candidate (extension member, ADP) — ambient in
-  //         the co-located shadow (or with no replay meaning), which is the
-  //         existing contract the plan's requirement guard already exempts via
-  //         `assumedSchemas`;
-  //       - anything a SHELL candidate inherited from a non-seeded subsidiary
-  //         (see `shellIds`) — the shell's own DDL does not reference it.
-  for (const e of view.edges) {
+  // (1) UNSEEDED dependency: the candidate `depends` on a fact that is neither a
+  //     seed candidate nor reference-only: managed (created LATER by the files)
+  //     or pruned by policy/capability/`managedBy` (never created). Walk the RAW
+  //     target edges, since the view drops every edge to a pruned fact. Allowed:
+  //     reference-only non-candidates (extension member, ADP: the contract the
+  //     plan's requirement guard exempts via `assumedSchemas`), a pruned
+  //     extension member whose extension the seed creates, a folded edge into
+  //     a pruned fact from an extension (`CREATE EXTENSION` replays no added
+  //     member; the install schema is checked below; a pruned required
+  //     extension still counts) or a publication (a pruned membership, or one
+  //     on a table it keeps managed, is never seeded), and a SHELL's inherited
+  //     membership edges.
+  // An edge a membership the view pruned folded onto its publication (its
+  // table or a column of it): the seed never replays that membership.
+  const prunedMemberships = new Set<string>();
+  for (const fct of targetFb.facts()) {
+    if (fct.id.kind !== "publicationRel" || view.get(fct.id) !== undefined) {
+      continue;
+    }
+    // Extract resolves a partition or inheritance child's columns to its
+    // ancestors' own columns (`colanc`), so cover every parent too.
+    const { publication } = fct.id;
+    const tables: unknown[] = [{ schema: fct.id.schema, name: fct.id.table }];
+    const seen = new Set<string>();
+    for (const table of tables) {
+      if (typeof table !== "object" || table === null) continue;
+      const { schema, name } = table as { schema: string; name: string };
+      const rel = encodeId({
+        kind: "publicationRel",
+        publication,
+        schema,
+        table: name,
+      });
+      if (seen.has(rel)) continue;
+      seen.add(rel);
+      if (view.getByEncoded(rel) === undefined) prunedMemberships.add(rel);
+      const payload = targetFb.get({ kind: "table", schema, name })?.payload;
+      const also = payload?.["inheritsAlso"];
+      tables.push(
+        payload?.["parentTable"],
+        ...(Array.isArray(also) ? also : []),
+      );
+    }
+  }
+  const fromPrunedMembership = (e: DependencyEdge): boolean => {
+    if (e.from.kind !== "publication" || !("schema" in e.to)) return false;
+    if (e.to.schema === null) return false;
+    const table =
+      "table" in e.to ? e.to.table : "name" in e.to ? e.to.name : "";
+    return prunedMemberships.has(
+      encodeId({
+        kind: "publicationRel",
+        publication: e.from.name,
+        schema: e.to.schema,
+        table,
+      }),
+    );
+  };
+  // The shadow has an extension's install schema when the seed creates it, it
+  // is reference-only, extract never sees it (`pg_catalog`), or it is `public`.
+  const installSchemaReplays = (ext: StableId): boolean => {
+    const schema = targetFb.get(ext)?.payload["schema"];
+    if (typeof schema !== "string" || schema === "public") return true;
+    const id: StableId = { kind: "schema", name: schema };
+    return (
+      candidateIds.has(encodeId(id)) ||
+      view.referenceOnly.has(encodeId(id)) ||
+      targetFb.get(id) === undefined
+    );
+  };
+  const addedMemberExts = new Set<string>();
+  for (const e of targetFb.edges) {
     if (e.kind !== "depends") continue;
     const from = encodeId(e.from);
     if (!candidateIds.has(from) || excludedIds.has(from)) continue;
     if (shellIds.has(from)) continue;
     const to = encodeId(e.to);
     if (candidateIds.has(to) || view.referenceOnly.has(to)) continue;
+    if (memberExts.get(to)?.some((x) => candidateIds.has(encodeId(x)))) {
+      continue;
+    }
+    if (
+      e.from.kind === "publication" &&
+      (view.get(e.to) === undefined || fromPrunedMembership(e))
+    ) {
+      continue;
+    }
+    if (
+      e.from.kind === "extension" &&
+      e.to.kind !== "extension" &&
+      !memberExts.has(to) &&
+      view.get(e.to) === undefined &&
+      (e.to.kind === "schema" || installSchemaReplays(e.from))
+    ) {
+      if (e.to.kind !== "schema") addedMemberExts.add(from);
+      continue;
+    }
     excludedIds.add(from);
   }
+  //     A candidate using such an extension may need that added member.
+  for (const e of targetFb.edges) {
+    if (
+      e.kind === "depends" &&
+      e.from.kind !== "extension" &&
+      candidateIds.has(encodeId(e.from)) &&
+      addedMemberExts.has(encodeId(e.to))
+    ) {
+      excludedIds.add(encodeId(e.from));
+    }
+  }
   //     An assumed extension's install schema is the same kind of dependency,
-  //     but extraction carries it only as the structured `schema` payload (no
-  //     extension -> schema edge), so the edge pass above cannot see it.
+  //     decided here from the payload: its edge exists only when a member
+  //     object folds onto the extension.
   for (const fct of candidateFacts) {
     if (fct.id.kind !== "extension") continue;
     const schema = fct.payload["schema"];
@@ -294,13 +390,24 @@ export function deriveAssumedSchemaSeed(
     let changed = true;
     while (changed) {
       changed = false;
-      for (const e of view.edges) {
+      for (const e of targetFb.edges) {
         if (e.kind !== "depends") continue;
         const from = encodeId(e.from);
+        if (!candidateIds.has(from) || excludedIds.has(from)) continue;
+        const to = encodeId(e.to);
+        // a member of an extension the seed omits is missing too (edges
+        // folded onto a publication or extension are not replayed)
+        const exts =
+          e.from.kind === "publication" || e.from.kind === "extension"
+            ? undefined
+            : memberExts.get(to);
         if (
-          candidateIds.has(from) &&
-          !excludedIds.has(from) &&
-          excludedIds.has(encodeId(e.to))
+          excludedIds.has(to) ||
+          (exts?.some((x) => excludedIds.has(encodeId(x))) &&
+            !exts.some((x) => {
+              const k = encodeId(x);
+              return candidateIds.has(k) && !excludedIds.has(k);
+            }))
         ) {
           excludedIds.add(from);
           changed = true;
@@ -342,7 +449,8 @@ export function deriveAssumedSchemaSeed(
     if (!finalIds.has(from) || shellIds.has(from)) continue;
     const to = encodeId(e.to);
     if (finalIds.has(to) || view.referenceOnly.has(to)) continue;
-    if (view.getByEncoded(to) === undefined) continue;
+    if (view.getByEncoded(to) === undefined || fromPrunedMembership(e))
+      continue;
     throw new Error(
       `deriveAssumedSchemaSeed: seed fact ${from} still depends on managed fact ` +
         `${to}, which the seed does not create; the exclusion closure is incomplete`,
