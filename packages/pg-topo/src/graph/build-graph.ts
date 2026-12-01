@@ -211,11 +211,23 @@ const producerIndicesForRequirement = (
   return indices;
 };
 
+// A statement that runs code at load: all of it ("statement"), or only the
+// routines and types it requires ("calls", as for ALTER TABLE and CREATE INDEX).
+export type LoadTimeCaller = "statement" | "calls";
+
+const calledKinds: ReadonlySet<string> = new Set([
+  "function",
+  "procedure",
+  "aggregate",
+  "type",
+  "domain",
+]);
+
 export const buildGraph = (
   nodes: StatementNode[],
   externalProviders?: ObjectRef[],
   runtimeRequireKeys: Set<string>[] = [],
-  populatedIndices: ReadonlySet<number> = new Set(),
+  loadTimeCallers: ReadonlyMap<number, LoadTimeCaller> = new Map(),
 ): GraphState => {
   const diagnostics: Diagnostic[] = [];
   const producersByKey = new Map<string, number[]>();
@@ -473,22 +485,38 @@ export const buildGraph = (
   // Only an edge inside a strongly connected component can close a cycle.
   // Postgres resolves a plpgsql body only when the routine runs, so such an
   // edge the body needs is added last, and only when it closes no cycle.
-  // A populated CREATE TABLE AS or materialized view runs its query, and the
-  // routines it calls, at CREATE: its component keeps every edge. All other
-  // edges go in as found, so input without a cycle gets the same graph.
+  // A statement that runs code at load needs every edge of the components it
+  // reaches, so those keep them. All other edges go in as found, so input
+  // without a cycle gets the same graph.
   const componentOf = cycleComponents(nodes.length, allEdges);
   const sameComponent = (fromIndex: number, toIndex: number): boolean =>
     componentOf.has(fromIndex) &&
     componentOf.get(fromIndex) === componentOf.get(toIndex);
-  const keptComponents = new Set(
-    [...populatedIndices]
-      .filter((index) =>
-        [...(allEdges.get(index) ?? [])].some((next) =>
-          sameComponent(index, next),
-        ),
-      )
-      .map((index) => componentOf.get(index)),
-  );
+  const keptComponents = new Set<number | undefined>();
+  if (componentOf.size > 0) {
+    const producersOf = new Map<number, number[]>();
+    const reached = new Set<number>();
+    for (const [producerIndex, consumerIndex, metadata] of links) {
+      const producers = producersOf.get(consumerIndex) ?? [];
+      producersOf.set(consumerIndex, producers);
+      producers.push(producerIndex);
+      const caller = loadTimeCallers.get(consumerIndex);
+      if (caller === "statement") {
+        reached.add(consumerIndex);
+      } else if (
+        caller === "calls" &&
+        calledKinds.has(metadata.objectRef?.kind ?? "")
+      ) {
+        reached.add(producerIndex);
+      }
+    }
+    for (const index of reached) {
+      keptComponents.add(componentOf.get(index));
+      for (const producerIndex of producersOf.get(index) ?? []) {
+        reached.add(producerIndex);
+      }
+    }
+  }
   const deferred: typeof links = [];
   for (const link of links) {
     const [producerIndex, consumerIndex, metadata, runtime] = link;

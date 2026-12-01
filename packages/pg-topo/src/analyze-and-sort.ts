@@ -4,7 +4,11 @@ import {
   statementClassAstNode,
 } from "./classify/classify-statement.ts";
 import { extractDependencies } from "./extract/extract-dependencies.ts";
-import { buildGraph, type EdgeMetadata } from "./graph/build-graph.ts";
+import {
+  buildGraph,
+  type EdgeMetadata,
+  type LoadTimeCaller,
+} from "./graph/build-graph.ts";
 import { compareStatementIndices, topoSort } from "./graph/topo-sort.ts";
 import { type ParsedStatement, parseSqlContent } from "./ingest/parse.ts";
 import { objectRefKey } from "./model/object-ref.ts";
@@ -115,6 +119,26 @@ const EMPTY_RESULT: AnalyzeResult = {
   },
 };
 
+// Adding a column, changing a column type, or adding a validated CHECK or an
+// EXCLUDE constraint evaluates expressions; setting a default does not.
+const alterTableRunsExpressions = (ast: unknown): boolean => {
+  const commands = asRecord(asRecord(ast)?.AlterTableStmt)?.cmds;
+  return (
+    Array.isArray(commands) &&
+    commands.some((commandNode) => {
+      const command = asRecord(asRecord(commandNode)?.AlterTableCmd);
+      const constraint = asRecord(asRecord(command?.def)?.Constraint);
+      return (
+        command?.subtype === "AT_AddColumn" ||
+        command?.subtype === "AT_AlterColumnType" ||
+        (constraint?.contype === "CONSTR_CHECK" &&
+          !constraint.skip_validation) ||
+        constraint?.contype === "CONSTR_EXCLUSION"
+      );
+    })
+  );
+};
+
 export const analyzeAndSort = async (
   sql: string[],
   options?: AnalyzeOptions,
@@ -142,12 +166,24 @@ export const analyzeAndSort = async (
 
   const statementNodes: StatementNode[] = [];
   const runtimeRequireKeys: Set<string>[] = [];
-  const populatedIndices = new Set<number>();
+  const loadTimeCallers = new Map<number, LoadTimeCaller>();
   for (const parsedStatement of parsedStatements) {
     const statementClass = classifyStatement(parsedStatement.ast);
     const createAs = asRecord(asRecord(parsedStatement.ast)?.CreateTableAsStmt);
-    if (createAs && !asRecord(createAs.into)?.skipData) {
-      populatedIndices.add(statementNodes.length);
+    if (
+      createAs
+        ? !asRecord(createAs.into)?.skipData
+        : statementClass === "SELECT" ||
+          statementClass === "UPDATE" ||
+          statementClass === "DO"
+    ) {
+      loadTimeCallers.set(statementNodes.length, "statement");
+    } else if (
+      statementClass === "CREATE_INDEX" ||
+      (statementClass === "ALTER_TABLE" &&
+        alterTableRunsExpressions(parsedStatement.ast))
+    ) {
+      loadTimeCallers.set(statementNodes.length, "calls");
     }
     if (statementClass === "UNKNOWN") {
       diagnostics.push({
@@ -186,7 +222,7 @@ export const analyzeAndSort = async (
     statementNodes,
     options?.externalProviders,
     runtimeRequireKeys,
-    populatedIndices,
+    loadTimeCallers,
   );
   diagnostics.push(...graphState.diagnostics);
 

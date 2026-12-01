@@ -2441,10 +2441,13 @@ pre-existing issues on main:
   one that cannot move comes after them on the same family of objects (tables
   and sequences, routines, or types and domains; any other kind counts as every
   family). pg-topo drops a dependency inferred only from an executable PL/pgSQL
-  body expression when it would close a cycle, unless both statements are in a
-  cyclic strongly connected component that includes a populated `CREATE TABLE
-  AS` or materialized view; it keeps the dependencies it already selected in
-  such a component and reports its cycle. For example, plpgsql `app.is_even` /
+  body expression when it would close a cycle, unless a statement that runs
+  code at load depends on that cyclic component (a populated `CREATE TABLE AS`
+  or materialized view, a `SELECT`, `UPDATE` or `DO`, or a routine or type a
+  `CREATE INDEX` requires, or an `ALTER TABLE` requires when it adds a column,
+  changes a column type or adds a validated CHECK or an EXCLUDE constraint);
+  such a component keeps the dependencies it already selected and reports its
+  cycle. For example, plpgsql `app.is_even` /
   `app.is_odd` calling each other, or a column default or CHECK calling a
   plpgsql function that reads the table, now sort with no cycle, and `revoke
   execute on all functions in schema app from public;` or `grant select on all
@@ -2462,6 +2465,17 @@ pre-existing issues on main:
   manifest order and uses pg-topo's statement order only for load hints and
   diagnostics. Coly's own example (`app.u` and `app.v` referencing each other
   inline) cannot be created in any order.
+- **Deferred from #687 review (Coly010).** A dropped PL/pgSQL body dependency
+  leaves no trace in `graph.edges` or the diagnostics; `schema lint` prints
+  every non-cycle pg-topo diagnostic as a warning, so reporting one needs an
+  info severity first. A component a load-time statement reaches keeps all its
+  edges, which also reports a cycle when that statement only reads a table whose
+  default calls a recursive routine, or is an `ALTER TABLE` that sets such a
+  default beside a subcommand that runs; ordering just the statement after the
+  dropped dependency's producer would avoid that. The guard misses partition
+  bound expressions (`PARTITION OF … FOR VALUES`, `ATTACH PARTITION`), which
+  pg-topo does not extract, and annotated statements it does not classify, such
+  as `INSERT` or `CALL`.
 - **Deferred — shared schema-name handling.** A quoted `"Public"` counts as
   the built-in `public`, `pg_catalog` / `information_schema` warn as missing,
   `create schema authorization app` does not provide `schema:app`, external

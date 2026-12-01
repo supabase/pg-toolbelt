@@ -412,19 +412,16 @@ export const topoSort = (
         return "";
     }
   };
-  const firstMovable = new Map<string, number>();
+  const movableFrom = new Map<string, number>();
   orderedIndices.forEach((index, position) => {
     if (isGrantOrRevoke(index) && !canMove(index)) {
-      firstMovable.set(family(index), position + 1);
+      movableFrom.set(family(index), position + 1);
     }
   });
   const pinnedUntil = (index: number): number =>
     family(index) === ""
-      ? Math.max(0, ...firstMovable.values())
-      : Math.max(
-          firstMovable.get(family(index)) ?? 0,
-          firstMovable.get("") ?? 0,
-        );
+      ? Math.max(0, ...movableFrom.values())
+      : Math.max(movableFrom.get(family(index)) ?? 0, movableFrom.get("") ?? 0);
   const moves = (index: number, position: number): boolean =>
     canMove(index) && position >= pinnedUntil(index);
   return {
