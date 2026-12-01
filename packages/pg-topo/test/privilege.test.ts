@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { analyzeAndSort } from "../src/analyze-and-sort";
+import { validateWithPostgres } from "./support/postgres/postgres-validator";
 
 describe("StatementNode.privilege", () => {
   test("hosted dump REVOKE ALL then GRANT SELECT on public for postgres → anon", async () => {
@@ -467,7 +468,7 @@ describe("plpgsql body references", () => {
         "create schema app;",
         "create function app.next_code() returns int language plpgsql as $$ begin return (select count(*) + 1 from app.codes); end $$;",
         "create table app.codes(code int default app.next_code());",
-        "grant select on all tables in schema app to anon;",
+        "grant select on all tables in schema app to public;",
       ],
       order: [0, 1, 2, 3],
     },
@@ -477,7 +478,7 @@ describe("plpgsql body references", () => {
         "create schema app;",
         "create table app.items(id int check (app.ok(id)));",
         "create function app.ok(i int) returns bool language plpgsql as $$ begin return not exists (select 1 from app.items where id = i); end $$;",
-        "grant select on all tables in schema app to anon;",
+        "grant select on all tables in schema app to public;",
       ],
       order: [0, 2, 1, 3],
     },
@@ -512,6 +513,7 @@ describe("plpgsql body references", () => {
       ],
       order: [0, 2, 1],
       diagnostics: ["CYCLE_DETECTED"],
+      loads: false,
     },
     {
       name: "a populated materialized view keeps the cycle through what it runs",
@@ -538,16 +540,90 @@ describe("plpgsql body references", () => {
       order: [0, 1, 2, 5, 6, 4, 3],
       diagnostics: ["CYCLE_DETECTED"],
     },
+    {
+      name: "a populated CREATE TABLE AS keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "create function app.f(n int) returns bigint language plpgsql as $$ begin if n = 0 then return 0; end if; return (select count(*) from app.v); end $$;",
+        "create view app.v as select app.f(0) as x;",
+        "create table app.snap as select app.f(1) as c;",
+      ],
+      order: [0, 1, 2, 3],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "a populated CREATE TABLE AS keeps a plpgsql cycle written f, g",
+      sql: [
+        "create schema app;",
+        "create function app.f(n int) returns int language plpgsql as $$ begin if n = 0 then return 0; end if; return app.g(n - 1); end $$;",
+        "create function app.g(n int) returns int language plpgsql as $$ begin if n = 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create table app.snap as select app.f(3) as c;",
+      ],
+      order: [0, 1, 2, 3],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "a populated CREATE TABLE AS keeps a plpgsql cycle written g, f",
+      sql: [
+        "create schema app;",
+        "create function app.g(n int) returns int language plpgsql as $$ begin if n = 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create function app.f(n int) returns int language plpgsql as $$ begin if n = 0 then return 0; end if; return app.g(n - 1); end $$;",
+        "create table app.snap as select app.f(3) as c;",
+      ],
+      order: [0, 1, 2, 3],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "an ALTER TABLE default keeps the cycle of a plpgsql function it runs",
+      sql: [
+        "create schema app;",
+        "create function app.f(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 0; end if; return app.g(n - 1); end $$;",
+        "create function app.g(n int) returns int language plpgsql immutable as $$ begin if n <= 0 then return 1; end if; return app.f(n - 1); end $$;",
+        "create table app.t(c int);",
+        "alter table app.t add column d int default app.f(3);",
+      ],
+      order: [0, 3, 1, 2, 4],
+      diagnostics: ["CYCLE_DETECTED"],
+    },
+    {
+      name: "an ALTER TABLE foreign key does not keep the cycle of a column default",
+      sql: [
+        "create schema app;",
+        "create function app.next_code() returns int language plpgsql as $$ begin return (select count(*) + 1 from app.codes); end $$;",
+        "create table app.codes(code int primary key default app.next_code());",
+        "create table app.refs(code int);",
+        "alter table app.refs add constraint refs_code_fkey foreign key (code) references app.codes(code);",
+      ],
+      order: [0, 3, 1, 2, 4],
+    },
+    {
+      name: "an ALTER TABLE that adds a primary key and sets a default does not keep the cycle of a column default",
+      sql: [
+        "create schema app;",
+        "create function app.next_code() returns int language plpgsql as $$ begin return (select count(*) + 1 from app.codes); end $$;",
+        "create table app.codes(code int default app.next_code(), other int);",
+        "alter table app.codes add primary key (code), alter column other set default app.next_code();",
+      ],
+      order: [0, 1, 2, 3],
+    },
   ];
 
-  for (const { name, sql, order, diagnostics = [] } of cases) {
-    test(name, async () => {
-      const result = await analyzeAndSort(sql);
-      expect({
-        ordered: result.ordered.map((node) => node.sql),
-        diagnostics: result.diagnostics.map(({ code }) => code),
-      }).toEqual({ ordered: order.map((index) => sql[index]), diagnostics });
-    });
+  for (const { name, sql, order, diagnostics = [], loads = true } of cases) {
+    test(
+      name,
+      async () => {
+        const result = await analyzeAndSort(sql);
+        expect({
+          ordered: result.ordered.map((node) => node.sql),
+          diagnostics: result.diagnostics.map(({ code }) => code),
+        }).toEqual({ ordered: order.map((index) => sql[index]), diagnostics });
+        if (loads) {
+          const replay = await validateWithPostgres(result.ordered);
+          expect(replay.diagnostics).toEqual([]);
+        }
+      },
+      120000,
+    );
   }
 
   test("input without a cycle keeps the reason the last requirement gives an edge", async () => {
