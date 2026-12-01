@@ -4,6 +4,7 @@ import {
   createObjectRefFromAst,
   DEFAULT_SCHEMA,
   dedupeObjectRefs,
+  objectRefKey,
   splitQualifiedName,
 } from "../model/object-ref.ts";
 import type {
@@ -36,6 +37,8 @@ import {
 type ExtractDependenciesResult = {
   provides: ObjectRef[];
   requires: ObjectRef[];
+  /** Refs that Postgres resolves only at run time (plpgsql bodies). */
+  runtimeRequires?: ObjectRef[];
   privilege?: PrivilegeTarget;
 };
 
@@ -427,9 +430,10 @@ const extractCreateFunctionDependencies = (
     requires.push(returnDependency);
   }
 
-  addRoutineBodyDependencies(statementNode, requires);
+  const runtimeRequires: ObjectRef[] = [];
+  addRoutineBodyDependencies(statementNode, requires, runtimeRequires);
 
-  return { provides, requires };
+  return { provides, requires, runtimeRequires };
 };
 
 const extractViewDependencies = (
@@ -1518,16 +1522,36 @@ export const extractDependencies = (
   annotations: AnnotationHints,
 ): ExtractDependenciesResult => {
   const extracted = extractDependencyRefs(statementClass, ast);
+  const requires = dedupeObjectRefs([
+    ...filterSupersededRequires(
+      [...extracted.requires, ...(extracted.runtimeRequires ?? [])],
+      annotations.requires,
+    ),
+    ...annotations.requires,
+    ...annotations.dependsOn,
+  ]);
+  // A runtime ref stays a hard requirement when anything else requires it too.
+  const hardKeys = new Set(
+    [
+      ...extracted.requires,
+      ...annotations.requires,
+      ...annotations.dependsOn,
+    ].map(objectRefKey),
+  );
+  const runtimeKeys = new Set(
+    (extracted.runtimeRequires ?? []).map(objectRefKey),
+  );
+  const runtimeRequires = requires.filter(
+    (ref) =>
+      runtimeKeys.has(objectRefKey(ref)) && !hardKeys.has(objectRefKey(ref)),
+  );
   return {
     provides: dedupeObjectRefs([
       ...extracted.provides,
       ...annotations.provides,
     ]),
-    requires: dedupeObjectRefs([
-      ...filterSupersededRequires(extracted.requires, annotations.requires),
-      ...annotations.requires,
-      ...annotations.dependsOn,
-    ]),
+    requires,
+    ...(runtimeRequires.length === 0 ? {} : { runtimeRequires }),
     ...(extracted.privilege === undefined
       ? {}
       : { privilege: extracted.privilege }),
