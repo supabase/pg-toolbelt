@@ -73,7 +73,7 @@ const TYPE_ALIASES: Record<string, string> = {
   smallserial: "int2",
 };
 
-export const canonicalTypeName = (name: string): string =>
+const canonicalTypeName = (name: string): string =>
   TYPE_ALIASES[name] ?? name;
 
 const POLYMORPHIC = new Set([
@@ -115,7 +115,7 @@ const stripTypmod = (value: string): string => {
 };
 
 /** Parse one SQL type spelling (`numeric(10,2)`, `public."My Type"[]`). */
-export const parseTypeText = (text: string): TypeKey | null => {
+const parseTypeText = (text: string): TypeKey | null => {
   let value = text.trim().replace(/^variadic\s+/iu, "");
   if (value.length === 0 || value.toLowerCase() === "unknown") {
     return null;

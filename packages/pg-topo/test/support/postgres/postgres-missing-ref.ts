@@ -1,11 +1,13 @@
-import {
-  isKindCompatible,
-  signaturesCompatible,
-} from "../../../src/model/object-compat";
+import { isKindCompatible } from "../../../src/model/object-compat";
 import {
   normalizeSignature,
   splitQualifiedName,
 } from "../../../src/model/object-ref";
+import {
+  paramsFromSignature,
+  parseSignatureTypes,
+  typeKeysMatch,
+} from "../../../src/model/ref-meta";
 import type { ObjectRef, StatementNode } from "../../../src/model/types";
 import type { DatabaseLikeError } from "./postgres-types";
 
@@ -215,6 +217,32 @@ export const inferMissingObjectRef = (
   return null;
 };
 
+// A call names a prefix of the parameters (the rest may have defaults); a
+// named-argument call cannot be matched by position.
+const signatureCompatible = (
+  requiredSignature: string | undefined,
+  providedSignature: string | undefined,
+): boolean => {
+  if (!requiredSignature || requiredSignature.includes("=>")) {
+    return true;
+  }
+  const required = parseSignatureTypes(requiredSignature);
+  const params = paramsFromSignature(providedSignature);
+  if (!required || !params || required.types.length > params.maxArgs) {
+    return false;
+  }
+  const last = params.types.length - 1;
+  return required.types.every((type, position) => {
+    const declared = params.types[Math.min(position, last)] ?? null;
+    return (
+      typeKeysMatch(type, declared) ||
+      (params.variadic &&
+        position >= last &&
+        typeKeysMatch(type, declared && { ...declared, array: false }))
+    );
+  });
+};
+
 export const findProducerCandidates = (
   missingRef: ObjectRef,
   nodes: StatementNode[],
@@ -239,14 +267,7 @@ export const findProducerCandidates = (
       if (missingRef.schema && providedRef.schema !== missingRef.schema) {
         return false;
       }
-      if (
-        !signaturesCompatible(missingRef.signature, providedRef.signature, {
-          allowNamedArgumentsInRequirement: true,
-        })
-      ) {
-        return false;
-      }
-      return true;
+      return signatureCompatible(missingRef.signature, providedRef.signature);
     });
     if (hasCompatibleProvide) {
       candidates.push(producerIndex);

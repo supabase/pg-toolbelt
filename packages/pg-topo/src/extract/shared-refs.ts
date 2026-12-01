@@ -282,16 +282,6 @@ export const addForeignConstraintDependencies = (
   }
 };
 
-export const addSchemaDependencyIfNeeded = (
-  schemaName: unknown,
-  requires: ObjectRef[],
-): void => {
-  if (typeof schemaName !== "string") {
-    return;
-  }
-  requires.push(createObjectRefFromAst("schema", schemaName));
-};
-
 export const roleNameFromRoleSpec = (roleSpecNode: unknown): string | null => {
   const roleSpec = asRecord(roleSpecNode);
   if (!roleSpec) {
