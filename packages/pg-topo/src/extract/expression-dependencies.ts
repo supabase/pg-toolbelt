@@ -28,32 +28,6 @@ type ExpressionDependencyOptions = {
   qualifiedOnly: boolean;
   /** Harvesting a routine body: unqualified names bind only locally. */
   inBody: boolean;
-  /** CTE names anywhere in the body: an unqualified match is not a table. */
-  cteNames?: Set<string>;
-};
-
-const collectCteNames = (
-  node: unknown,
-  names = new Set<string>(),
-): Set<string> => {
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      collectCteNames(item, names);
-    }
-    return names;
-  }
-  const record = asRecord(node);
-  if (!record) {
-    return names;
-  }
-  const cte = asRecord(record.CommonTableExpr);
-  if (typeof cte?.ctename === "string") {
-    names.add(cte.ctename);
-  }
-  for (const value of Object.values(record)) {
-    collectCteNames(value, names);
-  }
-  return names;
 };
 
 const signaturePartFromTypeRef = (typeRef: ObjectRef): string =>
@@ -411,9 +385,7 @@ const harvestReference = (
         const scope = scopeOf(visit, options);
         if (
           scope.qualifiedOnly ||
-          (typeof node.relname === "string" &&
-            (scope.cteNames.has(node.relname) ||
-              options.cteNames?.has(node.relname)))
+          (typeof node.relname === "string" && scope.cteNames.has(node.relname))
         ) {
           return;
         }
@@ -567,12 +539,10 @@ export const addExpressionDependencies = (
 const addBodyExpressionDependencies = (
   expressionNode: unknown,
   requires: ObjectRef[],
-  cteNames: Set<string>,
 ): void => {
   addExpressionDependenciesWithOptions(expressionNode, requires, {
     qualifiedOnly: false,
     inBody: true,
-    cteNames,
   });
 };
 
@@ -651,11 +621,10 @@ const pickPlpgsqlDelimiter = (bodyBlock: string): string => {
 const addHydratedPlpgsqlDependencies = (
   hydratedNode: unknown,
   requires: ObjectRef[],
-  cteNames: Set<string>,
 ): void => {
   if (Array.isArray(hydratedNode)) {
     for (const item of hydratedNode) {
-      addHydratedPlpgsqlDependencies(item, requires, cteNames);
+      addHydratedPlpgsqlDependencies(item, requires);
     }
     return;
   }
@@ -675,13 +644,13 @@ const addHydratedPlpgsqlDependencies = (
       record.valueExpr,
     ]) {
       if (sqlAst) {
-        addBodyExpressionDependencies(sqlAst, requires, cteNames);
+        addBodyExpressionDependencies(sqlAst, requires);
       }
     }
     return;
   }
   for (const child of Object.values(record)) {
-    addHydratedPlpgsqlDependencies(child, requires, cteNames);
+    addHydratedPlpgsqlDependencies(child, requires);
   }
 };
 
@@ -696,11 +665,7 @@ const addSqlRoutineBodyDependencies = (
   for (const parsedStatement of statements) {
     const statementAst = asRecord(parsedStatement)?.stmt;
     if (statementAst) {
-      addBodyExpressionDependencies(
-        statementAst,
-        requires,
-        collectCteNames(statementAst),
-      );
+      addBodyExpressionDependencies(statementAst, requires);
     }
   }
 };
@@ -733,11 +698,7 @@ const addPlpgsqlRoutineBodyDependencies = (
     asRecord(parsedFunction)?.plpgsql,
   )?.hydrated;
   if (hydratedPlpgsqlAst) {
-    addHydratedPlpgsqlDependencies(
-      hydratedPlpgsqlAst,
-      requires,
-      collectCteNames(hydratedPlpgsqlAst),
-    );
+    addHydratedPlpgsqlDependencies(hydratedPlpgsqlAst, requires);
   }
 };
 
