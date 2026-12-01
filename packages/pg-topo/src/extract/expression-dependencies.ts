@@ -355,7 +355,12 @@ const sequenceFromNextvalCall = (
   // splitQualifiedName already applied identifier folding; folding again
   // would lowercase a quoted name.
   const { schema, name } = splitQualifiedName(constValue, "raw");
-  return createObjectRefFromAst("sequence", name, schema ?? DEFAULT_SCHEMA);
+  const sequenceRef = createObjectRefFromAst(
+    "sequence",
+    name,
+    schema ?? DEFAULT_SCHEMA,
+  );
+  return schema ? sequenceRef : withMeta(sequenceRef, { unqualified: true });
 };
 
 const harvestReference = (
@@ -430,7 +435,7 @@ const harvestReference = (
           ),
         );
       }
-      if (!scopeOf(visit, options).inBody && nameParts.at(-1) === "nextval") {
+      if (nameParts.at(-1) === "nextval") {
         const sequenceRef = sequenceFromNextvalCall(node);
         if (sequenceRef) {
           requires.push(sequenceRef);
@@ -607,16 +612,23 @@ const pickPlpgsqlDelimiter = (bodyBlock: string): string => {
 const addHydratedPlpgsqlDependencies = (
   hydratedNode: unknown,
   requires: ObjectRef[],
+  statements: unknown[],
 ): void => {
   if (Array.isArray(hydratedNode)) {
     for (const item of hydratedNode) {
-      addHydratedPlpgsqlDependencies(item, requires);
+      addHydratedPlpgsqlDependencies(item, requires, statements);
     }
     return;
   }
   const record = asRecord(hydratedNode);
   if (!record) {
     return;
+  }
+  if (record.kind === "sql-stmt") {
+    const stmts = asRecord(record.parseResult)?.stmts;
+    for (const parsedStatement of Array.isArray(stmts) ? stmts : []) {
+      statements.push(asRecord(parsedStatement)?.stmt);
+    }
   }
   if (
     record.kind === "sql-stmt" ||
@@ -636,7 +648,7 @@ const addHydratedPlpgsqlDependencies = (
     return;
   }
   for (const child of Object.values(record)) {
-    addHydratedPlpgsqlDependencies(child, requires);
+    addHydratedPlpgsqlDependencies(child, requires, statements);
   }
 };
 
@@ -656,10 +668,15 @@ const addSqlRoutineBodyDependencies = (
   }
 };
 
-const addPlpgsqlRoutineBodyDependencies = (
+/**
+ * Harvest a plpgsql body (routine or DO) under the body binding rule and
+ * return the SQL statements it embeds.
+ */
+export const addPlpgsqlBodyDependencies = (
   bodyBlock: string,
   requires: ObjectRef[],
-): void => {
+): unknown[] => {
+  const statements: unknown[] = [];
   const delimiter = pickPlpgsqlDelimiter(bodyBlock);
   const syntheticFunctionSql = [
     "create function pg_temp.__pg_declare_probe__() returns void",
@@ -684,8 +701,9 @@ const addPlpgsqlRoutineBodyDependencies = (
     asRecord(parsedFunction)?.plpgsql,
   )?.hydrated;
   if (hydratedPlpgsqlAst) {
-    addHydratedPlpgsqlDependencies(hydratedPlpgsqlAst, requires);
+    addHydratedPlpgsqlDependencies(hydratedPlpgsqlAst, requires, statements);
   }
+  return statements.filter(Boolean);
 };
 
 export const addRoutineBodyDependencies = (
@@ -703,7 +721,7 @@ export const addRoutineBodyDependencies = (
       if (languageName === "sql") {
         addSqlRoutineBodyDependencies(bodyBlock, requires);
       } else {
-        addPlpgsqlRoutineBodyDependencies(bodyBlock, requires);
+        addPlpgsqlBodyDependencies(bodyBlock, requires);
       }
     } catch {
       // Keep extraction resilient for bodies that are not parseable as SQL snippets.

@@ -3,11 +3,9 @@ import {
   type StatementClass,
 } from "../classify/classify-statement.ts";
 import {
-  createObjectRef,
   createObjectRefFromAst,
   DEFAULT_SCHEMA,
   dedupeObjectRefs,
-  splitQualifiedName,
 } from "../model/object-ref.ts";
 import { metaOf, type Params, withMeta } from "../model/ref-meta.ts";
 import type {
@@ -19,6 +17,7 @@ import { asRecord } from "../utils/ast.ts";
 import { walkAst } from "./ast-walk.ts";
 import {
   addExpressionDependencies,
+  addPlpgsqlBodyDependencies,
   addRoutineBodyDependencies,
 } from "./expression-dependencies.ts";
 import {
@@ -1030,48 +1029,42 @@ const extractAlterDefaultPrivilegesDependencies = (
   };
 };
 
+// A DO body runs once, here: the statements it embeds provide what they
+// create, and its references follow the routine-body binding rule.
 const extractDoDependencies = (
   statementNode: Record<string, unknown>,
 ): ExtractDependenciesResult => {
   const provides: ObjectRef[] = [];
   const requires: ObjectRef[] = [];
-
-  const args = Array.isArray(statementNode.args) ? statementNode.args : [];
   let body = "";
+  let language = "plpgsql";
+  const args = Array.isArray(statementNode.args) ? statementNode.args : [];
   for (const argNode of args) {
     const defElem = asRecord(asRecord(argNode)?.DefElem);
-    if (defElem?.defname !== "as") {
-      continue;
-    }
-    const text = extractStringValue(defElem.arg);
-    if (text) {
+    const text = extractStringValue(defElem?.arg);
+    if (defElem?.defname === "as" && text) {
       body = text;
-      break;
+    } else if (defElem?.defname === "language" && text) {
+      language = text.toLowerCase();
     }
   }
-
-  if (body.length === 0) {
+  if (body.length === 0 || language !== "plpgsql") {
     return { provides, requires };
   }
-
-  const createTypeRegex = /create\s+type\s+([a-zA-Z0-9_."-]+)\s+as\s+enum/giu;
-  for (const match of body.matchAll(createTypeRegex)) {
-    const qualifiedName = match[1];
-    if (!qualifiedName) {
-      continue;
+  try {
+    for (const statement of addPlpgsqlBodyDependencies(body, requires)) {
+      provides.push(
+        ...extractDependencyRefs(classifyStatement(statement), statement)
+          .provides,
+      );
     }
-    const { schema, name } = splitQualifiedName(qualifiedName, "raw");
-    if (!name) {
-      continue;
-    }
-
-    provides.push(createObjectRef("type", name, schema));
-    if (schema) {
-      requires.push(createObjectRef("schema", schema));
-    }
+  } catch {
+    // An unparseable body contributes nothing.
   }
-
-  return { provides, requires };
+  return {
+    provides,
+    requires: requires.filter((required) => !isOwnName(required, provides)),
+  };
 };
 
 // CREATE SCHEMA elements are created in, and resolve names against, the new
