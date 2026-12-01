@@ -405,13 +405,14 @@ export const tableRules: Record<string, KindRules> = {
             sql: `${target} TYPE ${str(to)}${usingCast}`,
             ...(isForeign || sourceVirtual ? {} : { rewriteRisk: true }),
           };
-          // A foreign or VIRTUAL column stores no value, so its retype loses
-          // none. One missing from the source view fails closed.
+          // A VIRTUAL column stores no value, so its retype loses none. A
+          // foreign one is still checked: a local table can inherit it and the
+          // retype recurses into its rows. One missing from the source view
+          // fails closed.
           if (
-            !isForeign &&
-            (sourceFact === undefined ||
-              (!sourceVirtual &&
-                !isLosslessRetype(sourceFact.payload, fact.payload)))
+            sourceFact === undefined ||
+            (!sourceVirtual &&
+              !isLosslessRetype(sourceFact.payload, fact.payload))
           )
             typeSpec.dataLoss = "destructive";
           if (consumes.length > 0) typeSpec.consumes = consumes;

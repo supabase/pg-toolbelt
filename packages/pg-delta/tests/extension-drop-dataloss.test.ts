@@ -88,6 +88,8 @@ describe("DROP EXTENSION data-loss (member closure, live extract)", () => {
       );
 
       expect(thePlan.actions.some((a) => /SET SCHEMA/.test(a.sql))).toBe(true);
+      const retypes = thePlan.actions.filter((a) => / TYPE /.test(a.sql));
+      expect(retypes.map((a) => a.dataLoss)).toEqual(["none", "none"]);
       expect(thePlan.safetyReport.destructiveActions).toBe(0);
     } finally {
       await source.drop();

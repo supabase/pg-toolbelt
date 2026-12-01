@@ -258,4 +258,40 @@ describe("column type change data loss", () => {
       "destructive",
     );
   });
+
+  // A local table can inherit a foreign table's column, and the retype
+  // recurses into its rows.
+  test.each([
+    ["narrowing", numeric(10, 0), "destructive"],
+    ["widening", numeric(12, 2), undefined],
+  ] as const)("a foreign table column %s", (_, toMod, expected) => {
+    const rule = tableRules["column"]!.attributes["type"];
+    if (typeof rule !== "object") throw new Error("type must be an alter rule");
+    const foreign: StableId = {
+      kind: "foreignTable",
+      schema: "app",
+      name: "t",
+    };
+    const at = (typmod: number) => {
+      const fact: Fact = {
+        ...colFact("numeric"),
+        parent: foreign,
+        payload: {
+          ...colFact("numeric").payload,
+          _typeName: "numeric",
+          _typmod: typmod,
+        },
+      };
+      const table: Fact = { id: foreign, parent: schemaId, payload: {} };
+      return { fact, view: buildFactBase([schemaFact, table, fact], []) };
+    };
+    const source = at(numeric(10, 2));
+    const desired = at(toMod);
+    const specs = [
+      rule.alter(desired.fact, "a", "b", desired.view, source.view),
+    ].flat();
+    const spec = specs.find((s) => s.sql.includes(" TYPE "));
+    expect(spec).toBeDefined();
+    expect(spec?.dataLoss).toBe(expected);
+  });
 });
