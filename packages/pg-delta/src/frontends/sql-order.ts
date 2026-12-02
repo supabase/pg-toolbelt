@@ -28,7 +28,13 @@
  * - **deterministic** output for the same input.
  */
 import type { AnalyzeOptions, ObjectRef, StatementId } from "@supabase/pg-topo";
-import type { SqlFile } from "./load-sql-files.ts";
+import {
+  findDefaultPrivilegeStatements,
+  findSessionSettingStatements,
+  findTransactionControl,
+  joinStatements,
+  type SqlFile,
+} from "./load-sql-files.ts";
 import {
   compactSqlExcerpt,
   type LoadAssistFailure,
@@ -522,4 +528,62 @@ export function splitAndReorderFile(
     name: `${file.name}#${stmt.provenance.statementIndex}`,
     sql: stmt.sql,
   }));
+}
+
+export interface DeferredPrivileges {
+  files: SqlFile[];
+  deferred: SqlFile[];
+}
+
+const PRIVILEGE_CLASSES: ReadonlySet<string> = new Set(["GRANT", "REVOKE"]);
+
+/**
+ * Lift object-privilege statements out of `files` into single-statement units in
+ * pg-topo's global order, so a load can apply them after everything else.
+ */
+export function deferPrivilegeStatements(
+  files: SqlFile[],
+  analyzed: ShadowOrderResult,
+): DeferredPrivileges {
+  const removed = new Set<OrderedSqlFile>();
+  const kept: SqlFile[] = [];
+  for (const file of files) {
+    const units = analyzed.files
+      .filter((unit) => unit.provenance.filePath === file.name)
+      .sort(
+        (a, b) => a.provenance.statementIndex - b.provenance.statementIndex,
+      );
+    const privileges = units.filter(
+      (unit) =>
+        unit.statementClass !== undefined &&
+        PRIVILEGE_CLASSES.has(unit.statementClass),
+    );
+    const stmts = splitSqlStatements(file.sql);
+    if (
+      privileges.length === 0 ||
+      units.length !== stmts.length ||
+      units.some(
+        (unit, i) =>
+          normalizeSql(unit.sql) !== normalizeSql(stmts[i] as string),
+      ) ||
+      findSessionSettingStatements(file.sql).length > 0 ||
+      findDefaultPrivilegeStatements(file.sql).length > 0 ||
+      findTransactionControl(file.sql).length > 0
+    ) {
+      kept.push(file);
+      continue;
+    }
+    for (const unit of privileges) removed.add(unit);
+    const rest = stmts.filter((_, i) => !privileges.includes(units[i]!));
+    if (rest.length > 0) {
+      kept.push({ name: file.name, sql: joinStatements(rest) });
+    }
+  }
+  const deferred = analyzed.files
+    .filter((unit) => removed.has(unit))
+    .map((unit) => ({
+      name: `${unit.provenance.filePath}#${unit.provenance.statementIndex}`,
+      sql: unit.sql,
+    }));
+  return { files: kept, deferred };
 }

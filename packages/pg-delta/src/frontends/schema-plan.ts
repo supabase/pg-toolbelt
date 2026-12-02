@@ -55,6 +55,7 @@ import {
   classesByFileFromAnalyzed,
   preorderFilesByKind,
   ReorderUnavailableError,
+  deferPrivilegeStatements,
   skippedEdgeWarnings,
   splitAndReorderFile,
   type OrderedSqlFile,
@@ -607,7 +608,7 @@ export async function planSchemaFiles(
   let analyzed: Awaited<ReturnType<typeof analyzeForShadow>> | null = null;
   if (reorderOnFailure) {
     try {
-      analyzed = await analyzeForShadow(files);
+      analyzed = await analyzeForShadow(loadInput);
     } catch (err) {
       if (!(err instanceof ReorderUnavailableError)) throw err;
       options.onWarning?.(
@@ -631,6 +632,15 @@ export async function planSchemaFiles(
     }
   }
 
+  let loadFiles = loadInput;
+  let deferredFiles: SqlFile[] = [];
+  if (analyzed !== null) {
+    ({ files: loadFiles, deferred: deferredFiles } = deferPrivilegeStatements(
+      loadInput,
+      analyzed,
+    ));
+  }
+
   const adpFiles = files.filter(
     (f) => findDefaultPrivilegeStatements(f.sql).length > 0,
   );
@@ -652,7 +662,8 @@ export async function planSchemaFiles(
   targetExtract.catch(() => {});
   let loadResult;
   try {
-    loadResult = await loadSqlFiles(loadInput, shadowPool, {
+    loadResult = await loadSqlFiles(loadFiles, shadowPool, {
+      ...(deferredFiles.length > 0 ? { deferredFiles } : {}),
       extract: (p, o) => ctx.extract(p, { ...o, redactSecrets }),
       ...(seededSchemas.length > 0 ? { seededSchemas, seededRoutines } : {}),
       // assumed (platform) schemas are not the user's to manage — never probed

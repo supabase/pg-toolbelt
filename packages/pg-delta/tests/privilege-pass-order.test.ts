@@ -20,7 +20,6 @@ async function planFor(files: { name: string; sql: string }[], role: string) {
     }
     const planned = await planSchemaFiles(target.pool, shadow.pool, files, {
       profile: rawProfile,
-      manifest: undefined,
     });
     return planned.plan.actions.map((a) => a.sql);
   } finally {
@@ -48,9 +47,9 @@ describe("planSchemaFiles — privilege pass order", () => {
     );
 
     expect(sql.filter((s) => /GRANT EXECUTE ON FUNCTION/i.test(s))).toEqual([]);
-    expect(sql.some((s) => /CREATE FUNCTION public\.secret/i.test(s))).toBe(
-      true,
-    );
+    expect(
+      sql.some((s) => /CREATE OR REPLACE FUNCTION public\.secret/i.test(s)),
+    ).toBe(true);
   }, 60_000);
 
   test("file names that already order the revoke last still plan no grant", async () => {

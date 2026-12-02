@@ -167,7 +167,7 @@ async function applyFile(client: PoolClient, sql: string): Promise<void> {
   }
 }
 
-function joinStatements(stmts: string[]): string {
+export function joinStatements(stmts: string[]): string {
   return stmts
     .map((s) => {
       const t = s.trim();
@@ -929,6 +929,8 @@ export interface LoadSqlFilesOptions {
    *  statements (`SET search_path`, `SET ROLE`, `SET LOCAL`, …) stay
    *  file-atomic so those settings cannot expire between statements. */
   statementFallback?: boolean;
+  /** Units applied only once every file has applied, or earlier if the load stalls. */
+  deferredFiles?: SqlFile[];
   /** Default `"reconnect-on-stuck"`. `"keep"` never opens a second connection. */
   connectionReuse?: "keep" | "reconnect-on-stuck";
   /** After default order (and reconnect) stick, allow file-kind then
@@ -1008,7 +1010,9 @@ export async function loadSqlFiles(
   // backstop for non-deterministic SQL, NOT a depth limit — it must scale with
   // the file count (floor 25 preserves the small-schema default). A fixed 25
   // used to wrongly fail any chain deeper than 25 that was still making progress.
-  let maxRounds = options.maxRounds ?? Math.max(files.length + 1, 25);
+  const deferredFiles = options.deferredFiles ?? [];
+  let maxRounds =
+    options.maxRounds ?? Math.max(files.length + deferredFiles.length + 1, 25);
   const mode = options.mode ?? "databaseScratch";
   const extractShadow = options.extract ?? extract;
   const statementFallback = options.statementFallback ?? true;
@@ -1126,11 +1130,15 @@ export async function loadSqlFiles(
 
   // Caller array order is the default (export loadOrder or lex collect).
   let pending = [...files];
-  const authoredSqlByName = new Map(files.map((file) => [file.name, file.sql]));
+  let held = [...deferredFiles];
+  const deferredNames = new Set(deferredFiles.map((file) => file.name));
+  const authoredSqlByName = new Map(
+    [...files, ...deferredFiles].map((file) => [file.name, file.sql]),
+  );
   const appliedFiles: SqlFile[] = [];
   const appliedNames = new Set<string>();
   const recordApplied = (file: SqlFile): void => {
-    if (appliedNames.has(file.name)) return;
+    if (appliedNames.has(file.name) || deferredNames.has(file.name)) return;
     appliedNames.add(file.name);
     appliedFiles.push(file);
   };
@@ -1220,7 +1228,11 @@ export async function loadSqlFiles(
       createroleSelfGrant && mode === "isolatedCluster"
         ? await client.query(`SELECT rolname FROM pg_roles ORDER BY 1`)
         : null;
-    while (pending.length > 0) {
+    while (pending.length > 0 || held.length > 0) {
+      if (pending.length === 0) {
+        pending = held;
+        held = [];
+      }
       // Budget exhausted with files still pending: fail LOUD, never fall through
       // to extraction with a partially loaded shadow (review P1 #2). The SQL-file
       // frontend's contract is all-or-error — a caller must never receive a fact
@@ -1337,6 +1349,12 @@ export async function loadSqlFiles(
       }
       if (!progressed) {
         lastFailures = failures;
+        if (held.length > 0) {
+          pending = [...next, ...held];
+          held = [];
+          maxRounds = Math.max(maxRounds, rounds + pending.length + 1);
+          continue;
+        }
         if (connectionReuse === "reconnect-on-stuck" && !reconnected) {
           failuresBeforeReconnect = failures;
           earlierSessionSettings = appliedFiles.flatMap(
