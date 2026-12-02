@@ -23,6 +23,7 @@ import {
   analyzeForShadow,
   attachReorderPredecessors,
   canReorder,
+  deferPrivilegeStatements,
   classesByFileFromAnalyzed,
   orderForShadow,
   preorderFilesByKind,
@@ -577,5 +578,122 @@ describe("kind pre-order (file-kind / statement-kind escalate)", () => {
       "create schema app;",
       "alter publication p add table public.t;",
     ]);
+  });
+});
+
+describe("deferPrivilegeStatements", () => {
+  const SECRET = file(
+    "public/secret.sql",
+    "create function public.secret() returns int language sql as 'select 1';\n" +
+      "revoke all on function public.secret() from public, anon, authenticated;",
+  );
+  const ROLES = file(
+    "roles.sql",
+    "grant execute on all functions in schema public to authenticated;",
+  );
+
+  test("defers a bulk grant and a per-object revoke in pg-topo order, bulk grant first", async () => {
+    const files = [SECRET, ROLES];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files).toHaveLength(1);
+    expect(result.files[0]?.name).toBe("public/secret.sql");
+    expect(result.files[0]?.sql).not.toMatch(/revoke/i);
+    expect(result.files[0]?.sql).toMatch(/create function public\.secret/i);
+    expect(result.deferred.map((f) => [f.name, f.sql])).toEqual([
+      [
+        "roles.sql#0",
+        "grant execute on all functions in schema public to authenticated;",
+      ],
+      [
+        "public/secret.sql#1",
+        "revoke all on function public.secret() from public, anon, authenticated;",
+      ],
+    ]);
+  });
+
+  test("returns an untouched file unchanged", async () => {
+    const plain = file("plain.sql", "create table public.t(id int);");
+    const files = [plain, SECRET, ROLES];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files[0]).toBe(plain);
+  });
+
+  test("keeps a file whole when it sets a session setting", async () => {
+    const files = [
+      file(
+        "a.sql",
+        "set search_path = public;\n" +
+          "create table public.t(id int);\n" +
+          "grant select on public.t to authenticated;",
+      ),
+    ];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files).toEqual(files);
+    expect(result.deferred).toEqual([]);
+  });
+
+  test("keeps a file whole when it sets a role", async () => {
+    const files = [
+      file(
+        "a.sql",
+        "set local role authenticated;\n" + "grant select on public.t to anon;",
+      ),
+    ];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files).toEqual(files);
+    expect(result.deferred).toEqual([]);
+  });
+
+  test("keeps a file whole when it contains ALTER DEFAULT PRIVILEGES", async () => {
+    const files = [
+      file(
+        "a.sql",
+        "alter default privileges in schema public grant select on tables to anon;\n" +
+          "create table public.t(id int);\n" +
+          "grant insert on public.t to authenticated;",
+      ),
+    ];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files).toEqual(files);
+    expect(result.deferred).toEqual([]);
+  });
+
+  test("does not defer role-membership grants", async () => {
+    const files = [
+      file(
+        "a.sql",
+        "create role some_role;\ncreate role other_role;\ngrant some_role to other_role;",
+      ),
+    ];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files).toEqual(files);
+    expect(result.deferred).toEqual([]);
+  });
+
+  test("drops a file left with no statements after deferral", async () => {
+    const files = [SECRET, ROLES];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files.map((f) => f.name)).toEqual(["public/secret.sql"]);
   });
 });
