@@ -155,6 +155,9 @@ describe("verifyExportRoundTrip", () => {
       expect(result.skipped?.code).toBe("identity_unavailable");
     } finally {
       await limited.end();
+      await cluster.adminPool
+        .query("DROP ROLE IF EXISTS xv_noctl")
+        .catch(() => {});
     }
   }, 120_000);
 
@@ -165,14 +168,38 @@ describe("verifyExportRoundTrip", () => {
     dbs.push(src, shadow);
     await src.pool.query("CREATE TABLE public.t (id int)");
     const exported = await buildSchemaExport(src.pool, { profile: rawProfile });
-    // stands in for an extension the source server has and the shadow lacks
-    exported.files.unshift({
-      name: "public/extensions/xv_absent.sql",
-      sql: "CREATE EXTENSION xv_absent;\n",
-    });
+    // stands in for an extension the source server has and the shadow lacks;
+    // the server file depends on it and loads first, so it fails first too
+    exported.files.unshift(
+      {
+        name: "public/servers/xv_s.sql",
+        sql: "CREATE SERVER xv_s FOREIGN DATA WRAPPER xv_absent_fdw;\n",
+      },
+      {
+        name: "public/extensions/xv_absent.sql",
+        sql: "CREATE EXTENSION xv_absent;\n",
+      },
+    );
     const result = await verifyExportRoundTrip(src.pool, shadow.pool, exported);
     expect(result.status).toBe("skipped");
     expect(result.skipped?.code).toBe("shadow_missing_extension");
+  }, 120_000);
+
+  // 0A000 also covers a wrong SCHEMA for an extension the shadow does ship
+  test("a CREATE EXTENSION the shadow rejects for another reason is a load failure", async () => {
+    const cluster = await sharedCluster();
+    const src = await cluster.createDb("xv_exs_src");
+    const shadow = await cluster.createDb("xv_exs_shd");
+    dbs.push(src, shadow);
+    await src.pool.query("CREATE TABLE public.t (id int)");
+    const exported = await buildSchemaExport(src.pool, { profile: rawProfile });
+    exported.files.unshift({
+      name: "public/extensions/plperl.sql",
+      sql: 'CREATE EXTENSION "plperl" SCHEMA "public";\n',
+    });
+    const result = await verifyExportRoundTrip(src.pool, shadow.pool, exported);
+    expect(result.status).toBe("load_failure");
+    expect(result.loadFailure?.sqlstate).toBe("0A000");
   }, 120_000);
 
   test("a database-scope export carrying cluster DDL is a load failure", async () => {
