@@ -676,6 +676,23 @@ describe("deferPrivilegeStatements", () => {
     expect(result.deferred.map((f) => f.name)).toEqual(["a.sql#2"]);
   });
 
+  test("defers nothing when another file cannot be parsed by pg-topo", async () => {
+    const files = [
+      file("broken.sql", "create table public.t (id int,;"),
+      SECRET,
+      ROLES,
+    ];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(analyzed.diagnostics.some((d) => d.code === "PARSE_ERROR")).toBe(
+      true,
+    );
+    expect(result.files).toEqual(files);
+    expect(result.deferred).toEqual([]);
+  });
+
   test("defers nothing when a file kept whole still holds a privilege statement", async () => {
     const files = [
       file(
