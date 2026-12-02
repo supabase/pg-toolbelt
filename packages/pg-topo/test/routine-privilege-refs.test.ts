@@ -6,48 +6,32 @@ const cases = [
     name: "grant on routine naming a function",
     privilege: "grant execute on routine app.f() to r;",
     create: "create function app.f() returns int language sql as 'select 1';",
-    createClass: "CREATE_FUNCTION",
-    privilegeClass: "GRANT",
   },
   {
     name: "revoke on routine naming a function",
     privilege: "revoke execute on routine app.f() from r;",
     create: "create function app.f() returns int language sql as 'select 1';",
-    createClass: "CREATE_FUNCTION",
-    privilegeClass: "GRANT",
   },
   {
     name: "grant on routine naming a procedure",
     privilege: "grant execute on routine app.p(int) to r;",
     create: "create procedure app.p(a int) language sql as 'select 1';",
-    createClass: "CREATE_PROCEDURE",
-    privilegeClass: "GRANT",
   },
   {
     name: "revoke on routine naming a procedure",
     privilege: "revoke execute on routine app.p(int) from r;",
     create: "create procedure app.p(a int) language sql as 'select 1';",
-    createClass: "CREATE_PROCEDURE",
-    privilegeClass: "GRANT",
   },
   {
     name: "grant on routine naming an aggregate",
     privilege: "grant execute on routine app.agg(int) to r;",
     create:
       "create aggregate app.agg(int) (sfunc = pg_catalog.int4pl, stype = int, initcond = '0');",
-    createClass: "CREATE_AGGREGATE",
-    privilegeClass: "GRANT",
   },
 ];
 
 describe("ON ROUTINE privilege references", () => {
-  for (const {
-    name,
-    privilege,
-    create,
-    createClass,
-    privilegeClass,
-  } of cases) {
+  for (const { name, privilege, create } of cases) {
     test(`${name} depends on the routine it names`, async () => {
       const result = await analyzeAndSort([
         privilege,
@@ -56,18 +40,18 @@ describe("ON ROUTINE privilege references", () => {
         create,
       ]);
 
-      const classes = result.ordered.map((node) => node.statementClass);
-      expect(classes.indexOf(createClass)).toBeGreaterThanOrEqual(0);
-      expect(classes.indexOf(privilegeClass)).toBeGreaterThan(
-        classes.indexOf(createClass),
+      const privilegeNode = result.ordered.find(
+        (node) => node.id.filePath === "<input:0>",
+      );
+      const createNode = result.ordered.find(
+        (node) => node.id.filePath === "<input:3>",
+      );
+      expect(privilegeNode).toBeDefined();
+      expect(createNode).toBeDefined();
+      expect(result.ordered.indexOf(privilegeNode!)).toBeGreaterThan(
+        result.ordered.indexOf(createNode!),
       );
 
-      const createNode = result.ordered.find(
-        (node) => node.statementClass === createClass,
-      );
-      const privilegeNode = result.ordered.find(
-        (node) => node.statementClass === privilegeClass,
-      );
       expect(
         result.graph.edges.some(
           (edge) =>
