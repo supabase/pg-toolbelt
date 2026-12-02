@@ -656,13 +656,37 @@ describe("deferPrivilegeStatements", () => {
     expect(result.deferred).toEqual([]);
   });
 
-  test("keeps a file whole when it contains ALTER DEFAULT PRIVILEGES", async () => {
+  test("defers a revoke out of an ALTER DEFAULT PRIVILEGES file and keeps the ADP statement and create", async () => {
     const files = [
       file(
         "a.sql",
         "alter default privileges in schema public grant select on tables to anon;\n" +
-          "create table public.t(id int);\n" +
-          "grant insert on public.t to authenticated;",
+          "create function public.f() returns int language sql as 'select 1';\n" +
+          "revoke all on function public.f() from public;",
+      ),
+    ];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files).toHaveLength(1);
+    expect(result.files[0]?.sql).toMatch(/alter default privileges/i);
+    expect(result.files[0]?.sql).toMatch(/create function public\.f/i);
+    expect(result.files[0]?.sql).not.toMatch(/revoke/i);
+    expect(result.deferred.map((f) => f.name)).toEqual(["a.sql#2"]);
+  });
+
+  test("defers nothing when a file kept whole still holds a privilege statement", async () => {
+    const files = [
+      file(
+        "00_bulk.sql",
+        "grant execute on all functions in schema public to authenticated;",
+      ),
+      file(
+        "01_secret.sql",
+        "set local search_path = public;\n" +
+          "create function public.secret() returns int language sql as 'select 1';\n" +
+          "revoke all on function public.secret() from public, authenticated;",
       ),
     ];
     const analyzed = await analyzeForShadow(files);

@@ -75,6 +75,30 @@ describe("planSchemaFiles — privilege pass order", () => {
   }, 60_000);
 });
 
+describe("planSchemaFiles — privileges in files kept whole", () => {
+  test("a revoke in a SET LOCAL file is not re-opened by a deferred bulk grant", async () => {
+    const role = `ppo_auth_${suffix()}`;
+    const sql = await planFor(
+      [
+        {
+          name: "00_bulk.sql",
+          sql: `grant execute on all functions in schema public to ${role};`,
+        },
+        {
+          name: "01_secret.sql",
+          sql:
+            "set local search_path = public;\n" +
+            "create function public.secret() returns int language sql as 'select 1';\n" +
+            `revoke all on function public.secret() from public, ${role};`,
+        },
+      ],
+      role,
+    );
+
+    expect(sql.filter((s) => /GRANT EXECUTE ON FUNCTION/i.test(s))).toEqual([]);
+  }, 60_000);
+});
+
 describe("planSchemaFiles — failure locations after deferring privileges", () => {
   test("a stuck statement cites its authored line when grants were lifted out", async () => {
     const role = `ppo_auth_${suffix()}`;
