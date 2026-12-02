@@ -370,4 +370,16 @@ describe("analyzeAndSort", () => {
     expect(orderedSql).toContain(trigger);
     expect(orderedSql).toContain(policy);
   });
+
+  test("keeps input order for independent statements across 11+ inputs", async () => {
+    const sql = Array.from(
+      { length: 12 },
+      (_, i) => `create table public.t${i}(id int);`,
+    );
+    const result = await analyzeAndSort(sql);
+
+    expect(result.ordered.map((statement) => statement.id.filePath)).toEqual(
+      sql.map((_, i) => `<input:${i}>`),
+    );
+  });
 });
