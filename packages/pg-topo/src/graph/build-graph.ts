@@ -10,7 +10,10 @@ import type {
   ObjectRef,
   StatementNode,
 } from "../model/types.ts";
-import { stronglyConnectedComponents } from "./topo-sort.ts";
+import {
+  compareStatementIndices,
+  stronglyConnectedComponents,
+} from "./topo-sort.ts";
 
 export type EdgeMetadata = {
   reason: GraphEdgeReason;
@@ -295,9 +298,9 @@ const sqlBodyLabel = (node: StatementNode): string => {
 };
 
 /**
- * Orders each `ON ALL … IN SCHEMA` statement after the creates it reaches, and a
- * bulk GRANT before every per-object grant and revoke on its object family.
- * An edge that would close a cycle is skipped and reported.
+ * Orders each `ON ALL … IN SCHEMA` statement after the creates it reaches. A bulk
+ * GRANT goes before every per-object grant and revoke on its family; a bulk REVOKE
+ * keeps its written order against them. Edges that would close a cycle are skipped.
  */
 const addAllInSchemaOrderEdges = (
   nodes: StatementNode[],
@@ -353,36 +356,43 @@ const addAllInSchemaOrderEdges = (
     });
   };
 
+  const reversed = reversedEdges(graphState.edges);
   const addOrderEdge = (
     fromIndex: number,
     toIndex: number,
     objectRef: ObjectRef,
   ): void => {
-    if (!graphState.edges.get(fromIndex)?.has(toIndex)) {
-      addEdge(graphState, fromIndex, toIndex, {
-        reason: "all_in_schema_order",
-        objectRef,
-      });
+    if (graphState.edges.get(fromIndex)?.has(toIndex)) {
+      return;
     }
+    addEdge(graphState, fromIndex, toIndex, {
+      reason: "all_in_schema_order",
+      objectRef,
+    });
+    const sources = reversed.get(toIndex) ?? new Set<number>();
+    sources.add(fromIndex);
+    reversed.set(toIndex, sources);
+  };
+
+  // Any schema: unqualified names resolve through search_path, which is unknown here.
+  const perObjectRef = (
+    index: number,
+    familyKinds: ObjectKind[],
+  ): ObjectRef | undefined => {
+    const node = nodes[index];
+    if (!node || node.privilege?.allInSchema || !isObjectPrivilege(node)) {
+      return undefined;
+    }
+    return node.requires.find((ref) => familyKinds.includes(ref.kind));
   };
 
   for (const bulk of bulks) {
     if (!bulk.isGrant) {
       continue;
     }
-    const ancestors = reachableFrom(
-      bulk.index,
-      reversedEdges(graphState.edges),
-    );
+    const ancestors = reachableFrom(bulk.index, reversed);
     for (let index = 0; index < nodes.length; index += 1) {
-      const node = nodes[index];
-      if (!node || node.privilege?.allInSchema || !isObjectPrivilege(node)) {
-        continue;
-      }
-      // Any schema: unqualified names resolve through search_path, which is unknown here.
-      const targetRef = node.requires.find((ref) =>
-        bulk.familyKinds.includes(ref.kind),
-      );
+      const targetRef = perObjectRef(index, bulk.familyKinds);
       if (!targetRef) {
         continue;
       }
@@ -425,6 +435,47 @@ const addAllInSchemaOrderEdges = (
         continue;
       }
       addOrderEdge(index, bulk.index, createdRef);
+    }
+  }
+
+  for (const bulk of bulks) {
+    if (bulk.isGrant) {
+      continue;
+    }
+    const descendants = reachableFrom(bulk.index, graphState.edges);
+    const writtenAfter: [number, ObjectRef][] = [];
+    for (let index = 0; index < nodes.length; index += 1) {
+      const targetRef = perObjectRef(index, bulk.familyKinds);
+      if (!targetRef) {
+        continue;
+      }
+      if (compareStatementIndices(index, bulk.index, nodes) > 0) {
+        writtenAfter.push([index, targetRef]);
+        continue;
+      }
+      if (descendants.has(index)) {
+        skip(
+          index,
+          bulk.index,
+          targetRef,
+          `the bulk REVOKE may not cover ${objectRefKey(targetRef)}.`,
+        );
+        continue;
+      }
+      addOrderEdge(index, bulk.index, targetRef);
+    }
+    const ancestors = reachableFrom(bulk.index, reversed);
+    for (const [index, targetRef] of writtenAfter) {
+      if (ancestors.has(index)) {
+        skip(
+          bulk.index,
+          index,
+          targetRef,
+          `the bulk REVOKE may override ${objectRefKey(targetRef)}.`,
+        );
+        continue;
+      }
+      addOrderEdge(bulk.index, index, targetRef);
     }
   }
 };

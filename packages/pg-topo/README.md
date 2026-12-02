@@ -203,7 +203,7 @@ Given `roots`, `analyzeAndSortFromFiles`:
 
 Ordering combines:
 
-1. dependency graph edges (`requires` -> `provides`), plus `all_in_schema_order` edges: `GRANT` / `REVOKE … ON ALL … IN SCHEMA` runs after the objects it reaches, and a bulk `GRANT` runs before per-object grants and revokes on tables, sequences or routines
+1. dependency graph edges (`requires` -> `provides`), plus `all_in_schema_order` edges: `GRANT` / `REVOKE … ON ALL … IN SCHEMA` runs after the objects it reaches, a bulk `GRANT` runs before per-object grants and revokes on tables, sequences or routines, and a bulk `REVOKE` keeps its written order against them
 2. phase ordering (`bootstrap`, `pre_data`, `data_structures`, `routines`, `post_data`, `privileges`)
 3. statement-class priority tie-breaks (pg_dump-inspired)
 4. stable source tie-breakers (source label + statement index)

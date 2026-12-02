@@ -406,7 +406,7 @@ describe("privilege statements in the cycle fallback", () => {
         "revoke usage on sequence app.s from anon;",
       ],
       [
-        "procedure revoke does not hold a revoke on all functions before the functions",
+        "procedure revoke keeps its written order after a revoke on all functions",
         "create procedure app.p() language sql as $$ select 1 $$;",
         "revoke execute on all functions in schema app from public;",
         "revoke execute on procedure app.p() from anon;",
@@ -434,9 +434,11 @@ describe("privilege statements in the cycle fallback", () => {
         `-- pg-topo:provides table:app.marker\n${pinned}`,
         "-- pg-topo:requires table:app.marker\ncreate view app.v as select app.is_even(2) as e;",
       ],
-      order: movable?.includes("on all functions")
-        ? [0, 1, 5, 2, 3, 6, 4]
-        : [0, 1, 4, 5, 2, 3, 6],
+      order: pinned?.includes("on procedure")
+        ? [0, 1, 2, 3, 4, 5, 6]
+        : movable?.includes("on all functions")
+          ? [0, 1, 5, 2, 3, 6, 4]
+          : [0, 1, 4, 5, 2, 3, 6],
     })),
   ];
 
