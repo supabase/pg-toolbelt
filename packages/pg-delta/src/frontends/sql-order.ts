@@ -552,6 +552,12 @@ export function deferPrivilegeStatements(
   if (files.some((file) => hasPersistentSessionSetting(file.sql))) {
     return { files, deferred: [] };
   }
+  const unparsed = new Set(
+    analyzed.diagnostics
+      .filter((d) => d.code === "PARSE_ERROR" || d.code === "DISCOVERY_ERROR")
+      .map((d) => d.location?.filePath),
+  );
+  if (unparsed.has(undefined)) return { files, deferred: [] };
   const plans = files.map((file) => {
     const units = analyzed.files
       .filter((unit) => unit.provenance.filePath === file.name)
@@ -574,11 +580,13 @@ export function deferPrivilegeStatements(
       mismatch ||
       findSessionSettingStatements(file.sql).length > 0 ||
       findTransactionControl(file.sql).length > 0;
-    return { file, units, privileges, stmts, whole, mismatch };
+    return { file, units, privileges, stmts, whole };
   });
   if (
     plans.some(
-      (plan) => plan.mismatch || (plan.whole && plan.privileges.length > 0),
+      (plan) =>
+        unparsed.has(plan.file.name) ||
+        (plan.whole && plan.privileges.length > 0),
     )
   ) {
     return { files, deferred: [] };
