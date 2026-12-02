@@ -88,8 +88,8 @@ describe("classifyStatement", () => {
     ).toBe("GRANT");
   });
 
-  test("returns GRANT when GrantStmt omits is_grant", () => {
-    expect(classifyStatement({ GrantStmt: {} })).toBe("GRANT");
+  test("returns REVOKE when GrantStmt omits is_grant, as libpg-query does for false", () => {
+    expect(classifyStatement({ GrantStmt: {} })).toBe("REVOKE");
   });
 
   test("returns ALTER_PUBLICATION for AlterPublicationStmt", () => {
