@@ -305,6 +305,7 @@ function cliEnv(): Record<string, string> {
   // Each project's config selects the backend, names its containers, and picks its ports;
   // inherited overrides would mask that, and shared ids or ports collide across parallel databases.
   for (const key of [
+    "SUPABASE_EXPERIMENTAL_STACK_ENABLED",
     "SUPABASE_EXPERIMENTAL_STACK",
     "SUPABASE_PROJECT_ID",
     "SUPABASE_DB_PORT",
@@ -506,8 +507,16 @@ async function startStack(projectDir: string, target: Target): Promise<void> {
     await supabase(
       projectDir,
       target.orioledb ? ["init", "--use-orioledb"] : ["init"],
-      // Writes `[experimental] stack = true`, which routes every later command.
-      BACKEND === "stack" ? { env: { SUPABASE_EXPERIMENTAL_STACK: "1" } } : {},
+      // Writes `[experimental.stack] enabled = true` (`stack = true` before supabase/cli#7847),
+      // which routes every later command; those older refs read only the legacy env name.
+      BACKEND === "stack"
+        ? {
+            env: {
+              SUPABASE_EXPERIMENTAL_STACK_ENABLED: "1",
+              SUPABASE_EXPERIMENTAL_STACK: "1",
+            },
+          }
+        : {},
     ),
     "init",
   );
@@ -521,7 +530,10 @@ async function startStack(projectDir: string, target: Target): Promise<void> {
   if (pgdelta["enabled"] !== true) {
     throw new Error("init did not enable experimental.pgdelta");
   }
-  if ((experimental["stack"] === true) !== (BACKEND === "stack")) {
+  const stack = experimental["stack"];
+  const stackEnabled =
+    stack === true || (stack as ConfigTable | undefined)?.["enabled"] === true;
+  if (stackEnabled !== (BACKEND === "stack")) {
     throw new Error(
       `init config does not match the ${BACKEND} backend (experimental.stack)`,
     );
