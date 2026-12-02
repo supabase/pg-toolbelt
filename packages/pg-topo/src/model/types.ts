@@ -114,7 +114,8 @@ export type GraphEdgeReason =
   | "requires"
   | "requires_constraint_key"
   | "requires_compatible"
-  | "all_in_schema_order";
+  | "all_in_schema_order"
+  | "default_privileges_order";
 
 export type GraphEdge = {
   from: StatementId;

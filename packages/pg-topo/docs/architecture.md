@@ -111,7 +111,7 @@ Each statement yields:
 
 - `provides: ObjectRef[]`
 - `requires: ObjectRef[]`
-- optional `privilege` for `GrantStmt` / `AlterDefaultPrivilegesStmt` (direction, roles, schemas, object kind, privilege list). Graph edges come from `requires` / `provides`, plus the `ON ALL … IN SCHEMA` ordering pass in graph build (5.5); `ALTER_DEFAULT_PRIVILEGES` is not split by GRANT vs REVOKE.
+- optional `privilege` for `GrantStmt` / `AlterDefaultPrivilegesStmt` (direction, roles, schemas, object kind, privilege list). Graph edges come from `requires` / `provides`, plus the `ON ALL … IN SCHEMA` and `ALTER DEFAULT PRIVILEGES` ordering passes in graph build (5.5); `ALTER_DEFAULT_PRIVILEGES` is not split by GRANT vs REVOKE.
 
 Extractor internals are split for readability:
 
@@ -181,6 +181,8 @@ After requirements, an ordering pass handles `GRANT` / `REVOKE … ON ALL <kind>
 - a bulk `REVOKE` keeps the order it would have without these edges (the tie-break below) against every per-object grant or revoke on its family, so another bulk `GRANT` can't move a per-object grant past it
 - bulk statements with the same kind and schemas follow the first of them (in tie-break order) rather than every create, unless that edge would close a cycle
 - an edge that would close a cycle is skipped with `CYCLE_EDGE_SKIPPED`
+
+A second pass keeps each `ALTER DEFAULT PRIVILEGES` in written order (file path, then statement index) against the creates it covers (reason `default_privileges_order`), since Postgres applies default privileges only to objects created after them. `tables` covers tables, views and materialized views; `sequences` also covers tables; `functions` covers functions, procedures and aggregates; `types` covers types and domains; `schemas` covers schemas. Without `IN SCHEMA` it covers every schema. Edges that would close a cycle are skipped with `CYCLE_EDGE_SKIPPED`.
 
 No static extension inventory heuristics are implemented in graph build.
 

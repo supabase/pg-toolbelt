@@ -297,6 +297,155 @@ const sqlBodyLabel = (node: StatementNode): string => {
   return `${node.id.filePath}:${node.id.statementIndex} (${sqlExcerpt(body)})`;
 };
 
+const orderingPass = (
+  nodes: StatementNode[],
+  graphState: GraphState,
+  reason: GraphEdgeReason,
+) => {
+  const skip = (
+    fromIndex: number,
+    toIndex: number,
+    objectRef: ObjectRef,
+    consequence: string,
+  ): void => {
+    const fromNode = nodes[fromIndex];
+    const toNode = nodes[toIndex];
+    if (!fromNode || !toNode) {
+      return;
+    }
+    graphState.diagnostics.push({
+      code: "CYCLE_EDGE_SKIPPED",
+      message:
+        `Skipped ordering ${sqlBodyLabel(toNode)} after ${sqlBodyLabel(fromNode)}: ` +
+        `it already has to run first, so ${consequence}`,
+      statementId: toNode.id,
+      objectRefs: [objectRef],
+      suggestedFix:
+        "Check pg-topo annotations that make a privilege statement provide an object other statements depend on.",
+      details: { producerStatementId: fromNode.id },
+    });
+  };
+
+  const reversed = reversedEdges(graphState.edges);
+  const addOrderEdge = (
+    fromIndex: number,
+    toIndex: number,
+    objectRef: ObjectRef,
+  ): void => {
+    if (graphState.edges.get(fromIndex)?.has(toIndex)) {
+      return;
+    }
+    addEdge(graphState, fromIndex, toIndex, {
+      reason,
+      objectRef,
+    });
+    const sources = reversed.get(toIndex) ?? new Set<number>();
+    sources.add(fromIndex);
+    reversed.set(toIndex, sources);
+  };
+  return { reversed, skip, addOrderEdge };
+};
+
+const DEFAULT_PRIVILEGE_COVERS: Record<string, ObjectKind[]> = {
+  tables: ["table", "view", "materialized_view"],
+  sequences: ["sequence", "table"],
+  functions: ["function", "procedure", "aggregate"],
+  types: ["type", "domain"],
+  schemas: ["schema"],
+};
+
+const writtenOrder = (
+  leftIndex: number,
+  rightIndex: number,
+  nodes: StatementNode[],
+): number => {
+  const left = nodes[leftIndex]?.id;
+  const right = nodes[rightIndex]?.id;
+  if (!left || !right) {
+    return 0;
+  }
+  return (
+    left.filePath.localeCompare(right.filePath) ||
+    left.statementIndex - right.statementIndex
+  );
+};
+
+/**
+ * Keeps each `ALTER DEFAULT PRIVILEGES` in written order against the creates it
+ * covers, since it only applies to objects created after it. Edges that would
+ * close a cycle are skipped.
+ */
+const addDefaultPrivilegeOrderEdges = (
+  nodes: StatementNode[],
+  graphState: GraphState,
+): void => {
+  const defaults = nodes.flatMap((node, index) => {
+    const privilege = node.privilege;
+    const covers =
+      privilege?.kind === "alter_default_privileges"
+        ? DEFAULT_PRIVILEGE_COVERS[privilege.objectKind]
+        : undefined;
+    return privilege && covers
+      ? [{ index, covers, schemas: new Set(privilege.schemas) }]
+      : [];
+  });
+  if (defaults.length === 0) {
+    return;
+  }
+  const { reversed, skip, addOrderEdge } = orderingPass(
+    nodes,
+    graphState,
+    "default_privileges_order",
+  );
+
+  for (const defaultPrivilege of defaults) {
+    const descendants = reachableFrom(defaultPrivilege.index, graphState.edges);
+    const writtenAfter: [number, ObjectRef][] = [];
+    for (let index = 0; index < nodes.length; index += 1) {
+      const node = nodes[index];
+      if (!node || node.privilege) {
+        continue;
+      }
+      const createdRef = node.provides.find(
+        (ref) =>
+          defaultPrivilege.covers.includes(ref.kind) &&
+          (defaultPrivilege.schemas.size === 0 ||
+            (ref.schema != null && defaultPrivilege.schemas.has(ref.schema))),
+      );
+      if (!createdRef) {
+        continue;
+      }
+      if (writtenOrder(index, defaultPrivilege.index, nodes) > 0) {
+        writtenAfter.push([index, createdRef]);
+        continue;
+      }
+      if (descendants.has(index)) {
+        skip(
+          index,
+          defaultPrivilege.index,
+          createdRef,
+          `the default privileges may apply to ${objectRefKey(createdRef)}.`,
+        );
+        continue;
+      }
+      addOrderEdge(index, defaultPrivilege.index, createdRef);
+    }
+    const ancestors = reachableFrom(defaultPrivilege.index, reversed);
+    for (const [index, createdRef] of writtenAfter) {
+      if (ancestors.has(index)) {
+        skip(
+          defaultPrivilege.index,
+          index,
+          createdRef,
+          `the default privileges may not apply to ${objectRefKey(createdRef)}.`,
+        );
+        continue;
+      }
+      addOrderEdge(defaultPrivilege.index, index, createdRef);
+    }
+  }
+};
+
 /**
  * Orders each `ON ALL … IN SCHEMA` statement after the creates it reaches. A bulk
  * GRANT goes before every per-object grant and revoke on its family; a bulk REVOKE
@@ -334,47 +483,11 @@ const addAllInSchemaOrderEdges = (
     return;
   }
 
-  const skip = (
-    fromIndex: number,
-    toIndex: number,
-    objectRef: ObjectRef,
-    consequence: string,
-  ): void => {
-    const fromNode = nodes[fromIndex];
-    const toNode = nodes[toIndex];
-    if (!fromNode || !toNode) {
-      return;
-    }
-    graphState.diagnostics.push({
-      code: "CYCLE_EDGE_SKIPPED",
-      message:
-        `Skipped ordering ${sqlBodyLabel(toNode)} after ${sqlBodyLabel(fromNode)}: ` +
-        `it already has to run first, so ${consequence}`,
-      statementId: toNode.id,
-      objectRefs: [objectRef],
-      suggestedFix:
-        "Check pg-topo annotations that make a GRANT or REVOKE provide an object other statements depend on.",
-      details: { producerStatementId: fromNode.id },
-    });
-  };
-
-  const reversed = reversedEdges(graphState.edges);
-  const addOrderEdge = (
-    fromIndex: number,
-    toIndex: number,
-    objectRef: ObjectRef,
-  ): void => {
-    if (graphState.edges.get(fromIndex)?.has(toIndex)) {
-      return;
-    }
-    addEdge(graphState, fromIndex, toIndex, {
-      reason: "all_in_schema_order",
-      objectRef,
-    });
-    const sources = reversed.get(toIndex) ?? new Set<number>();
-    sources.add(fromIndex);
-    reversed.set(toIndex, sources);
-  };
+  const { reversed, skip, addOrderEdge } = orderingPass(
+    nodes,
+    graphState,
+    "all_in_schema_order",
+  );
 
   // Any schema: unqualified names resolve through search_path, which is unknown here.
   const perObjectRef = (
@@ -858,6 +971,7 @@ export const buildGraph = (
   }
 
   addAllInSchemaOrderEdges(nodes, graphState);
+  addDefaultPrivilegeOrderEdges(nodes, graphState);
 
   return graphState;
 };

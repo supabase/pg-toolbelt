@@ -349,13 +349,24 @@ describe("privilege statements in the cycle fallback", () => {
       order: [0, 4, 5, 6, 7, 8, 9, 1, 2, 3, 10],
     },
     {
-      name: "default privileges stay ahead of the functions they cover",
+      name: "default privileges written after the functions stay after them",
       sql: [
         ...cycle,
         "alter default privileges in schema app grant execute on functions to anon;",
         "grant execute on all functions in schema app to anon;",
       ],
-      order: [0, 3, 1, 2, 4],
+      order: [0, 1, 2, 3, 4],
+    },
+    {
+      name: "default privileges written before the functions stay ahead of them",
+      sql: [
+        cycle[0],
+        "alter default privileges in schema app grant execute on functions to anon;",
+        cycle[1],
+        cycle[2],
+        "grant execute on all functions in schema app to anon;",
+      ],
+      order: [0, 1, 2, 3, 4],
     },
     {
       name: "a comment in the privileges phase is not moved",
