@@ -178,6 +178,35 @@ describe("ON ALL … IN SCHEMA ordering", () => {
       "grant select on public.t to authenticated;",
       "revoke all on all tables in schema public from authenticated;",
     ]);
+    expect(
+      result.diagnostics.filter((d) => d.code === "CYCLE_EDGE_SKIPPED"),
+    ).toEqual([]);
+  });
+
+  test("bulk statements on the same target follow the first one instead of every create", async () => {
+    const result = await analyzeAndSort([
+      "create schema app;",
+      "create table app.a (id int);\ncreate table app.b (id int);",
+      [
+        "grant select on all tables in schema app to anon;",
+        "grant select on all tables in schema app to authenticated;",
+        "revoke all on all tables in schema app from public;",
+      ].join("\n"),
+    ]);
+
+    expect(
+      bulkOrderEdges(result).map((edge) => [
+        edge.from.filePath,
+        edge.from.statementIndex,
+        edge.to.filePath,
+        edge.to.statementIndex,
+      ]),
+    ).toEqual([
+      ["<input:1>", 0, "<input:2>", 0],
+      ["<input:1>", 1, "<input:2>", 0],
+      ["<input:2>", 0, "<input:2>", 1],
+      ["<input:2>", 0, "<input:2>", 2],
+    ]);
   });
 
   test("the reported repro keeps public.secret() revoked whatever the file names", async () => {
