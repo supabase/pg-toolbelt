@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderExportRoundTripWarning } from "./export-verify.ts";
 
 describe("renderExportRoundTripWarning", () => {
-  test("role and default-privilege differences suggest pg_dumpall --roles-only", () => {
+  test("a mismatch lists the differences and asks for the defining files", () => {
     const text = renderExportRoundTripWarning(
       {
         status: "mismatch",
@@ -19,7 +19,6 @@ describe("renderExportRoundTripWarning", () => {
             kind: "defaultPrivilege",
             verbs: ["drop"],
             changes: [],
-            relations: [],
           },
         ],
         driftDiagnostics: [],
@@ -36,12 +35,10 @@ describe("renderExportRoundTripWarning", () => {
         defaultPrivilege  postgres.public.r.anon  (missing after reload)
       Your database was not changed, but supabase/schemas/ may produce an unexpected migration on the next plan.
 
-      Help us fix it:
-        pg_dump --schema-only --no-owner "$DB_URL" > repro.sql
-        pg_dumpall --roles-only --dbname "$DB_URL" >> repro.sql
-        Remove any sensitive names, comments, or defaults from repro.sql, then attach it to
+      Help us fix it: open an issue at
         https://github.com/supabase/pg-toolbelt/issues/new?labels=export-roundtrip
-        with this output and \`supabase --version\`.
+      with this output and \`supabase --version\`, and attach the files
+      in supabase/schemas/ that define these objects, after removing anything sensitive.
       Skip this check: --no-verify"
     `);
   });
@@ -52,7 +49,10 @@ describe("renderExportRoundTripWarning", () => {
         status: "skipped",
         ok: false,
         differences: [],
-        skipped: { reason: "the shadow cannot run pg_cron" },
+        skipped: {
+          code: "shadow_precheck",
+          reason: "the shadow cannot run pg_cron",
+        },
         driftDiagnostics: [],
       }),
     ).toBe(
