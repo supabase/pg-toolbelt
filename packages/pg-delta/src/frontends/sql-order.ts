@@ -564,17 +564,23 @@ export function deferPrivilegeStatements(
         PRIVILEGE_CLASSES.has(unit.statementClass),
     );
     const stmts = splitSqlStatements(file.sql);
-    const whole =
+    const mismatch =
       units.length !== stmts.length ||
       units.some(
         (unit, i) =>
           normalizeSql(unit.sql) !== normalizeSql(stmts[i] as string),
-      ) ||
+      );
+    const whole =
+      mismatch ||
       findSessionSettingStatements(file.sql).length > 0 ||
       findTransactionControl(file.sql).length > 0;
-    return { file, units, privileges, stmts, whole };
+    return { file, units, privileges, stmts, whole, mismatch };
   });
-  if (plans.some((plan) => plan.whole && plan.privileges.length > 0)) {
+  if (
+    plans.some(
+      (plan) => plan.mismatch || (plan.whole && plan.privileges.length > 0),
+    )
+  ) {
     return { files, deferred: [] };
   }
   const removed = new Set<OrderedSqlFile>();
