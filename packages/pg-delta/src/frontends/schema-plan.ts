@@ -55,6 +55,7 @@ import {
   classesByFileFromAnalyzed,
   preorderFilesByKind,
   ReorderUnavailableError,
+  skippedEdgeWarnings,
   splitAndReorderFile,
   type OrderedSqlFile,
   type ShadowLoadCycle,
@@ -616,6 +617,9 @@ export async function planSchemaFiles(
     if (analyzed !== null) {
       orderedFiles = analyzed.files;
       cycles = analyzed.cycles;
+      for (const warning of skippedEdgeWarnings(analyzed.diagnostics)) {
+        options.onWarning?.(warning);
+      }
       const parseErrors = analyzed.diagnostics.filter(
         (d) => d.code === "PARSE_ERROR" || d.code === "DISCOVERY_ERROR",
       );

@@ -286,7 +286,10 @@ export async function analyzeForShadow(
   // map every pg-topo diagnostic back to source for `schema lint`.
   const orderDiagnostics: ShadowOrderDiagnostic[] = diagnostics.map((d) => ({
     code: d.code,
-    message: d.message,
+    message: d.message.replace(
+      /<input:(\d+)>/g,
+      (match, index: string) => files[Number(index)]?.name ?? match,
+    ),
     ...(d.statementId === undefined
       ? {}
       : { location: toProvenance(d.statementId) }),
@@ -321,6 +324,15 @@ export async function orderForShadow(
     throw new ReorderParseError(parseErrors);
   }
   return result.files;
+}
+
+/** Plan warnings for the ordering edges pg-topo skipped; `schema lint` reports the same diagnostics. */
+export function skippedEdgeWarnings(
+  diagnostics: readonly ShadowOrderDiagnostic[],
+): string[] {
+  return diagnostics
+    .filter((d) => d.code === "CYCLE_EDGE_SKIPPED")
+    .map((d) => `pg-topo [CYCLE_EDGE_SKIPPED] ${d.message}`);
 }
 
 /** Parse the `i` out of pg-topo's synthetic `<input:i>` file path. */
