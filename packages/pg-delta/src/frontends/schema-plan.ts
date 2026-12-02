@@ -651,6 +651,21 @@ export async function planSchemaFiles(
   }
 
   const originalSqlByName = new Map(files.map((f) => [f.name, f.sql]));
+  const authoredSql = new Map<string, string>();
+  if (analyzed !== null) {
+    for (const file of loadFiles) {
+      authoredSql.set(file.name, originalSqlByName.get(file.name) ?? file.sql);
+    }
+    for (const unit of analyzed.files) {
+      const source = originalSqlByName.get(unit.provenance.filePath);
+      if (source !== undefined) {
+        authoredSql.set(
+          `${unit.provenance.filePath}#${unit.provenance.statementIndex}`,
+          source,
+        );
+      }
+    }
+  }
   const filenameFallback =
     analyzed !== null &&
     analyzed.diagnostics.some(
@@ -663,7 +678,7 @@ export async function planSchemaFiles(
   let loadResult;
   try {
     loadResult = await loadSqlFiles(loadFiles, shadowPool, {
-      ...(deferredFiles.length > 0 ? { deferredFiles } : {}),
+      ...(deferredFiles.length > 0 ? { deferredFiles, authoredSql } : {}),
       extract: (p, o) => ctx.extract(p, { ...o, redactSecrets }),
       ...(seededSchemas.length > 0 ? { seededSchemas, seededRoutines } : {}),
       // assumed (platform) schemas are not the user's to manage — never probed

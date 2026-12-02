@@ -532,7 +532,7 @@ export function splitAndReorderFile(
 
 export interface DeferredPrivileges {
   files: SqlFile[];
-  deferred: SqlFile[];
+  deferred: OrderedSqlFile[];
 }
 
 const PRIVILEGE_CLASSES: ReadonlySet<string> = new Set(["GRANT", "REVOKE"]);
@@ -582,8 +582,8 @@ export function deferPrivilegeStatements(
   const deferred = analyzed.files
     .filter((unit) => removed.has(unit))
     .map((unit) => ({
+      ...unit,
       name: `${unit.provenance.filePath}#${unit.provenance.statementIndex}`,
-      sql: unit.sql,
     }));
   return { files: kept, deferred };
 }

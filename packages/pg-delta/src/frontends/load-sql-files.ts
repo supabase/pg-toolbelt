@@ -931,6 +931,8 @@ export interface LoadSqlFilesOptions {
   statementFallback?: boolean;
   /** Units applied only once every file has applied, or earlier if the load stalls. */
   deferredFiles?: SqlFile[];
+  /** Authored SQL per load-unit name, used only to locate failures. */
+  authoredSql?: ReadonlyMap<string, string>;
   /** Default `"reconnect-on-stuck"`. `"keep"` never opens a second connection. */
   connectionReuse?: "keep" | "reconnect-on-stuck";
   /** After default order (and reconnect) stick, allow file-kind then
@@ -1132,9 +1134,13 @@ export async function loadSqlFiles(
   let pending = [...files];
   let held = [...deferredFiles];
   const deferredNames = new Set(deferredFiles.map((file) => file.name));
-  const authoredSqlByName = new Map(
-    [...files, ...deferredFiles].map((file) => [file.name, file.sql]),
-  );
+  const authoredSqlByName = new Map([
+    ...[...files, ...deferredFiles].map((file): [string, string] => [
+      file.name,
+      file.sql,
+    ]),
+    ...(options.authoredSql ?? []),
+  ]);
   const appliedFiles: SqlFile[] = [];
   const appliedNames = new Set<string>();
   const recordApplied = (file: SqlFile): void => {
