@@ -63,6 +63,8 @@ jobs:
 
       - name: Build test binaries
         working-directory: ephyra
+        # bash (not the default sh -e) sets pipefail, so a compile error fails here, not in the matrix jobs
+        shell: bash
         run: |
           mkdir -p ../ephyra-bin
           cargo test -p pg-topo-ephyra --no-run --message-format=json \
@@ -139,6 +141,7 @@ jobs:
         working-directory: ephyra
         # phase_inversion is exploratory (fails on edges hidden by the default phase order) and
         # dump_roundtrip needs its own disposable cluster; neither is in the matrix, see ephyra/README.md
+        shell: bash
         run: |
           chmod +x ../ephyra-bin/*
           # --exact passes with zero tests, so a renamed property would go green unnoticed

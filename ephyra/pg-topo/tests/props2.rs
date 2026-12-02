@@ -256,6 +256,7 @@ fn files_mode_agrees() {
             panic!("files order fails at {i}: {msg}\n  {}\nINPUTS: {inputs:#?}\nORDERED: {sorted:#?}", sorted[i]);
         }
         let v = analyze_mode(&inputs, "validate");
+        ensure_ok(&v);
         if let Some(d) = v.diagnostics.first() {
             signature("validateSqlSyntax rejects valid SQL");
             panic!("{}", d.message);
@@ -735,8 +736,23 @@ fn external_providers_stand_in() {
             signature("external provider not honored");
             panic!("{}\nexternal: {names:?}", d.message);
         }
+        let mut got: Vec<String> = res.ordered.iter().map(|o| core_sql(&o.sql)).collect();
+        let mut want: Vec<String> = c.stmts.iter().enumerate().filter(|(i, _)| !ext[*i]).map(|(_, s)| s.sql.trim().to_string()).collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        if got != want {
+            signature("ordered statements differ from input with external providers");
+            panic!("got {} statements, want {}\nGOT: {got:#?}\nWANT: {want:#?}", got.len(), want.len());
+        }
         let mut run: Vec<String> = c.stmts.iter().enumerate().filter(|(i, _)| ext[*i]).map(|(_, s)| s.sql.clone()).collect();
         let first = run.len();
+        // moving the external set first can break a valid generator order (e.g. a parent CHECK added after
+        // ATTACH PARTITION); only judge pg-topo when the baseline itself runs
+        let mut baseline = run.clone();
+        baseline.extend(c.stmts.iter().enumerate().filter(|(i, _)| !ext[*i]).map(|(_, s)| s.sql.clone()));
+        if execute(&baseline).is_err() {
+            ephyra::assume!(false);
+        }
         run.extend(res.ordered.iter().map(|o| o.sql.clone()));
         if let Err((i, msg)) = execute(&run) {
             signature(format!("order with external providers fails: {}", if i >= first { res.ordered[i - first].cls.as_str() } else { "external part" }));

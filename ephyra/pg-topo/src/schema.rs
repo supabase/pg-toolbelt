@@ -260,6 +260,8 @@ pub struct Gen<'a> {
     force_qual: bool,
     /// relation -> latest RENAME statement (Rel.stmt stays the creating statement)
     rel_alias: std::collections::HashMap<usize, usize>,
+    /// partition -> its partitioned parent
+    part_parent: std::collections::HashMap<usize, usize>,
     /// an UPDATE fails on a table published with a column list or filter outside its replica identity
     has_update: bool,
 }
@@ -268,7 +270,7 @@ type D = Vec<usize>;
 
 /// Known pg-topo bugs the generator steers around unless PGTOPO_UNMASK names them.
 pub fn masked(bug: &str) -> bool {
-    !std::env::var("PGTOPO_UNMASK").unwrap_or_default().split(',').any(|b| b == bug || b == "all")
+    !std::env::var("PGTOPO_UNMASK").unwrap_or_default().split(',').map(str::trim).any(|b| b == bug || b == "all")
 }
 
 fn strip_array(t: &Ty) -> &Ty {
@@ -295,7 +297,7 @@ impl<'a> Gen<'a> {
     pub fn new(g: &'a mut Source) -> Self {
         let mut m = Model::default();
         m.schemas.push(Schema { name: "public".into(), stmt: None });
-        Gen { g, m, stmts: Vec::new(), n: 0, force_qual: false, rel_alias: Default::default(), has_update: false }
+        Gen { g, m, stmts: Vec::new(), n: 0, force_qual: false, rel_alias: Default::default(), part_parent: Default::default(), has_update: false }
     }
 
     fn push(&mut self, sql: String, mut deps: D) -> usize {
@@ -1171,12 +1173,14 @@ impl<'a> Gen<'a> {
         let st = self.push(sql, d);
         let cols = self.m.rels[p].cols.iter().map(|c| Col { stmt: st, ..c.clone() }).collect();
         let kind = if sub_key.is_some() { RelKind::Partitioned } else { RelKind::Table };
+        self.part_parent.insert(self.m.rels.len(), p);
         self.m.rels.push(Rel { schema: s, name, kind, cols, pk: None, stmt: st, part_next: 0, has_default_part: false, frozen: false, pkey: sub_key, typed: false, attached: false });
     }
 
     /// a separately created compatible table, then ALTER TABLE p ATTACH PARTITION
     fn gen_attach(&mut self) {
-        let cands: Vec<usize> = (0..self.m.rels.len()).filter(|&r| self.m.rels[r].kind == RelKind::Partitioned && self.m.rels[r].pkey.is_some()).collect();
+        // ATTACH needs the child to already carry every CHECK of the parent, including inherited ones
+        let cands: Vec<usize> = (0..self.m.rels.len()).filter(|&r| self.m.rels[r].kind == RelKind::Partitioned && self.m.rels[r].pkey.is_some() && !self.has_check_up(r)).collect();
         if cands.is_empty() {
             return;
         }
@@ -1201,6 +1205,7 @@ impl<'a> Gen<'a> {
         let bound = self.part_bound(p, &mut d2);
         self.push(format!("ALTER TABLE {pq} ATTACH PARTITION {q} {bound}"), d2);
         let cols = pcols.iter().map(|c| Col { stmt: st1, generated: false, ident: false, ..c.clone() }).collect();
+        self.part_parent.insert(self.m.rels.len(), p);
         self.m.rels.push(Rel { schema: s, name, kind: RelKind::Table, cols, pk: None, stmt: st1, part_next: 0, has_default_part: false, frozen: false, pkey: None, typed: false, attached: true });
     }
 
@@ -1291,6 +1296,18 @@ impl<'a> Gen<'a> {
         let rel = &self.m.rels[r];
         let c: Vec<usize> = (0..rel.cols.len()).filter(|&i| !masked("addcol") || rel.cols[i].stmt == rel.stmt).collect();
         c[self.g.index(c.len())]
+    }
+
+    /// r or one of its partition ancestors owns a CHECK constraint
+    fn has_check_up(&self, r: usize) -> bool {
+        let mut cur = Some(r);
+        while let Some(x) = cur {
+            if self.m.constraints.iter().any(|k| k.owner == x && self.stmts[k.stmt].sql.contains(" CHECK (")) {
+                return true;
+            }
+            cur = self.part_parent.get(&x).copied();
+        }
+        false
     }
 
     fn is_partition(&self, r: usize) -> bool {

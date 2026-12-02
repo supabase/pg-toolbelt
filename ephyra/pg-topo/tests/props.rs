@@ -152,10 +152,11 @@ fn no_spurious_unresolved() {
             }
             // generated names all end in a number (optionally ".x"); anything else is built-in
             let ours = name.trim_end_matches(".x").chars().last().map(|ch| ch.is_ascii_digit()).unwrap_or(false);
-            // a recursive view reports its own name (pg-topo bug N22)
+            // a recursive view reports its own name (pg-topo bug N22): mask only that statement's self-reference
             let self_ref = masked("recursive_view_self")
-                && c.stmts.iter().any(|s| {
-                    s.sql.strip_prefix("CREATE RECURSIVE VIEW ").and_then(|t| t.split(" (").next()).is_some_and(|head| head.to_lowercase().contains(&name.to_lowercase()))
+                && d.sql.as_deref().and_then(|s| s.trim().strip_prefix("CREATE RECURSIVE VIEW ")).and_then(|t| t.split(" (").next()).is_some_and(|head| {
+                    let (h, n) = (head.to_lowercase(), name.to_lowercase());
+                    h == n || h.ends_with(&format!(".{n}")) || h.ends_with(&format!("\"{n}\""))
                 });
             if self_ref {
                 continue;

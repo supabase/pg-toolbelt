@@ -85,6 +85,7 @@ for await (const chunk of Bun.stdin.stream()) {
           diagnostics: r.diagnostics.map((d) => ({
             code: d.code,
             message: d.message,
+            sql: d.statementId ? (sqlOf.get(key(d.statementId)) ?? null) : null,
           })),
           edges: r.graph.edges.map((e) => [
             sqlOf.get(key(e.from)) ?? `?${key(e.from)}`,

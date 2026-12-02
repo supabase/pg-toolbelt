@@ -25,6 +25,9 @@ pub struct Prov {
 pub struct Diag {
     pub code: String,
     pub message: String,
+    /// SQL of the statement the diagnostic is attached to, if any
+    #[serde(default)]
+    pub sql: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
