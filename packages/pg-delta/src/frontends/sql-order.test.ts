@@ -28,6 +28,7 @@ import {
   preorderFilesByKind,
   ReorderParseError,
   ReorderUnavailableError,
+  skippedEdgeWarnings,
   splitAndReorderFile,
   type OrderedSqlFile,
 } from "./sql-order.ts";
@@ -258,6 +259,50 @@ describe("orderForShadow — degradation when pg-topo is absent", () => {
 
     __setPgTopoImporterForTests(null);
     expect(await canReorder()).toBe(true);
+  });
+});
+
+describe("analyzeForShadow — skipped ordering edges", () => {
+  const files = [
+    file(
+      "a.sql",
+      [
+        "create function public.f() returns int language sql as 'select 1';",
+        "-- pg-topo:provides table:public.marker",
+        "revoke all on function public.f() from anon;",
+      ].join("\n"),
+    ),
+    file(
+      "b.sql",
+      "-- pg-topo:depends_on public.marker\ngrant execute on all functions in schema public to anon;",
+    ),
+  ];
+
+  test("names the original files in the diagnostic message", async () => {
+    const { diagnostics } = await analyzeForShadow(files);
+
+    const skipped = diagnostics.filter((d) => d.code === "CYCLE_EDGE_SKIPPED");
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]?.message).toContain("a.sql:1");
+    expect(skipped[0]?.message).toContain("b.sql:0");
+    expect(skipped[0]?.message).not.toContain("<input:");
+  });
+
+  test("turns each skipped edge into a plan warning", async () => {
+    const { diagnostics } = await analyzeForShadow(files);
+
+    const warnings = skippedEdgeWarnings(diagnostics);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toStartWith("pg-topo [CYCLE_EDGE_SKIPPED] ");
+    expect(warnings[0]).toContain("may re-open function:public:f");
+  });
+
+  test("returns no warnings for other diagnostics", () => {
+    expect(
+      skippedEdgeWarnings([
+        { code: "UNKNOWN_STATEMENT_CLASS", message: "unknown" },
+      ]),
+    ).toEqual([]);
   });
 });
 
