@@ -312,6 +312,7 @@ const addAllInSchemaOrderEdges = (
     familyKinds: ObjectKind[];
     covers: ObjectKind[];
     schemas: Set<string>;
+    targetKey: string;
   }[] = [];
   for (let index = 0; index < nodes.length; index += 1) {
     const node = nodes[index];
@@ -325,6 +326,7 @@ const addAllInSchemaOrderEdges = (
         familyKinds: FAMILY_KINDS[target.family],
         covers: target.covers,
         schemas: new Set(node.privilege.schemas),
+        targetKey: `${node.privilege.objectKind}:${[...node.privilege.schemas].sort().join(",")}`,
       });
     }
   }
@@ -410,35 +412,6 @@ const addAllInSchemaOrderEdges = (
   }
 
   for (const bulk of bulks) {
-    const descendants = reachableFrom(bulk.index, graphState.edges);
-    for (let index = 0; index < nodes.length; index += 1) {
-      const node = nodes[index];
-      if (!node || node.privilege || index === bulk.index) {
-        continue;
-      }
-      const createdRef = node.provides.find(
-        (ref) =>
-          ref.schema != null &&
-          bulk.covers.includes(ref.kind) &&
-          bulk.schemas.has(ref.schema),
-      );
-      if (!createdRef) {
-        continue;
-      }
-      if (descendants.has(index)) {
-        skip(
-          index,
-          bulk.index,
-          createdRef,
-          `the bulk statement may miss ${objectRefKey(createdRef)}.`,
-        );
-        continue;
-      }
-      addOrderEdge(index, bulk.index, createdRef);
-    }
-  }
-
-  for (const bulk of bulks) {
     if (bulk.isGrant) {
       continue;
     }
@@ -476,6 +449,78 @@ const addAllInSchemaOrderEdges = (
         continue;
       }
       addOrderEdge(bulk.index, index, targetRef);
+    }
+  }
+
+  type Bulk = (typeof bulks)[number];
+  const coveredCreates = (bulk: Bulk): [number, ObjectRef][] => {
+    const creates: [number, ObjectRef][] = [];
+    for (let index = 0; index < nodes.length; index += 1) {
+      const node = nodes[index];
+      if (!node || node.privilege) {
+        continue;
+      }
+      const createdRef = node.provides.find(
+        (ref) =>
+          ref.schema != null &&
+          bulk.covers.includes(ref.kind) &&
+          bulk.schemas.has(ref.schema),
+      );
+      if (createdRef) {
+        creates.push([index, createdRef]);
+      }
+    }
+    return creates;
+  };
+
+  const followCreates = (
+    bulkIndex: number,
+    creates: [number, ObjectRef][],
+  ): [number, ObjectRef][] => {
+    const descendants = reachableFrom(bulkIndex, graphState.edges);
+    const skipped: [number, ObjectRef][] = [];
+    for (const [index, createdRef] of creates) {
+      if (descendants.has(index)) {
+        skip(
+          index,
+          bulkIndex,
+          createdRef,
+          `the bulk statement may miss ${objectRefKey(createdRef)}.`,
+        );
+        skipped.push([index, createdRef]);
+        continue;
+      }
+      addOrderEdge(index, bulkIndex, createdRef);
+    }
+    return skipped;
+  };
+
+  // Bulk statements with the same target follow the first one rather than every create.
+  const byTarget = new Map<string, Bulk[]>();
+  for (const bulk of bulks) {
+    byTarget.set(bulk.targetKey, [
+      ...(byTarget.get(bulk.targetKey) ?? []),
+      bulk,
+    ]);
+  }
+  for (const group of byTarget.values()) {
+    const [anchor, ...rest] = group.sort((left, right) =>
+      compareStatementIndices(left.index, right.index, nodes),
+    );
+    const creates = anchor ? coveredCreates(anchor) : [];
+    const [firstCreate] = creates;
+    if (!anchor || !firstCreate) {
+      continue;
+    }
+    const missed = followCreates(anchor.index, creates);
+    const anchorAncestors = reachableFrom(anchor.index, reversed);
+    for (const bulk of rest) {
+      if (anchorAncestors.has(bulk.index)) {
+        followCreates(bulk.index, creates);
+        continue;
+      }
+      addOrderEdge(anchor.index, bulk.index, firstCreate[1]);
+      followCreates(bulk.index, missed);
     }
   }
 };
