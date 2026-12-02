@@ -741,7 +741,7 @@ describe("deferPrivilegeStatements", () => {
   test("a SET LOCAL-only file stays whole while other files still defer", async () => {
     const local = file(
       "a.sql",
-      "set local role authenticated;\ngrant select on public.t to anon;",
+      "set local role authenticated;\ncreate table public.x(id int);",
     );
     const files = [local, SECRET, ROLES];
     const analyzed = await analyzeForShadow(files);

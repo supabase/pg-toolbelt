@@ -29,7 +29,6 @@
  */
 import type { AnalyzeOptions, ObjectRef, StatementId } from "@supabase/pg-topo";
 import {
-  findDefaultPrivilegeStatements,
   findSessionSettingStatements,
   hasPersistentSessionSetting,
   findTransactionControl,
@@ -553,9 +552,7 @@ export function deferPrivilegeStatements(
   if (files.some((file) => hasPersistentSessionSetting(file.sql))) {
     return { files, deferred: [] };
   }
-  const removed = new Set<OrderedSqlFile>();
-  const kept: SqlFile[] = [];
-  for (const file of files) {
+  const plans = files.map((file) => {
     const units = analyzed.files
       .filter((unit) => unit.provenance.filePath === file.name)
       .sort(
@@ -567,17 +564,23 @@ export function deferPrivilegeStatements(
         PRIVILEGE_CLASSES.has(unit.statementClass),
     );
     const stmts = splitSqlStatements(file.sql);
-    if (
-      privileges.length === 0 ||
+    const whole =
       units.length !== stmts.length ||
       units.some(
         (unit, i) =>
           normalizeSql(unit.sql) !== normalizeSql(stmts[i] as string),
       ) ||
       findSessionSettingStatements(file.sql).length > 0 ||
-      findDefaultPrivilegeStatements(file.sql).length > 0 ||
-      findTransactionControl(file.sql).length > 0
-    ) {
+      findTransactionControl(file.sql).length > 0;
+    return { file, units, privileges, stmts, whole };
+  });
+  if (plans.some((plan) => plan.whole && plan.privileges.length > 0)) {
+    return { files, deferred: [] };
+  }
+  const removed = new Set<OrderedSqlFile>();
+  const kept: SqlFile[] = [];
+  for (const { file, units, privileges, stmts, whole } of plans) {
+    if (privileges.length === 0 || whole) {
       kept.push(file);
       continue;
     }
