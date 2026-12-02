@@ -696,4 +696,52 @@ describe("deferPrivilegeStatements", () => {
 
     expect(result.files.map((f) => f.name)).toEqual(["public/secret.sql"]);
   });
+
+  test("defers nothing when any file has a persistent session setting", async () => {
+    const files = [
+      file("a.sql", "set search_path = s1;"),
+      file(
+        "b.sql",
+        "create table t(id int);\ngrant select on t to authenticated;",
+      ),
+      file("c.sql", "set search_path = s2;\ncreate table t(id int);"),
+    ];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files).toEqual(files);
+    expect(result.deferred).toEqual([]);
+  });
+
+  test("a SET LOCAL-only file stays whole while other files still defer", async () => {
+    const local = file(
+      "a.sql",
+      "set local role authenticated;\ngrant select on public.t to anon;",
+    );
+    const files = [local, SECRET, ROLES];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.files[0]).toBe(local);
+    expect(result.deferred.length).toBeGreaterThan(0);
+  });
+
+  test("flags bulk ON ALL ... IN SCHEMA units as holdUntilLoaded", async () => {
+    const files = [SECRET, ROLES];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(
+      result.deferred.map((f) => [
+        f.name,
+        (f as { holdUntilLoaded?: boolean }).holdUntilLoaded,
+      ]),
+    ).toEqual([
+      ["roles.sql#0", true],
+      ["public/secret.sql#1", undefined],
+    ]);
+  });
 });

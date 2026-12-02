@@ -118,4 +118,45 @@ describe("loadSqlFiles — deferredFiles", () => {
       await shadow.drop();
     }
   }, 60_000);
+
+  test("a flagged bulk grant is not released ahead of the files it covers", async () => {
+    const shadow = await createTestDb("dfr_bulk");
+    const owner = `dfr_owner_${suffix()}`;
+    const reader = `dfr_reader_${suffix()}`;
+    try {
+      await ensureRole(shadow.pool, owner);
+      await ensureRole(shadow.pool, reader);
+      const files = [
+        { name: "00_schema.sql", sql: "create schema s;" },
+        {
+          name: "02_table.sql",
+          sql: `set local role ${owner};\ncreate table s.t(id int);`,
+        },
+      ];
+      const deferredFiles = [
+        {
+          name: "01_grants.sql#0",
+          sql: `grant create on schema s to ${owner};`,
+        },
+        {
+          name: "03_grants.sql#0",
+          sql: `grant select on all tables in schema s to ${reader};`,
+          holdUntilLoaded: true,
+        },
+      ];
+
+      await loadSqlFiles(files, shadow.pool, {
+        connectionReuse: "keep",
+        deferredFiles,
+      });
+
+      const { rows } = await shadow.pool.query(
+        `select has_table_privilege($1, 's.t', 'select') as ok`,
+        [reader],
+      );
+      expect(rows[0]?.ok).toBe(true);
+    } finally {
+      await shadow.drop();
+    }
+  }, 60_000);
 });
