@@ -3,6 +3,7 @@
  * per-object revoke closed, because privileges are applied in pg-topo order.
  */
 import { describe, expect, test } from "bun:test";
+import { ShadowLoadError } from "../src/frontends/load-sql-files.ts";
 import { planSchemaFiles } from "../src/frontends/schema-plan.ts";
 import { rawProfile } from "../src/integrations/profile.ts";
 import { createTestDb } from "./containers.ts";
@@ -71,5 +72,37 @@ describe("planSchemaFiles — privilege pass order", () => {
     );
 
     expect(sql.filter((s) => /GRANT EXECUTE ON FUNCTION/i.test(s))).toEqual([]);
+  }, 60_000);
+});
+
+describe("planSchemaFiles — failure locations after deferring privileges", () => {
+  test("a stuck statement cites its authored line when grants were lifted out", async () => {
+    const role = `ppo_auth_${suffix()}`;
+    const target = await createTestDb("ppo_loc_target");
+    const shadow = await createTestDb("ppo_loc_shadow");
+    try {
+      for (const db of [target, shadow]) {
+        await db.pool.query(
+          `DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${role}') THEN CREATE ROLE ${role}; END IF; END $$;`,
+        );
+      }
+      const error = await planSchemaFiles(
+        target.pool,
+        shadow.pool,
+        [
+          {
+            name: "broken.sql",
+            sql: `grant usage on schema public to ${role};\n\ncreate table public.t (c no_such_type);`,
+          },
+        ],
+        { profile: rawProfile },
+      ).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ShadowLoadError);
+      const messages = (error as ShadowLoadError).details.map((d) => d.message);
+      expect(messages.join("\n")).toMatch(/broken\.sql(#\d+)?: .*at line 3:/s);
+    } finally {
+      await Promise.all([target.drop(), shadow.drop()]);
+    }
   }, 60_000);
 });
