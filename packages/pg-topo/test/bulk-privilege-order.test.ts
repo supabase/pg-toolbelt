@@ -120,7 +120,7 @@ describe("ON ALL … IN SCHEMA ordering", () => {
     });
   }
 
-  test("a bulk revoke follows the creates but keeps its written order against per-object grants", async () => {
+  test("a bulk revoke follows the creates and keeps its written order against per-object grants", async () => {
     const result = await analyzeAndSort([
       "create schema app;",
       [
@@ -141,7 +141,43 @@ describe("ON ALL … IN SCHEMA ordering", () => {
         edge.from.statementIndex,
         edge.to.statementIndex,
       ]),
-    ).toEqual([[0, 2]]);
+    ).toEqual([
+      [0, 2],
+      [1, 2],
+    ]);
+  });
+
+  test("an unrelated bulk grant does not move a per-object grant past a bulk revoke", async () => {
+    const result = await analyzeAndSort([
+      [
+        "create table public.t (id int);",
+        "grant select on public.t to authenticated;",
+        "revoke all on all tables in schema public from authenticated;",
+      ].join("\n"),
+      "create schema other;\ngrant select on all tables in schema other to anon;",
+    ]);
+
+    expect(
+      positionOf(result, "grant select on public.t to authenticated"),
+    ).toBeLessThan(positionOf(result, "revoke all on all tables"));
+  });
+
+  test("a bulk grant, then a per-object grant, then a bulk revoke on the same schema leaves the revoke last", async () => {
+    const result = await analyzeAndSort([
+      [
+        "create table public.t (id int);",
+        "grant select on public.t to authenticated;",
+        "revoke all on all tables in schema public from authenticated;",
+      ].join("\n"),
+      "grant select on all tables in schema public to authenticated;",
+    ]);
+
+    expect(result.ordered.map((node) => node.sql)).toEqual([
+      "create table public.t (id int);",
+      "grant select on all tables in schema public to authenticated;",
+      "grant select on public.t to authenticated;",
+      "revoke all on all tables in schema public from authenticated;",
+    ]);
   });
 
   test("the reported repro keeps public.secret() revoked whatever the file names", async () => {
@@ -325,6 +361,26 @@ describe("ON ALL … IN SCHEMA ordering", () => {
     expect(positionOf(result, "grant execute on all functions")).toBeLessThan(
       positionOf(result, "revoke all on function app.f()"),
     );
+  });
+
+  test("skips a written-order edge that would close a cycle and warns the bulk revoke may not cover the object", async () => {
+    const result = await analyzeAndSort([
+      "create schema app;",
+      [
+        "create table app.t (id int);",
+        "-- pg-topo:depends_on app.marker\ngrant select on table app.t to anon;",
+        "-- pg-topo:provides table:app.marker\nrevoke all on all tables in schema app from anon;",
+      ].join("\n"),
+    ]);
+
+    expect(result.diagnostics.some((d) => d.code === "CYCLE_DETECTED")).toBe(
+      false,
+    );
+    const skipped = result.diagnostics.filter(
+      (d) => d.code === "CYCLE_EDGE_SKIPPED",
+    );
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]?.message).toContain("may not cover table:app:t");
   });
 
   test("skips a per-object edge that would close a cycle and warns the object may be re-opened", async () => {
