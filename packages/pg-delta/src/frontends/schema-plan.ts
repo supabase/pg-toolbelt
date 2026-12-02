@@ -324,6 +324,11 @@ export interface PlanSchemaFilesOptions {
   /** Forwarded to {@link loadSqlFiles}. Default: true (per-statement fallback
    *  after a file-atomic failure). `false` restores whole-file rollback. */
   statementFallback?: boolean;
+  /** A profile extract of the target taken with this profile and redaction
+   *  mode (e.g. `SchemaExportResult.sourceExtract`). Used instead of
+   *  extracting the target again; the caller asserts nothing wrote to the
+   *  target since. */
+  targetExtract?: ExtractResult;
   /** Soft warnings (reorder fallback, ADP caveat, …). */
   onWarning?: (message: string) => void;
   /** Optional rewrite of a ShadowLoadError after reorder (CLI attaches file:line). */
@@ -540,8 +545,18 @@ export async function planSchemaFiles(
 
   // Extract the target during the shadow load, unless they share a cluster:
   // the load can write cluster-wide catalogs (roles) the extract reads.
-  let targetExtract: Promise<ExtractResult> | undefined;
-  if (isSamePostgresLineage(targetIdentity, shadowIdentity)) {
+  let targetExtract: Promise<ExtractResult> | undefined =
+    options.targetExtract === undefined
+      ? undefined
+      : // copy: diagnostics are appended to below, and the caller owns the array
+        Promise.resolve({
+          ...options.targetExtract,
+          diagnostics: [...options.targetExtract.diagnostics],
+        });
+  if (
+    targetExtract === undefined &&
+    isSamePostgresLineage(targetIdentity, shadowIdentity)
+  ) {
     targetExtract = ctx.extract(targetPool, { redactSecrets });
     await targetExtract;
   }

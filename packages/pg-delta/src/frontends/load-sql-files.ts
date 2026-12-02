@@ -227,6 +227,7 @@ type DescribedFailure = {
   message: string;
   line?: number;
   excerpt?: string;
+  sqlstate?: string;
 };
 
 type LoadFailure = {
@@ -310,6 +311,17 @@ function indexOfStatement(
  * time, so `sentSql` may be a remainder or a single replayed statement.
  */
 function describeFileFailure(
+  sentSql: string,
+  error: unknown,
+  authoredSql?: string,
+  source?: { sql: string; failedIndex: number },
+): DescribedFailure {
+  const described = locateFileFailure(sentSql, error, authoredSql, source);
+  const sqlstate = (error as { code?: unknown } | null)?.code;
+  return typeof sqlstate === "string" ? { ...described, sqlstate } : described;
+}
+
+function locateFileFailure(
   sentSql: string,
   error: unknown,
   authoredSql?: string,
@@ -1407,6 +1419,13 @@ export async function loadSqlFiles(
             code: "stuck_statement",
             severity: "error" as const,
             message: `${f.file.name}: ${f.message}${streakNote}`,
+            context: {
+              file: f.file.name,
+              ...(f.line !== undefined ? { line: f.line } : {}),
+              ...(f.excerpt !== undefined ? { excerpt: f.excerpt } : {}),
+              error: errorWithoutLocation(f.message),
+              ...(f.sqlstate !== undefined ? { sqlstate: f.sqlstate } : {}),
+            },
           };
         });
         if (fileKindTried || statementKindTried) {

@@ -5,6 +5,7 @@
  */
 import type { Pool } from "pg";
 import type { Diagnostic } from "../core/diagnostic.ts";
+import type { ExtractResult } from "../extract/extract.ts";
 import { buildFactBase, retainOwnerRoleDangling } from "../core/fact.ts";
 import {
   type IntegrationProfile,
@@ -65,6 +66,10 @@ export interface SchemaExportResult {
     redactSecrets: boolean;
     scope: ManagementScope;
   };
+  /** The profile extract the export was rendered from. Pass it to
+   *  `planSchemaFiles` as `targetExtract` (or to `verifyExportRoundTrip`) to
+   *  skip re-extracting the same, unchanged source. */
+  sourceExtract: ExtractResult;
 }
 
 /**
@@ -85,9 +90,8 @@ export async function buildSchemaExport(
     redactSecrets,
   });
 
-  const { factBase, diagnostics, pgVersion } = await ctx.extract(pool, {
-    redactSecrets,
-  });
+  const sourceExtract = await ctx.extract(pool, { redactSecrets });
+  const { factBase, diagnostics, pgVersion } = sourceExtract;
 
   const assumed = ctx.planOptions.policy
     ? flattenPolicy(ctx.planOptions.policy)
@@ -259,5 +263,5 @@ export async function buildSchemaExport(
       : {}),
   };
 
-  return { files, diagnostics, manifest };
+  return { files, diagnostics, manifest, sourceExtract };
 }
