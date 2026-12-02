@@ -263,6 +263,36 @@ jobs:
           PGDELTA_NEXT_CONCURRENCY: "2"
         run: bun test tests/export-roundtrip-corpus.test.ts
 
+  # The same round-trip under the Supabase CLI's declarative setup (Supabase
+  # image, supabase profile, grouped layout, non-superuser postgres). The image
+  # is a single major, so one leg. Not a required check yet.
+  pg-delta-export-roundtrip-supabase:
+    if: >-
+      needs.detect-changes.outputs.is-release-pr != 'true' &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full)) &&
+      (needs.detect-changes.outputs.pg-delta == 'true' || needs.detect-changes.outputs.pg-topo == 'true' || needs.detect-changes.outputs.root == 'true')
+    needs: detect-changes
+    name: "pg-delta: Export round-trip, Supabase CLI setup (shard ${{ matrix.shard }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0/2", "1/2"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+      - name: Corpus export round-trip (Supabase CLI setup)
+        working-directory: packages/pg-delta
+        env:
+          PGDELTA_NEXT_SUPABASE_TESTS: "1"
+          PGDELTA_NEXT_SHARD: ${{ matrix.shard }}
+          # Each worker owns a target + shadow Supabase container pair.
+          PGDELTA_NEXT_CONCURRENCY: "2"
+        run: bun test tests/export-roundtrip-supabase-corpus.test.ts
+
   pg-delta-integration:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
@@ -289,7 +319,7 @@ jobs:
           GROUP: ${{ matrix.group }}
         run: |
           # The corpus proof loop (engine.test.ts) and the corpus export
-          # round-trip run in their own sharded jobs.
+          # round-trips (stock and Supabase) run in their own sharded jobs.
           # The remaining files are split across 5 groups so no single job
           # serializes ~5 minutes of tests. The few files that dominate wall
           # time get pinned groups (0 and 1) — a blind round-robin can put two
@@ -300,7 +330,7 @@ jobs:
           # instead of failing `bun test` with a missing path.
           HEAVY_0=$(printf '%s\n' tests/fixture-validity.test.ts tests/security-label-proof.test.ts)
           HEAVY_1=$(printf '%s\n' tests/cli.test.ts tests/extension-intent-cron-privileges.test.ts tests/generative.test.ts)
-          ALL=$(find tests -maxdepth 1 -name '*.test.ts' ! -name 'engine.test.ts' ! -name 'export-roundtrip-corpus.test.ts' | sort)
+          ALL=$(find tests -maxdepth 1 -name '*.test.ts' ! -name 'engine.test.ts' ! -name 'export-roundtrip-corpus.test.ts' ! -name 'export-roundtrip-supabase-corpus.test.ts' | sort)
           # `|| true`: grep exits 1 on zero matches, which under the runner's
           # `bash -e` would abort the step before the empty-FILES guard below
           # can turn "all pins renamed" into a graceful no-op.
@@ -564,7 +594,8 @@ jobs:
   # Single required status check for branch protection / the merge queue. Most
   # jobs above are path-filtered or matrixed, so their individual check names
   # are skipped or unstable and cannot be required directly. `needs` lists every
-  # other job in this file (keep it in sync when adding one); a failed or
+  # other job in this file (keep it in sync when adding one) except
+  # release-preview and the non-required pg-delta-export-roundtrip-supabase; a failed or
   # cancelled need fails the check, while skipped needs (path filter, draft PR,
   # release PR) pass.
   all-green:
