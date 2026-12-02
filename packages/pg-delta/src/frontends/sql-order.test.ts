@@ -676,6 +676,19 @@ describe("deferPrivilegeStatements", () => {
     expect(result.deferred.map((f) => f.name)).toEqual(["a.sql#2"]);
   });
 
+  test("a comment-only file does not switch deferral off", async () => {
+    const files = [
+      file("00_note.sql", "-- just a header comment\n"),
+      SECRET,
+      ROLES,
+    ];
+    const analyzed = await analyzeForShadow(files);
+
+    const result = deferPrivilegeStatements(files, analyzed);
+
+    expect(result.deferred).toHaveLength(2);
+  });
+
   test("defers nothing when another file cannot be parsed by pg-topo", async () => {
     const files = [
       file("broken.sql", "create table public.t (id int,;"),
