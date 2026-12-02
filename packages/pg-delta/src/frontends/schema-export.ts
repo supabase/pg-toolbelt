@@ -66,6 +66,9 @@ export interface SchemaExportResult {
     redactSecrets: boolean;
     scope: ManagementScope;
   };
+  /** The profile and resolve options the export resolved, so a reload of
+   *  it (`verifyExportRoundTrip`) resolves the same baseline and policy. */
+  profileInputs: Pick<BuildSchemaExportOptions, "profile" | "resolveOptions">;
   /** The profile extract the export was rendered from. Pass it to
    *  `planSchemaFiles` as `targetExtract` (or to `verifyExportRoundTrip`) to
    *  skip re-extracting the same, unchanged source. */
@@ -263,5 +266,16 @@ export async function buildSchemaExport(
       : {}),
   };
 
-  return { files, diagnostics, manifest, sourceExtract };
+  return {
+    files,
+    diagnostics,
+    manifest,
+    profileInputs: {
+      profile: options.profile,
+      ...(options.resolveOptions !== undefined
+        ? { resolveOptions: options.resolveOptions }
+        : {}),
+    },
+    sourceExtract,
+  };
 }

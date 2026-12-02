@@ -1,13 +1,5 @@
-/**
- * Export round-trip check: reload an export into a fresh shadow and plan it
- * against the database it came from, with the export's own profile and
- * manifest. An empty plan means `load(export(db)) == db` held for this
- * database. The library only reports; the caller decides whether a mismatch
- * warns or fails.
- */
 import type { Pool } from "pg";
 import type { Diagnostic } from "../core/diagnostic.ts";
-import type { FactBase } from "../core/fact.ts";
 import { encodeId, type FactKind, type StableId } from "../core/stable-id.ts";
 import type { Action, ActionChange } from "../plan/plan.ts";
 import { ShadowLoadError } from "./load-sql-files.ts";
@@ -16,17 +8,23 @@ import {
   planSchemaFiles,
   type PlanSchemaFilesOptions,
   SchemaFrontendError,
+  type SchemaFrontendErrorCode,
 } from "./schema-plan.ts";
 
 export const EXPORT_ROUNDTRIP_ISSUE_URL =
   "https://github.com/supabase/pg-toolbelt/issues/new?labels=export-roundtrip";
 
+/** Shadow-load options only: the profile, its resolve options, the manifest
+ *  and the source extract all come from the export itself. */
 export type VerifyExportRoundTripOptions = Omit<
   PlanSchemaFilesOptions,
+  | "profile"
+  | "resolveOptions"
   | "manifest"
   | "scope"
   | "redactSecrets"
   | "targetExtract"
+  | "allowEmptyInput"
   | "renames"
   | "acceptRenames"
   | "onShadowLoadError"
@@ -40,9 +38,6 @@ export interface ExportRoundTripDifference {
   kind: FactKind;
   verbs: Action["verb"][];
   changes: ActionChange[];
-  /** Relations to pass to `pg_dump -t` to reproduce this object, found in the
-   *  source: the owning relation plus its partition / inheritance parents. */
-  relations: { schema: string; name: string }[];
 }
 
 export interface ExportRoundTripLoadFailure {
@@ -54,59 +49,72 @@ export interface ExportRoundTripLoadFailure {
   sqlstate?: string;
 }
 
+/** Why the check could not run. None of these says anything about the export. */
+export type ExportRoundTripSkipCode =
+  | Exclude<SchemaFrontendErrorCode, "empty_input" | "cluster_ddl">
+  | "shadow_missing_extension"
+  | "shadow_unusable";
+
 export interface ExportRoundTripResult {
-  /** `skipped`: the check could not run (shadow unusable, missing extension,
-   *  same database as the source, …). It says nothing about the export. */
   status: "match" | "mismatch" | "load_failure" | "skipped";
   ok: boolean;
   differences: ExportRoundTripDifference[];
   loadFailure?: ExportRoundTripLoadFailure;
-  skipped?: { reason: string };
+  skipped?: { code: ExportRoundTripSkipCode; reason: string };
   /** Unmodeled objects the reload has and the source lacks. Reported, never
    *  counted as a mismatch: unmodeled kinds are outside the export contract. */
   driftDiagnostics: Diagnostic[];
 }
 
 /**
- * Reload `exportResult.files` into `shadow` and plan them against `source`.
- * Reuses the export's extract of the source, so the source must not have been
- * written to since the export. Does not end either pool.
+ * Reload `exportResult.files` into `shadow` and plan them against `source`
+ * with the export's own profile, resolve options and manifest. An empty plan
+ * means `load(export(db)) == db` held. Reuses the export's extract of the
+ * source, so the source must not have been written to since the export. Only
+ * reports; the caller decides whether a mismatch warns or fails. Does not end
+ * either pool.
  */
 export async function verifyExportRoundTrip(
   source: Pool,
   shadow: Pool,
   exportResult: SchemaExportResult,
-  options: VerifyExportRoundTripOptions,
+  options: VerifyExportRoundTripOptions = {},
 ): Promise<ExportRoundTripResult> {
   let planned;
   try {
     planned = await planSchemaFiles(source, shadow, exportResult.files, {
       ...options,
+      ...exportResult.profileInputs,
       manifest: exportResult.manifest,
       targetExtract: exportResult.sourceExtract,
+      // a baseline can subtract the whole source; nothing is applied here
+      allowEmptyInput: true,
     });
   } catch (error) {
     if (error instanceof SchemaFrontendError) {
-      return skipped(error.message);
+      if (error.code === "cluster_ddl") {
+        // the export put cluster DDL in a database-scope export
+        return loadFailed({ message: error.message });
+      }
+      if (error.code === "empty_input") throw error;
+      return skipped(error.code, error.message);
     }
     if (error instanceof ShadowLoadError) {
-      const loadFailure = toLoadFailure(error);
-      return loadFailure === undefined
-        ? skipped(error.message)
-        : {
-            status: "load_failure",
-            ok: false,
-            differences: [],
-            loadFailure,
-            driftDiagnostics: [],
-          };
+      const failure = toLoadFailure(error);
+      if (failure === undefined) {
+        return skipped("shadow_unusable", error.message);
+      }
+      if (isMissingExtension(failure)) {
+        return skipped(
+          "shadow_missing_extension",
+          `the shadow cannot create an extension the source has: ${failure.message}`,
+        );
+      }
+      return loadFailed(failure);
     }
     throw error;
   }
-  const differences = groupDifferences(
-    planned.plan.actions,
-    exportResult.sourceExtract.factBase,
-  );
+  const differences = groupDifferences(planned.plan.actions);
   return {
     status: differences.length === 0 ? "match" : "mismatch",
     ok: differences.length === 0,
@@ -115,14 +123,39 @@ export async function verifyExportRoundTrip(
   };
 }
 
-function skipped(reason: string): ExportRoundTripResult {
+function skipped(
+  code: ExportRoundTripSkipCode,
+  reason: string,
+): ExportRoundTripResult {
   return {
     status: "skipped",
     ok: false,
     differences: [],
-    skipped: { reason },
+    skipped: { code, reason },
     driftDiagnostics: [],
   };
+}
+
+function loadFailed(
+  loadFailure: ExportRoundTripLoadFailure,
+): ExportRoundTripResult {
+  return {
+    status: "load_failure",
+    ok: false,
+    differences: [],
+    loadFailure,
+    driftDiagnostics: [],
+  };
+}
+
+/** PG 15+ raises 0A000 for an extension the server does not ship, older
+ *  majors 58P01 (missing control file). The source has the extension, so the
+ *  shadow server is the one that differs. */
+function isMissingExtension(failure: ExportRoundTripLoadFailure): boolean {
+  return (
+    (failure.sqlstate === "0A000" || failure.sqlstate === "58P01") &&
+    /^\s*CREATE\s+EXTENSION\b/i.test(failure.statement ?? "")
+  );
 }
 
 /** The first failing statement of a load, or undefined when the load failed
@@ -157,7 +190,6 @@ function toLoadFailure(
 
 function groupDifferences(
   actions: readonly Action[],
-  sourceFb: FactBase,
 ): ExportRoundTripDifference[] {
   const byId = new Map<string, ExportRoundTripDifference>();
   for (const action of actions) {
@@ -169,7 +201,6 @@ function groupDifferences(
         kind: action.subject.kind,
         verbs: [],
         changes: [],
-        relations: relationsOf(action.subject, sourceFb),
       };
       byId.set(key, diff);
     }
@@ -179,68 +210,8 @@ function groupDifferences(
   return [...byId.values()];
 }
 
-const RELATION_KINDS = new Set<FactKind>([
-  "table",
-  "view",
-  "materializedView",
-  "foreignTable",
-  "sequence",
-]);
-const SUB_ENTITY_KINDS = new Set<FactKind>([
-  "column",
-  "constraint",
-  "trigger",
-  "rule",
-  "policy",
-  "default",
-]);
-
-function relationsOf(
-  id: StableId,
-  sourceFb: FactBase,
-): { schema: string; name: string }[] {
-  const out = new Map<string, { schema: string; name: string }>();
-  const addRelation = (schema: string, name: string): void => {
-    const key = encodeId({ kind: "table", schema, name });
-    if (out.has(key)) return;
-    out.set(key, { schema, name });
-    // a partition or inheritance child does not load without its parents
-    const payload = sourceFb.get({ kind: "table", schema, name })?.payload as
-      | {
-          parentTable?: { schema: string; name: string } | null;
-          inheritsAlso?: { schema: string; name: string }[];
-        }
-      | undefined;
-    for (const parent of [
-      ...(payload?.parentTable ? [payload.parentTable] : []),
-      ...(payload?.inheritsAlso ?? []),
-    ]) {
-      addRelation(parent.schema, parent.name);
-    }
-  };
-  const visit = (cur: StableId): void => {
-    if ("target" in cur) return visit(cur.target);
-    if (RELATION_KINDS.has(cur.kind) && "schema" in cur && "name" in cur) {
-      return addRelation(cur.schema, cur.name);
-    }
-    if (SUB_ENTITY_KINDS.has(cur.kind) && "table" in cur) {
-      return addRelation(cur.schema, cur.table);
-    }
-    const parent = sourceFb.get(cur)?.parent;
-    if (parent !== undefined) visit(parent);
-  };
-  visit(id);
-  return [...out.values()];
-}
-
-const ROLE_KINDS = new Set<FactKind>([
-  "role",
-  "membership",
-  "defaultPrivilege",
-]);
-
 export interface RenderExportRoundTripWarningOptions {
-  /** How the user refers to the exported files. Default: "the exported files". */
+  /** How the user refers to the exported files. Default: "the export directory". */
   filesLabel?: string;
   /** What to attach to identify the tool version. Default: "your pg-delta version". */
   versionHint?: string;
@@ -256,21 +227,16 @@ export function renderExportRoundTripWarning(
   result: ExportRoundTripResult,
   options: RenderExportRoundTripWarningOptions = {},
 ): string | undefined {
-  const filesLabel = options.filesLabel ?? "the exported files";
+  const filesLabel = options.filesLabel ?? "the export directory";
   if (result.status === "match") return undefined;
   if (result.status === "skipped") {
     return `Note: export round-trip check skipped: ${result.skipped?.reason ?? "unknown reason"}`;
   }
   const lines: string[] = [];
-  let relations: { schema: string; name: string }[] = [];
-  let needsRoles = false;
-  // a difference with no owning relation (function, schema, default privilege, …)
-  // is only in a full schema dump; `-t` would leave it out
-  let needsFullDump = result.status === "load_failure";
   if (result.status === "load_failure") {
     const f = result.loadFailure;
     lines.push(
-      "Warning: the exported schema could not be reloaded (pg-delta export bug).",
+      "Warning: the exported schema could not be reloaded.",
       `Loading ${filesLabel} into a fresh shadow failed${f?.file !== undefined ? ` in ${f.file}${f.line !== undefined ? `:${f.line}` : ""}` : ""}:`,
     );
     if (f?.statement !== undefined) lines.push(`  ${f.statement}`);
@@ -292,59 +258,18 @@ export function renderExportRoundTripWarning(
     for (const [kind, name, what] of rows) {
       lines.push(`  ${kind!.padEnd(w0)}  ${name!.padEnd(w1)}  ${what}`);
     }
-    const seen = new Set<string>();
-    for (const d of result.differences) {
-      if (ROLE_KINDS.has(d.kind)) needsRoles = true;
-      // a pure create is not in the source, so it has no relation to find;
-      // the source objects behind it show up as their own differences
-      const onlyCreated = d.verbs.length === 1 && d.verbs[0] === "create";
-      if (
-        d.relations.length === 0 &&
-        !onlyCreated &&
-        d.kind !== "role" &&
-        d.kind !== "membership"
-      ) {
-        needsFullDump = true;
-      }
-      for (const r of d.relations) {
-        const key = `${r.schema}.${r.name}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        relations.push(r);
-      }
-    }
-    relations = relations.sort((a, b) =>
-      `${a.schema}.${a.name}` < `${b.schema}.${b.name}` ? -1 : 1,
-    );
   }
-  const tables = needsFullDump
-    ? ""
-    : relations
-        .map(
-          (r) =>
-            ` -t ${shellQuote(`${pgPattern(r.schema)}.${pgPattern(r.name)}`)}`,
-        )
-        .join("");
+  const subject =
+    result.status === "load_failure"
+      ? "the failing statement"
+      : "these objects";
   lines.push(
     `Your database was not changed, but ${filesLabel} may produce an unexpected migration on the next plan.`,
     "",
-    "Help us fix it:",
-  );
-  const dumpSchema = needsFullDump || relations.length > 0 || !needsRoles;
-  if (dumpSchema) {
-    lines.push(
-      `  pg_dump --schema-only --no-owner${tables} "$DB_URL" > repro.sql`,
-    );
-  }
-  if (needsRoles) {
-    lines.push(
-      `  pg_dumpall --roles-only --dbname "$DB_URL" ${dumpSchema ? ">>" : ">"} repro.sql`,
-    );
-  }
-  lines.push(
-    "  Remove any sensitive names, comments, or defaults from repro.sql, then attach it to",
+    "Help us fix it: open an issue at",
     `  ${EXPORT_ROUNDTRIP_ISSUE_URL}`,
-    `  with this output and ${options.versionHint ?? "your pg-delta version"}.`,
+    `with this output and ${options.versionHint ?? "your pg-delta version"}, and attach the files`,
+    `in ${filesLabel} that define ${subject}, after removing anything sensitive.`,
   );
   if (options.skipHint !== undefined) lines.push(options.skipHint);
   return lines.join("\n");
@@ -368,13 +293,4 @@ function describeDifference(d: ExportRoundTripDifference): string {
     }
   });
   return [...new Set(changes)].join(", ") || "differs after reload";
-}
-
-/** A psql pattern matching exactly this identifier. */
-function pgPattern(name: string): string {
-  return `"${name.replaceAll('"', '""')}"`;
-}
-
-function shellQuote(s: string): string {
-  return `'${s.replaceAll("'", `'\\''`)}'`;
 }

@@ -136,6 +136,7 @@ export {
   type ExportRoundTripDifference,
   type ExportRoundTripLoadFailure,
   type ExportRoundTripResult,
+  type ExportRoundTripSkipCode,
   type RenderExportRoundTripWarningOptions,
   type VerifyExportRoundTripOptions,
 } from "./frontends/export-verify.ts";
@@ -151,6 +152,7 @@ export {
   prepareSchemaFiles,
   reconcileSchemaManifest,
   SchemaFrontendError,
+  type SchemaFrontendErrorCode,
   type PlanSchemaFilesOptions,
   type PlanSchemaFilesResult,
   type PreparedSchemaFiles,

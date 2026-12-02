@@ -50,6 +50,7 @@ export {
   type ExportRoundTripDifference,
   type ExportRoundTripLoadFailure,
   type ExportRoundTripResult,
+  type ExportRoundTripSkipCode,
   type RenderExportRoundTripWarningOptions,
   type VerifyExportRoundTripOptions,
 } from "./export-verify.ts";
@@ -67,6 +68,7 @@ export {
   prepareSchemaFiles,
   reconcileSchemaManifest,
   SchemaFrontendError,
+  type SchemaFrontendErrorCode,
   type PlanSchemaFilesOptions,
   type PlanSchemaFilesResult,
   type PreparedSchemaFiles,
