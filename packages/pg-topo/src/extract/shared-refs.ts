@@ -63,6 +63,8 @@ export const objectKindFromObjType = (
       return "procedure";
     case "OBJECT_PUBLICATION":
       return "publication";
+    case "OBJECT_ROUTINE":
+      return "function";
     case "OBJECT_ROLE":
       return "role";
     case "OBJECT_RULE":
