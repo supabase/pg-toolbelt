@@ -31,8 +31,10 @@ import type { AnalyzeOptions, ObjectRef, StatementId } from "@supabase/pg-topo";
 import {
   findDefaultPrivilegeStatements,
   findSessionSettingStatements,
+  hasPersistentSessionSetting,
   findTransactionControl,
   joinStatements,
+  type DeferredSqlFile,
   type SqlFile,
 } from "./load-sql-files.ts";
 import {
@@ -64,6 +66,8 @@ export interface OrderedSqlFile extends SqlFile {
    *  the analyzer produced one. Advisory metadata for lint only — the loader and
    *  the planner never read it, and consumers must tolerate its absence. */
   statementClass?: string;
+  /** Set for GRANT / REVOKE ... ON ALL <kind> IN SCHEMA; absent on older pg-topo. */
+  allInSchema?: true;
 }
 
 export interface OrderForShadowOptions {
@@ -263,6 +267,7 @@ export async function analyzeForShadow(
       ...(node.statementClass === undefined
         ? {}
         : { statementClass: node.statementClass }),
+      ...(node.privilege?.allInSchema === true ? { allInSchema: true } : {}),
     };
   });
 
@@ -532,7 +537,7 @@ export function splitAndReorderFile(
 
 export interface DeferredPrivileges {
   files: SqlFile[];
-  deferred: OrderedSqlFile[];
+  deferred: DeferredSqlFile[];
 }
 
 const PRIVILEGE_CLASSES: ReadonlySet<string> = new Set(["GRANT", "REVOKE"]);
@@ -545,6 +550,9 @@ export function deferPrivilegeStatements(
   files: SqlFile[],
   analyzed: ShadowOrderResult,
 ): DeferredPrivileges {
+  if (files.some((file) => hasPersistentSessionSetting(file.sql))) {
+    return { files, deferred: [] };
+  }
   const removed = new Set<OrderedSqlFile>();
   const kept: SqlFile[] = [];
   for (const file of files) {
@@ -584,6 +592,7 @@ export function deferPrivilegeStatements(
     .map((unit) => ({
       ...unit,
       name: `${unit.provenance.filePath}#${unit.provenance.statementIndex}`,
+      ...(unit.allInSchema === true ? { holdUntilLoaded: true } : {}),
     }));
   return { files: kept, deferred };
 }

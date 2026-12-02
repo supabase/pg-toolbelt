@@ -854,6 +854,11 @@ async function listPopulatedManagedTables(
   return populated;
 }
 
+/** A unit applied after the other files; `holdUntilLoaded` keeps it back on a stall. */
+export interface DeferredSqlFile extends SqlFile {
+  holdUntilLoaded?: boolean;
+}
+
 export interface LoadSqlFilesOptions {
   maxRounds?: number;
   mode?: "databaseScratch" | "isolatedCluster";
@@ -930,7 +935,7 @@ export interface LoadSqlFilesOptions {
    *  file-atomic so those settings cannot expire between statements. */
   statementFallback?: boolean;
   /** Units applied only once every file has applied, or earlier if the load stalls. */
-  deferredFiles?: SqlFile[];
+  deferredFiles?: DeferredSqlFile[];
   /** Authored SQL per load-unit name, used only to locate failures. */
   authoredSql?: ReadonlyMap<string, string>;
   /** Default `"reconnect-on-stuck"`. `"keep"` never opens a second connection. */
@@ -972,6 +977,16 @@ function toAssistFailures(
     error: errorWithoutLocation(item.message),
   }));
   return enrich !== undefined ? enrich(failures) : failures;
+}
+
+/** True when `sql` has a session setting that outlives its file (not `SET LOCAL`). */
+export function hasPersistentSessionSetting(sql: string): boolean {
+  if (findSessionSettingStatements(sql).length === 0) return false;
+  return splitSqlStatements(sql).some((stmt) => {
+    const leading = stmt.replace(/^\s+/, "");
+    if (/^set\s+local\b/i.test(leading)) return false;
+    return findSessionSettingStatements(stmt).length > 0;
+  });
 }
 
 function persistentSessionSettingLocations(
@@ -1356,8 +1371,10 @@ export async function loadSqlFiles(
       if (!progressed) {
         lastFailures = failures;
         if (held.length > 0) {
-          pending = [...next, ...held];
-          held = [];
+          const firstHeld = held.findIndex((unit) => unit.holdUntilLoaded);
+          const release = firstHeld > 0 ? held.slice(0, firstHeld) : held;
+          held = held.slice(release.length);
+          pending = [...next, ...release];
           maxRounds = Math.max(maxRounds, rounds + pending.length + 1);
           continue;
         }
