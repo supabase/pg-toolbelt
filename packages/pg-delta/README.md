@@ -98,7 +98,9 @@ code and the ordering needs no cycle-breakers.
 clone, re-extracts, and checks two things: **state** (zero drift deltas against
 the desired fact base) and **data** (rows survive). It reports honest per-table
 coverage rather than a bare boolean — `contentMode` is `fingerprint` for a
-non-empty table whose schema is unchanged, `count` for one whose schema changed,
+non-empty table whose schema is unchanged (or, when all its columns are of
+plain built-in types, where the plan only widened or added columns, compared
+cast back to the old shape), `count` for one whose schema changed otherwise,
 and `none` for an empty table. `ok` means "everything checked passed", not
 "everything is fine"; seed your tables to give it teeth.
 
