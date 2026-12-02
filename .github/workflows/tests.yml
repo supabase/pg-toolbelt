@@ -448,7 +448,7 @@ jobs:
   pg-checks-tests:
     if: >-
       needs.detect-changes.outputs.is-release-pr != 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false || inputs.full)) &&
       (needs.detect-changes.outputs.pg-checks == 'true' || needs.detect-changes.outputs.root == 'true')
     needs: detect-changes
     name: "pg-checks: Tests"

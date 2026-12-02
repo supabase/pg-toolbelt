@@ -421,6 +421,12 @@ commit;`,
       { exposedSchemas: ["public"] },
     );
     expect(result.outcome).toBe("blocked");
+    if (result.outcome !== "blocked" || result.check.kind !== "blocked") {
+      throw new Error("expected a blocked check");
+    }
+    expect(
+      result.check.errors.map((f) => [f.rule, f.schema, f.name]),
+    ).toContainEqual(["rls_enabled_no_policy", schema, "t"]);
   });
 
   test("a file the CLI splits applies without the in-transaction check, then reports", async () => {
