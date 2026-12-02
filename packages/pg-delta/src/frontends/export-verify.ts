@@ -25,6 +25,7 @@ export type VerifyExportRoundTripOptions = Omit<
   | "redactSecrets"
   | "targetExtract"
   | "allowEmptyInput"
+  | "skipClusterDdl"
   | "renames"
   | "acceptRenames"
   | "onShadowLoadError"
@@ -89,6 +90,7 @@ export async function verifyExportRoundTrip(
       targetExtract: exportResult.sourceExtract,
       // a baseline can subtract the whole source; nothing is applied here
       allowEmptyInput: true,
+      skipClusterDdl: false,
     });
   } catch (error) {
     if (error instanceof SchemaFrontendError) {
@@ -100,17 +102,18 @@ export async function verifyExportRoundTrip(
       return skipped(error.code, error.message);
     }
     if (error instanceof ShadowLoadError) {
-      const failure = toLoadFailure(error);
-      if (failure === undefined) {
+      const failures = toLoadFailures(error);
+      if (failures.length === 0) {
         return skipped("shadow_unusable", error.message);
       }
-      if (isMissingExtension(failure)) {
+      const missing = await missingExtensionFailure(shadow, failures);
+      if (missing !== undefined) {
         return skipped(
           "shadow_missing_extension",
-          `the shadow cannot create an extension the source has: ${failure.message}`,
+          `the shadow cannot create an extension the source has: ${missing.message}`,
         );
       }
-      return loadFailed(failure);
+      return loadFailed(failures[0]!);
     }
     throw error;
   }
@@ -148,44 +151,66 @@ function loadFailed(
   };
 }
 
-/** PG 15+ raises 0A000 for an extension the server does not ship, older
- *  majors 58P01 (missing control file). The source has the extension, so the
- *  shadow server is the one that differs. */
-function isMissingExtension(failure: ExportRoundTripLoadFailure): boolean {
-  return (
-    (failure.sqlstate === "0A000" || failure.sqlstate === "58P01") &&
-    /^\s*CREATE\s+EXTENSION\b/i.test(failure.statement ?? "")
+const CREATE_EXTENSION =
+  /^\s*CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?("(?:[^"]|"")+"|[^\s;]+)/i;
+
+/** A CREATE EXTENSION that failed because the shadow server does not ship the
+ *  extension. PG 15+ raises 0A000 for that, older majors 58P01; 0A000 also
+ *  covers other refusals (a wrong SCHEMA), so the shadow's catalog decides. */
+async function missingExtensionFailure(
+  shadow: Pool,
+  failures: ExportRoundTripLoadFailure[],
+): Promise<ExportRoundTripLoadFailure | undefined> {
+  const candidates = failures.flatMap((failure) => {
+    if (failure.sqlstate !== "0A000" && failure.sqlstate !== "58P01") {
+      return [];
+    }
+    const quoted = CREATE_EXTENSION.exec(failure.statement ?? "")?.[1];
+    if (quoted === undefined) return [];
+    const name = quoted.startsWith('"')
+      ? quoted.slice(1, -1).replaceAll('""', '"')
+      : quoted.toLowerCase();
+    return [{ failure, name }];
+  });
+  if (candidates.length === 0) return undefined;
+  const { rows } = await shadow.query<{ name: string }>(
+    "SELECT name FROM pg_catalog.pg_available_extensions WHERE name = ANY($1::text[])",
+    [candidates.map((c) => c.name)],
   );
+  const available = new Set(rows.map((r) => r.name));
+  return candidates.find((c) => !available.has(c.name))?.failure;
 }
 
-/** The first failing statement of a load, or undefined when the load failed
- *  for a reason that is not a statement of the export (e.g. a non-empty
- *  shadow). */
-function toLoadFailure(
-  error: ShadowLoadError,
-): ExportRoundTripLoadFailure | undefined {
+/** Every failing statement of a load, in load order; empty when the load
+ *  failed for a reason that is not a statement of the export (e.g. a
+ *  non-empty shadow). */
+function toLoadFailures(error: ShadowLoadError): ExportRoundTripLoadFailure[] {
   const errors = error.details.filter((d) => d.severity === "error");
-  if (errors.length === 0) return undefined;
-  const stuck = errors.find((d) => d.code === "stuck_statement");
-  const ctx = (stuck?.context ?? {}) as {
-    file?: unknown;
-    line?: unknown;
-    excerpt?: unknown;
-    error?: unknown;
-    sqlstate?: unknown;
-  };
   const str = (v: unknown): string | undefined =>
     typeof v === "string" ? v : undefined;
-  const file = str(ctx.file);
-  const statement = str(ctx.excerpt);
-  const sqlstate = str(ctx.sqlstate);
-  return {
-    ...(file !== undefined ? { file } : {}),
-    ...(statement !== undefined ? { statement } : {}),
-    ...(typeof ctx.line === "number" ? { line: ctx.line } : {}),
-    message: str(ctx.error) ?? errors[0]!.message,
-    ...(sqlstate !== undefined ? { sqlstate } : {}),
-  };
+  const stuck = errors.filter((d) => d.code === "stuck_statement");
+  if (stuck.length === 0) {
+    return errors.length === 0 ? [] : [{ message: errors[0]!.message }];
+  }
+  return stuck.map((d) => {
+    const ctx = (d.context ?? {}) as {
+      file?: unknown;
+      line?: unknown;
+      excerpt?: unknown;
+      error?: unknown;
+      sqlstate?: unknown;
+    };
+    const file = str(ctx.file);
+    const statement = str(ctx.excerpt);
+    const sqlstate = str(ctx.sqlstate);
+    return {
+      ...(file !== undefined ? { file } : {}),
+      ...(statement !== undefined ? { statement } : {}),
+      ...(typeof ctx.line === "number" ? { line: ctx.line } : {}),
+      message: str(ctx.error) ?? d.message,
+      ...(sqlstate !== undefined ? { sqlstate } : {}),
+    };
+  });
 }
 
 function groupDifferences(
