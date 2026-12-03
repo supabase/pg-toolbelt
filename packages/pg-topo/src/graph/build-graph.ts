@@ -385,10 +385,23 @@ export const buildGraph = (
         continue;
       }
 
-      const compatibleProducerIndices = producerIndicesForRequirement(
+      const allCompatibleIndices = producerIndicesForRequirement(
         requiredRef,
         nodes,
-      ).filter((index) => index !== consumerIndex);
+      );
+      // A function calling itself is its own sole compatible match: like an
+      // exact self-match, it needs no edge.
+      if (
+        requiredRef.kind === "function" &&
+        consumer.statementClass === "CREATE_FUNCTION" &&
+        allCompatibleIndices.length === 1 &&
+        allCompatibleIndices[0] === consumerIndex
+      ) {
+        continue;
+      }
+      const compatibleProducerIndices = allCompatibleIndices.filter(
+        (index) => index !== consumerIndex,
+      );
       if (compatibleProducerIndices.length === 1) {
         const producerIndex = compatibleProducerIndices[0];
         if (typeof producerIndex !== "number") {
