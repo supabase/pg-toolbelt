@@ -4,26 +4,31 @@ import { analyzeAndSort } from "../src/analyze-and-sort";
 const cases = [
   {
     name: "grant on routine naming a function",
+    routine: "f",
     privilege: "grant execute on routine app.f() to r;",
     create: "create function app.f() returns int language sql as 'select 1';",
   },
   {
     name: "revoke on routine naming a function",
+    routine: "f",
     privilege: "revoke execute on routine app.f() from r;",
     create: "create function app.f() returns int language sql as 'select 1';",
   },
   {
     name: "grant on routine naming a procedure",
+    routine: "p",
     privilege: "grant execute on routine app.p(int) to r;",
     create: "create procedure app.p(a int) language sql as 'select 1';",
   },
   {
     name: "revoke on routine naming a procedure",
+    routine: "p",
     privilege: "revoke execute on routine app.p(int) from r;",
     create: "create procedure app.p(a int) language sql as 'select 1';",
   },
   {
     name: "grant on routine naming an aggregate",
+    routine: "agg",
     privilege: "grant execute on routine app.agg(int) to r;",
     create:
       "create aggregate app.agg(int) (sfunc = pg_catalog.int4pl, stype = int, initcond = '0');",
@@ -31,7 +36,7 @@ const cases = [
 ];
 
 describe("ON ROUTINE privilege references", () => {
-  for (const { name, privilege, create } of cases) {
+  for (const { name, routine, privilege, create } of cases) {
     test(`${name} depends on the routine it names`, async () => {
       const result = await analyzeAndSort([
         privilege,
@@ -59,7 +64,8 @@ describe("ON ROUTINE privilege references", () => {
             edge.from.filePath === createNode?.id.filePath &&
             edge.to.filePath === privilegeNode?.id.filePath &&
             edge.objectRef?.kind === "function" &&
-            edge.objectRef.schema === "app",
+            edge.objectRef.schema === "app" &&
+            edge.objectRef.name === routine,
         ),
       ).toBe(true);
       expect(
