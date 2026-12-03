@@ -40,6 +40,73 @@ describe("diagnostics", () => {
     );
   });
 
+  test("a function that calls itself does not report the call as unresolved", async () => {
+    const unresolved = async (sql: string) =>
+      (await analyzeAndSort([sql])).diagnostics.filter(
+        (d) => d.code === "UNRESOLVED_DEPENDENCY",
+      );
+
+    expect(
+      await unresolved(
+        "create function public.rp(a int) returns int language plpgsql as $$ begin if a <= 0 then return 0; end if; return public.rp(a - 1); end $$;",
+      ),
+    ).toEqual([]);
+    expect(
+      await unresolved(
+        "create function public.rs(a int) returns int language sql as $$ select case when a <= 0 then 0 else public.rs(a - 1) end $$;",
+      ),
+    ).toEqual([]);
+  });
+
+  test("reports a self-call with extra arguments as unresolved", async () => {
+    const result = await analyzeAndSort([
+      "create function public.rm(a int) returns int language sql as $$ select public.rm(a, 1) $$;",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["function:public:rm:(unknown,int4)"]);
+  });
+
+  test("reports a view that reads itself as unresolved", async () => {
+    const result = await analyzeAndSort([
+      "create view public.v as select * from public.v;",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["table:public:v:"]);
+  });
+
+  test("reports a missing support function named like the aggregate or range type that needs it", async () => {
+    const result = await analyzeAndSort([
+      "create aggregate public.agg(int) (sfunc = public.agg, stype = int);",
+      "create type public.span as range (subtype = numeric, canonical = public.span);",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["function:public:agg:", "function:public:span:"]);
+  });
+
+  test("reports a required procedure that only a same-name function matches", async () => {
+    const result = await analyzeAndSort([
+      "-- pg-topo:requires procedure:public.f(unknown)\ncreate function public.f(a int) returns int language sql as $$ select 0 $$;",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["procedure:public:f:(unknown)"]);
+  });
+
   test("reports unresolved publication for ALTER SUBSCRIPTION ADD PUBLICATION", async () => {
     const result = await analyzeAndSort([
       "alter subscription sub_orders add publication pub_events;",
