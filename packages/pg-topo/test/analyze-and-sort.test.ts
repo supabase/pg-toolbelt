@@ -371,15 +371,19 @@ describe("analyzeAndSort", () => {
     expect(orderedSql).toContain(policy);
   });
 
-  test("keeps input order for independent statements across 11+ inputs", async () => {
+  test("keeps input order for statements and diagnostics across 11+ inputs", async () => {
     const sql = Array.from(
       { length: 12 },
-      (_, i) => `create table public.t${i}(id int);`,
+      (_, i) => `create view public.v${i} as select * from public.missing${i};`,
     );
     const result = await analyzeAndSort(sql);
+    const inputs = sql.map((_, i) => `<input:${i}>`);
 
     expect(result.ordered.map((statement) => statement.id.filePath)).toEqual(
-      sql.map((_, i) => `<input:${i}>`),
+      inputs,
     );
+    expect(
+      result.diagnostics.map((diagnostic) => diagnostic.statementId?.filePath),
+    ).toEqual(inputs);
   });
 });
