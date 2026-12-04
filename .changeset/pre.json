@@ -163,6 +163,8 @@
     "pg-topo-grant-all-in-schema",
     "pg-topo-privilege-payload",
     "pg-topo-privileges-after-cycles",
+    "pg-topo-repeated-if-not-exists",
+    "pg-topo-self-recursive-function",
     "pg-topo-total-ordered",
     "pg18-virtual-generated-columns",
     "pgdelta-cli-version-and-schema-help",
