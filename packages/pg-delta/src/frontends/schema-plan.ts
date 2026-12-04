@@ -10,6 +10,7 @@ import type { Diagnostic } from "../core/diagnostic.ts";
 import type { FactBase } from "../core/fact.ts";
 import type { StableId } from "../core/stable-id.ts";
 import {
+  databaseIdentityObservationUnavailableCode,
   isSameDatabase,
   isSamePostgresLineage,
   observeDatabaseIdentityForMutation,
@@ -101,9 +102,26 @@ export async function probeUnmodeledIdentitiesPinned(
   }
 }
 
+/** Why a schema frontend refused before planning. */
+export type SchemaFrontendErrorCode =
+  | "manifest_mismatch"
+  | "isolated_shadow_required"
+  | "empty_input"
+  | "cluster_ddl"
+  | "identity_unavailable"
+  | "same_database"
+  | "same_lineage"
+  | "default_owner_mismatch"
+  | "shadow_precheck"
+  | "shadow_seed_failed";
+
 export class SchemaFrontendError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(
+    message: string,
+    readonly code: SchemaFrontendErrorCode,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
     this.name = "SchemaFrontendError";
   }
 }
@@ -111,11 +129,14 @@ export class SchemaFrontendError extends Error {
 /** Discriminated result of {@link prepareSchemaFiles}. */
 export type PreparedSchemaFiles =
   | { ok: true; files: SqlFile[]; skipped: { file: string; stmt: string }[] }
-  | { ok: false; message: string };
+  | { ok: false; code: "empty_input" | "cluster_ddl"; message: string };
 
 export interface PrepareSchemaFilesOptions {
   scope: ManagementScope;
   skipClusterDdl?: boolean;
+  /** Accept input with no executable SQL. Only for a caller that never
+   *  applies the plan (e.g. export verification); see the refusal below. */
+  allowEmptyInput?: boolean;
   /** Label used in refusal messages (e.g. a directory path). */
   label?: string;
 }
@@ -135,9 +156,10 @@ export function prepareSchemaFiles(
   const hasExecutableSql = (fs: SqlFile[]): boolean =>
     fs.some((f) => scanTokens(f.sql).length > 0);
 
-  if (!hasExecutableSql(files)) {
+  if (options.allowEmptyInput !== true && !hasExecutableSql(files)) {
     return {
       ok: false,
+      code: "empty_input",
       message: `no executable SQL found under ${label} (${files.length} file(s), all missing/empty/comment-only). Refusing to apply an empty desired state (it would drop every managed object on the target).`,
     };
   }
@@ -154,6 +176,7 @@ export function prepareSchemaFiles(
           .join("\n");
         return {
           ok: false,
+          code: "cluster_ddl",
           message:
             `scope database does not manage cluster-global roles, but found cluster DDL:\n${detail}\n` +
             `Use scope cluster (with an isolated shadow) to manage roles, or skipClusterDdl to skip these statements.`,
@@ -166,9 +189,10 @@ export function prepareSchemaFiles(
         }
         return { ...f, sql: kept };
       });
-      if (!hasExecutableSql(files)) {
+      if (options.allowEmptyInput !== true && !hasExecutableSql(files)) {
         return {
           ok: false,
+          code: "empty_input",
           message: `after skipClusterDdl, no executable database-scope SQL remains under ${label}. Refusing to apply an empty desired state (it would drop every managed object on the target).`,
         };
       }
@@ -213,6 +237,7 @@ export function reconcileSchemaManifest(
   ) {
     throw new SchemaFrontendError(
       `profile "${flags.profileId}" contradicts the export manifest profile (${manifest.profile}); re-export or drop the profile override.`,
+      "manifest_mismatch",
     );
   }
   const profileId = flags.profileId ?? manifest?.profile;
@@ -225,6 +250,7 @@ export function reconcileSchemaManifest(
   ) {
     throw new SchemaFrontendError(
       `scope ${flags.scope} contradicts the export manifest scope (${manifest.scope}); re-export or drop the scope override.`,
+      "manifest_mismatch",
     );
   }
   const scope: ManagementScope = flags.scope ?? manifest?.scope ?? "database";
@@ -237,6 +263,7 @@ export function reconcileSchemaManifest(
   ) {
     throw new SchemaFrontendError(
       `redactSecrets=${flags.redactSecrets} contradicts the export manifest (redactSecrets=${manifest.redactSecrets}); re-export or drop the redaction override.`,
+      "manifest_mismatch",
     );
   }
   const redactSecrets = flags.redactSecrets ?? manifest?.redactSecrets ?? true;
@@ -252,17 +279,20 @@ export function reconcileSchemaManifest(
         throw new SchemaFrontendError(
           `baseline mismatch: the export manifest was produced with baseline digest ${stamped.slice(0, 12)} ` +
             `but the profile now resolves to ${resolved.slice(0, 12)}.`,
+          "manifest_mismatch",
         );
       }
       if (stamped !== undefined) {
         throw new SchemaFrontendError(
           `baseline mismatch: the export manifest was produced with baseline digest ${stamped.slice(0, 12)} ` +
             `but the profile now declares NO baseline.`,
+          "manifest_mismatch",
         );
       }
       throw new SchemaFrontendError(
         `baseline mismatch: the profile declares a baseline (digest ${resolved?.slice(0, 12)}) but the export manifest ` +
           `was produced with NONE.`,
+        "manifest_mismatch",
       );
     }
   }
@@ -284,6 +314,10 @@ export interface PlanSchemaFilesOptions {
   manifest?: ExportManifest;
   redactSecrets?: boolean;
   skipClusterDdl?: boolean;
+  /** Plan input with no executable SQL instead of refusing it. Only for a
+   *  caller that never applies the plan: applied, it drops every managed
+   *  object on the target. */
+  allowEmptyInput?: boolean;
   /** Load mode: dedicated cluster allows role DDL. Default: false (databaseScratch). */
   isolatedShadow?: boolean;
   /** Seed assumed-schema objects into a co-located (fresh) shadow before load. */
@@ -324,6 +358,11 @@ export interface PlanSchemaFilesOptions {
   /** Forwarded to {@link loadSqlFiles}. Default: true (per-statement fallback
    *  after a file-atomic failure). `false` restores whole-file rollback. */
   statementFallback?: boolean;
+  /** A profile extract of the target taken with this profile and redaction
+   *  mode (e.g. `SchemaExportResult.sourceExtract`). Used instead of
+   *  extracting the target again; the caller asserts nothing wrote to the
+   *  target since. */
+  targetExtract?: ExtractResult;
   /** Soft warnings (reorder fallback, ADP caveat, …). */
   onWarning?: (message: string) => void;
   /** Optional rewrite of a ShadowLoadError after reorder (CLI attaches file:line). */
@@ -377,6 +416,25 @@ export interface PlanSchemaFilesResult {
   profile: ResolvedProfile;
 }
 
+async function observeIdentity(
+  pool: Pool,
+  context: string,
+): ReturnType<typeof observeDatabaseIdentityForMutation> {
+  try {
+    return await observeDatabaseIdentityForMutation(pool, context);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      databaseIdentityObservationUnavailableCode(error.cause) !== undefined
+    ) {
+      throw new SchemaFrontendError(error.message, "identity_unavailable", {
+        cause: error.cause,
+      });
+    }
+    throw error;
+  }
+}
+
 /**
  * Plan declarative SQL files against a target using a supplied shadow pool.
  * Does not apply and does not end either pool.
@@ -399,15 +457,17 @@ export async function planSchemaFiles(
   if (pre.scope === "cluster" && options.isolatedShadow !== true) {
     throw new SchemaFrontendError(
       "scope cluster manages cluster-global roles and must run against a dedicated shadow cluster; pass isolatedShadow: true.",
+      "isolated_shadow_required",
     );
   }
 
   const prepared = prepareSchemaFiles(inputFiles, {
     scope: pre.scope,
     skipClusterDdl: options.skipClusterDdl === true,
+    allowEmptyInput: options.allowEmptyInput === true,
   });
   if (!prepared.ok) {
-    throw new SchemaFrontendError(prepared.message);
+    throw new SchemaFrontendError(prepared.message, prepared.code);
   }
   const files = prepared.files;
 
@@ -415,11 +475,11 @@ export async function planSchemaFiles(
   // pools before profile resolution or SQL loading so a target alias cannot be
   // used as its own shadow, and an isolation assertion cannot disable shared-
   // cluster containment on a sibling database from the target lineage.
-  const targetIdentity = await observeDatabaseIdentityForMutation(
+  const targetIdentity = await observeIdentity(
     targetPool,
     "planSchemaFiles target safety",
   );
-  const shadowIdentity = await observeDatabaseIdentityForMutation(
+  const shadowIdentity = await observeIdentity(
     shadowPool,
     "planSchemaFiles shadow safety",
   );
@@ -431,6 +491,7 @@ export async function planSchemaFiles(
           `A physically cloned shadow (e.g. a warm shadow cache restored from a PGDATA snapshot of the target cluster) inherits the target's ` +
           `system identifier and database OIDs and reports as the same database here; if the shadow is known to be a separate server, ` +
           `pass allowSameDatabaseIdentity: true to bypass this check`,
+        "same_database",
       );
     }
     options.onWarning?.(
@@ -454,6 +515,7 @@ export async function planSchemaFiles(
     throw new SchemaFrontendError(
       "planSchemaFiles: an isolated shadow requires a different PostgreSQL lineage; the supplied shadow shares the target lineage " +
         "(same-lineage sibling databases are not covered by allowSameDatabaseIdentity)",
+      "same_lineage",
     );
   }
 
@@ -486,6 +548,7 @@ export async function planSchemaFiles(
           `the export's default owner "${mdo}" does not match the target ` +
             `connection role "${cu}". Objects the export left implicitly owned by "${mdo}" ` +
             `would reload owned by "${cu}", producing spurious ownership drift.`,
+          "default_owner_mismatch",
         );
       }
       const scu = (
@@ -496,6 +559,7 @@ export async function planSchemaFiles(
           `the export's default owner "${mdo}" does not match the shadow ` +
             `connection role "${scu}". Objects the export left implicitly owned by "${mdo}" ` +
             `would load into the shadow owned by "${scu}", producing spurious ownership drift.`,
+          "default_owner_mismatch",
         );
       }
       applyDefaultOwner = mdo;
@@ -534,14 +598,25 @@ export async function planSchemaFiles(
         `${matched.length} file(s) contain ${handler.extension} statements ` +
           `(${matched.map((f) => f.name).join(", ")}) but the shadow database cannot ` +
           `execute them: ${verdict.reason}.`,
+        "shadow_precheck",
       );
     }
   }
 
   // Extract the target during the shadow load, unless they share a cluster:
   // the load can write cluster-wide catalogs (roles) the extract reads.
-  let targetExtract: Promise<ExtractResult> | undefined;
-  if (isSamePostgresLineage(targetIdentity, shadowIdentity)) {
+  let targetExtract: Promise<ExtractResult> | undefined =
+    options.targetExtract === undefined
+      ? undefined
+      : // copy: diagnostics are appended to below, and the caller owns the array
+        Promise.resolve({
+          ...options.targetExtract,
+          diagnostics: [...options.targetExtract.diagnostics],
+        });
+  if (
+    targetExtract === undefined &&
+    isSamePostgresLineage(targetIdentity, shadowIdentity)
+  ) {
     targetExtract = ctx.extract(targetPool, { redactSecrets });
     await targetExtract;
   }
@@ -589,6 +664,7 @@ export async function planSchemaFiles(
           const msg = e instanceof Error ? e.message : String(e);
           throw new SchemaFrontendError(
             `Failed to seed the co-located shadow with the target's assumed-schema objects: ${msg}`,
+            "shadow_seed_failed",
           );
         } finally {
           seedClient.release();
