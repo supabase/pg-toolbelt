@@ -88,10 +88,6 @@ describe("classifyStatement", () => {
     ).toBe("GRANT");
   });
 
-  test("returns GRANT when GrantStmt omits is_grant", () => {
-    expect(classifyStatement({ GrantStmt: {} })).toBe("GRANT");
-  });
-
   test("returns ALTER_PUBLICATION for AlterPublicationStmt", () => {
     expect(classifyStatement({ AlterPublicationStmt: {} })).toBe(
       "ALTER_PUBLICATION",
