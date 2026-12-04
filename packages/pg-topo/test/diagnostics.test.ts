@@ -107,6 +107,18 @@ describe("diagnostics", () => {
     ).toEqual(["procedure:public:f:(unknown)"]);
   });
 
+  test("reports a requirement a function annotates on itself that only a longer overload matches", async () => {
+    const result = await analyzeAndSort([
+      "-- pg-topo:requires function:public.f(int4)\ncreate function public.f(a int, b int) returns int language sql as $$ select 0 $$;",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["function:public:f:(int4)"]);
+  });
+
   test("reports unresolved publication for ALTER SUBSCRIPTION ADD PUBLICATION", async () => {
     const result = await analyzeAndSort([
       "alter subscription sub_orders add publication pub_events;",

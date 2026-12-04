@@ -390,10 +390,14 @@ export const buildGraph = (
         nodes,
       );
       // A function calling itself is its own sole compatible match: like an
-      // exact self-match, it needs no edge.
+      // exact self-match, it needs no edge. An explicit `pg-topo:requires`
+      // keeps the normal path.
       if (
         requiredRef.kind === "function" &&
         consumer.statementClass === "CREATE_FUNCTION" &&
+        !consumer.annotations.requires.some(
+          (ref) => objectRefKey(ref) === requiredKey,
+        ) &&
         allCompatibleIndices.length === 1 &&
         allCompatibleIndices[0] === consumerIndex
       ) {
