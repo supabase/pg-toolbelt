@@ -95,16 +95,16 @@ describe("diagnostics", () => {
     ).toEqual(["function:public:agg:", "function:public:span:"]);
   });
 
-  test("reports a required procedure that only a same-name function matches", async () => {
+  test("reports a table read that only the function's own annotated view matches", async () => {
     const result = await analyzeAndSort([
-      "-- pg-topo:requires procedure:public.f(unknown)\ncreate function public.f(a int) returns int language sql as $$ select 0 $$;",
+      "-- pg-topo:provides view:public.x\ncreate function public.f() returns int language sql as $$ select count(*)::int from public.x $$;",
     ]);
 
     expect(
       result.diagnostics
         .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
         .map((d) => d.details?.requiredObjectKey),
-    ).toEqual(["procedure:public:f:(unknown)"]);
+    ).toEqual(["table:public:x:"]);
   });
 
   test("reports a requirement a function annotates on itself that only a longer overload matches", async () => {
