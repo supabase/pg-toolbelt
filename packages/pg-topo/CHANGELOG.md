@@ -1,5 +1,12 @@
 # @supabase/pg-topo
 
+## 1.0.0-alpha.10
+
+### Patch Changes
+
+- 2591f8a: Treat a `create … if not exists` statement repeated across files (for example `create schema if not exists app;` at the top of each file) as one object instead of reporting `DUPLICATE_PRODUCER`. Statements that use the object are ordered after every copy. A plain `create` next to an `if not exists` one, or two `if not exists` statements that differ, still report the duplicate.
+- 98b4abf: A function that calls itself no longer gets an `UNRESOLVED_DEPENDENCY` when it is the only definition matching the call.
+
 ## 1.0.0-alpha.9
 
 ### Patch Changes
