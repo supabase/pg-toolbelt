@@ -55,6 +55,8 @@ export interface ActionEmitterInput {
   /** from ReplacementExpansion */
   replaceIds: ReadonlySet<string>;
   dropRootOf: ReadonlyMap<string, string>;
+  migrations: ReadonlyMap<string, readonly Fact[]>;
+  recreatedInPlace: ReadonlySet<string>;
   /** from ChangeSet */
   acceptedRenames: readonly AcceptedRename[];
   deltas: readonly Delta[];
@@ -118,6 +120,8 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     setsByFact,
     replaceIds,
     dropRootOf,
+    migrations,
+    recreatedInPlace,
     acceptedRenames,
     deltas,
     params,
@@ -502,6 +506,26 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     }
   }
 
+  // A fact its own alter re-creates in place (an enum value-set rebuild) comes
+  // back with none of its satellites, like a replace: replay them from the
+  // projected target after that alter. Their own deltas are then skipped, as
+  // under a replace.
+  for (const key of recreatedInPlace) {
+    const fact = projectedDesired.getByEncoded(key);
+    if (fact === undefined) continue;
+    for (const child of projectedDesired.childrenOf(fact.id)) {
+      if (ruleFlag(child.id.kind, "metadata") !== true) continue;
+      const childKey = encodeId(child.id);
+      if (added.has(childKey) || producerOf.has(childKey)) continue;
+      recreatedByReplace.add(childKey);
+      const first = actions.length;
+      emitCreate(child, projectedDesired);
+      for (let i = first; i < actions.length; i++) {
+        softAfter.set(i, new Set([key]));
+      }
+    }
+  }
+
   // Overlay ADP wipes: export-only. The load dest can inject defaults the
   // pristine source never had; DB-to-DB source already is the live target.
   for (const tuple of overlayAdpWipes) {
@@ -593,6 +617,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
   const hygieneTargets: Fact[] = [...added.values()];
   for (const key of [
     ...replaceIds,
+    ...recreatedInPlace,
     ...recreatedByReplace,
     ...inlinedByReplace,
   ]) {
@@ -676,6 +701,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     // rule table (`defaclObjtype`); absent → no default ACLs of its own
     const objtype = ruleFlag(fact.id.kind, "defaclObjtype");
     if (objtype !== undefined) {
+      const first = actions.length;
       hygieneFor(
         fact.id,
         objtype,
@@ -683,6 +709,12 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
         ownerOf(fact.id) ?? defaultOwner,
         fact.id,
       );
+      const key = encodeId(fact.id);
+      if (recreatedInPlace.has(key)) {
+        for (let i = first; i < actions.length; i++) {
+          softAfter.set(i, new Set([key]));
+        }
+      }
     }
     // An identity column materializes its backing sequence, which receives
     // SEQUENCES default grants the same way; the sequence is not a fact, so its
@@ -801,11 +833,35 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
         s.to,
         projectedDesired,
         source,
+        staysInPlace,
       );
       for (const spec of Array.isArray(specs) ? specs : [specs]) {
         pushAction("alter", spec, {
           subject: fact.id,
           change: { kind: "attribute", name: s.attr },
+          consumes: [fact.id],
+        });
+      }
+    }
+  }
+
+  // surviving facts moved off a re-created dependency and back
+  // (rules/dependent-reactions `migrate`, rendered by the dependent's rule)
+  for (const [key, dependencies] of migrations) {
+    const fact = projectedDesired.getByEncoded(key);
+    if (fact === undefined) continue;
+    const migrate = rulesForId(fact.id).migrateAcross;
+    if (migrate === undefined) {
+      throw new Error(
+        `rule table: kind '${fact.id.kind}' is migrated across a dependency but has no migrateAcross (${key})`,
+      );
+    }
+    for (const dependency of dependencies) {
+      const { before, after } = migrate(fact, dependency);
+      for (const spec of [...before, ...after]) {
+        pushAction("alter", spec, {
+          subject: fact.id,
+          change: { kind: "dependency", on: dependency.id },
           consumes: [fact.id],
         });
       }
@@ -916,7 +972,11 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     // this, a function/type/table whose body/definition changed is silently
     // re-owned to whoever runs the migration (regression: Supabase auth.uid() et
     // al., owned by supabase_auth_admin, reverted to the applier after replace).
-    for (const key of [...replaceIds, ...recreatedByReplace]) {
+    for (const key of [
+      ...replaceIds,
+      ...recreatedInPlace,
+      ...recreatedByReplace,
+    ]) {
       if (ownerEmitted.has(key)) continue;
       const fact = projectedDesired.getByEncoded(key);
       if (!fact) continue;
@@ -934,7 +994,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
             `grant membership or apply as a member/superuser`,
         );
       }
-      pushAction(
+      const index = pushAction(
         "alter",
         {
           sql: `${ownerAlterPrefix(fact)} OWNER TO ${qid(roleName)}`,
@@ -946,6 +1006,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
           consumes: [fact.id],
         },
       );
+      if (recreatedInPlace.has(key)) softAfter.set(index, new Set([key]));
     }
   }
 

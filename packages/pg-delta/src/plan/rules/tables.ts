@@ -23,10 +23,6 @@ export const tableRules: Record<string, KindRules> = {
     weight: 4,
     cascadesToChildren: true,
     namesRelation: () => true,
-    // Partitions / INHERITS children are parented at the schema, not the
-    // parent table. Incoming inherit `depends` must force-rebuild them when
-    // the parent is replaced (DROP TABLE cascades them away).
-    rebuildable: true,
     defaclObjtype: "r",
     followsRenames: { parentTable: "table", inheritsAlso: "table" },
     rename: renameRule((fact) => {
@@ -267,6 +263,30 @@ export const tableRules: Record<string, KindRules> = {
         change.attrs.has("collation");
       return blocked ? fact.parent : undefined;
     },
+    // A column keeps its data across a re-created collation: it moves to the
+    // database default before the DROP COLLATION and back after the CREATE.
+    // Same type, so PostgreSQL relabels instead of rewriting; the index
+    // rebuild it still does is declared as a rewrite.
+    migrateAcross: (fact, dependency) => {
+      const { schema, table, column } = columnRef(fact);
+      const target = `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} TYPE ${str(p(fact, "type"))}`;
+      return {
+        before: [
+          {
+            sql: `${target} COLLATE pg_catalog."default"`,
+            releases: [dependency.id],
+            rewriteRisk: true,
+          },
+        ],
+        after: [
+          {
+            sql: `${target} COLLATE ${str(p(fact, "collation"))}`,
+            consumes: [dependency.id],
+            rewriteRisk: true,
+          },
+        ],
+      };
+    },
     rename: (fact, to) => {
       const { schema, table, column } = columnRef(fact);
       return {
@@ -468,18 +488,7 @@ export const tableRules: Record<string, KindRules> = {
           }
           return specs;
         },
-        // PostgreSQL rejects ALTER COLUMN … TYPE while a view, rule,
-        // policy, or trigger references the column (0A000). Those dependents
-        // must be dropped before the alter and recreated after; indexes and
-        // constraints are NOT force-rebuilt (PG rebuilds them itself, and
-        // dropping a PK with dependent FKs would cascade harmfully).
-        rebuildsDependents: () => [
-          "view",
-          "materializedView",
-          "rule",
-          "policy",
-          "trigger",
-        ],
+        dependentTransition: () => "retyped",
       },
       notNull: {
         alter: (fact, _from, to, view) => {
@@ -590,7 +599,6 @@ export const tableRules: Record<string, KindRules> = {
   default: {
     weight: 6,
     cascadesToChildren: true,
-    rebuildable: true,
     create: (fact) => {
       const { schema, table, column } = columnRef(fact);
       return [

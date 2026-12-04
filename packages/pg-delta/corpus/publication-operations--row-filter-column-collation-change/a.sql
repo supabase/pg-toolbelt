@@ -1,0 +1,2 @@
+CREATE TABLE t (id int PRIMARY KEY, c text COLLATE "C");
+CREATE PUBLICATION p FOR TABLE t WHERE (c IS NOT NULL) WITH (publish = 'insert');
