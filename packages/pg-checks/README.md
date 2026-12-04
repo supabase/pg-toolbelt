@@ -62,10 +62,10 @@ const result = parseInTransactionWarnRead(responseRows, policy); // { findings }
   one `DO` block, restore. The `DO` saves and restores `search_path` (`''` for
   splinter) and `pgrst.db_schemas` (the exposed schemas) itself. A finding at
   `error` raises `SB001` with
-  `DETAIL = {"errors": [...], "warnings": [...], "warning_count": n}` (full
-  splinter rows). `warnings` keeps at most `DETAIL_WARNING_LIMIT` (50) rows so a
-  project with hundreds of warnings does not send a DETAIL of hundreds of KB;
-  `warning_count` counts them all. A check over its timeout raises `SB002`.
+  `DETAIL = {"errors": [...], "warnings": []}` (full splinter rows). The block
+  evaluates only rules at `error`, so a slow warn scan cannot raise `SB002`;
+  warnings come from the read after commit. A check over its timeout raises
+  `SB002`.
 - In-transaction warn read: the same save/`SET LOCAL`/`DO` shape, but the `DO`
   never raises from the lint: it catches `query_canceled` and `others` and stores
   `{"findings": [...]}` or `{"read_error": "<sqlstate>: <message>"}` in

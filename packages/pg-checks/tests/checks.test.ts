@@ -5,7 +5,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type pg from "pg";
-import { buildCheckBlock, resolvePolicy } from "../src/index.ts";
+import { RULES, buildCheckBlock, resolvePolicy } from "../src/index.ts";
 import { applyMigrationLikeCli, readFindings } from "./cli-executor.ts";
 import {
   SUPABASE_IMAGES,
@@ -87,19 +87,17 @@ describe.each(majors)("supabase/postgres %s", (major) => {
     expect(await historyRows(version)).toBe(0);
   });
 
-  test("a blocked file caps the warnings in DETAIL and counts them all", async () => {
+  test("a blocked file carries no warnings: the check evaluates only rules at error", async () => {
     const { schema, version, exposedSchemas } = await fixture();
     const result = await applyMigrationLikeCli(
       client,
       {
         version,
-        name: "many_warnings",
+        name: "warn_not_in_check",
         statements: [
           `create table ${schema}.t (id int primary key)`,
-          ...Array.from({ length: 60 }, (_, i) => [
-            `create table ${schema}.w${i} (id int primary key)`,
-            `alter table ${schema}.w${i} enable row level security`,
-          ]).flat(),
+          `create table ${schema}.w (id int primary key)`,
+          `alter table ${schema}.w enable row level security`,
         ],
       },
       errorOn("rls_disabled_in_public"),
@@ -107,9 +105,8 @@ describe.each(majors)("supabase/postgres %s", (major) => {
     );
     expect(result.outcome).toBe("blocked");
     if (result.outcome !== "blocked" || result.check.kind !== "blocked") return;
-    expect(result.check.warnings).toHaveLength(50);
-    // rls_enabled_no_policy checks every schema, so earlier tests add to the count.
-    expect(result.check.warningCount).toBeGreaterThanOrEqual(60);
+    expect(result.check.warnings).toEqual([]);
+    expect(result.check.warningCount).toBe(0);
   });
 
   test("the same block through pg-meta's role and a one-string begin/commit batch", async () => {
@@ -338,12 +335,42 @@ commit;`,
     expect(result.check.errors.map((f) => [f.rule, f.name])).toEqual([
       ["policy_exists_rls_disabled", "t"],
     ]);
-    const open = errorOn("rls_disabled_in_public", {
-      policy_exists_rls_disabled: "off",
-      exclude: { rls_disabled_in_public: [`${schema}.t`] },
-    });
-    const findings = await readFindings(client, open, exposedSchemas);
-    expect(findings.filter((f) => f.schema === schema)).toEqual([]);
+    // The blocked file rolled back, so commit t under a warn-only policy to
+    // give the read something to report or drop.
+    const applied = await applyMigrationLikeCli(
+      client,
+      {
+        version,
+        name: "per-rule-applied",
+        statements: [
+          `create table ${schema}.t (id int primary key)`,
+          `create policy p on ${schema}.t using (true)`,
+        ],
+      },
+      resolvePolicy({}),
+      { exposedSchemas },
+    );
+    expect(applied.outcome).toBe("applied");
+    const rlsOnly = { policy_exists_rls_disabled: "off" };
+    const unexcluded = await readFindings(
+      client,
+      errorOn("rls_disabled_in_public", rlsOnly),
+      exposedSchemas,
+    );
+    expect(
+      unexcluded
+        .filter((f) => f.schema === schema)
+        .map((f) => [f.rule, f.name]),
+    ).toEqual([["rls_disabled_in_public", "t"]]);
+    const excluded = await readFindings(
+      client,
+      errorOn("rls_disabled_in_public", {
+        ...rlsOnly,
+        exclude: { rls_disabled_in_public: [`${schema}.t`] },
+      }),
+      exposedSchemas,
+    );
+    expect(excluded.filter((f) => f.schema === schema)).toEqual([]);
   });
 
   test("a check over its timeout fails closed with SB002 and rolls back", async () => {
@@ -355,7 +382,9 @@ commit;`,
         name: "slow",
         statements: [`create table ${schema}.t (id int primary key)`],
       },
-      errorOn("rls_disabled_in_public"),
+      // Every rule at error: the check only evaluates error rules, and one rule
+      // can finish inside 1 ms.
+      resolvePolicy(Object.fromEntries(RULES.map((rule) => [rule, "error"]))),
       { exposedSchemas, timeoutMs: 1 },
     );
     expect(result.outcome).toBe("timed_out");
@@ -462,7 +491,8 @@ commit;`,
     expect(
       findings
         .filter((f) => f.schema === schema)
-        .map((f) => [f.severity, f.name]),
+        .map((f) => [f.severity, f.name])
+        .sort(([, a], [, b]) => String(a).localeCompare(String(b))),
     ).toEqual([
       ["error", "t"],
       ["error", "u"],

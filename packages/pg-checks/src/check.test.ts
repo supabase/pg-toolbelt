@@ -55,15 +55,17 @@ describe("buildCheckBlock", () => {
       "select pg_catalog.set_config('statement_timeout', pg_catalog.current_setting('sbc.statement_timeout'), true)",
     );
     const check = statements[2] ?? "";
-    expect(check).toContain(lintUnion(allButSearchPath));
-    expect(rulesSent(check)).toEqual(allButSearchPath);
-    const outside = check.replace(lintUnion(allButSearchPath), "<splinter>");
+    // Warn rules stay out of the blocking DO: a slow warn scan must not raise SB002.
+    expect(check).toContain(lintUnion(["rls_disabled_in_public"]));
+    expect(rulesSent(check)).toEqual(["rls_disabled_in_public"]);
+    const outside = check.replace(
+      lintUnion(["rls_disabled_in_public"]),
+      "<splinter>",
+    );
     expect(outside).toContain(
       "pg_catalog.set_config('pgrst.db_schemas', 'public,app', true)",
     );
-    expect(outside).toContain(
-      "filter (where l.name = any(array['rls_disabled_in_public']::pg_catalog.text[]))",
-    );
+    expect(outside).toContain("'warnings', '[]'::pg_catalog.jsonb");
     expect(outside).toContain(
       "array['rls_disabled_in_public']::pg_catalog.text[], array['public']::pg_catalog.text[], array['o''brien']::pg_catalog.text[]) as x(rule, schema, name)",
     );

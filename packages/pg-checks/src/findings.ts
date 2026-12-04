@@ -30,9 +30,9 @@ export type CheckError =
   | {
       readonly kind: "blocked";
       readonly errors: Finding[];
-      /** At most `DETAIL_WARNING_LIMIT` rows; see {@link warningCount}. */
+      /** Empty from the check block, which evaluates only rules at `error`. */
       readonly warnings: Finding[];
-      /** Every warning finding, including those cut from {@link warnings}. */
+      /** Number of warning findings in the DETAIL; `warnings.length` when absent. */
       readonly warningCount: number;
     }
   | { readonly kind: "timed_out"; readonly message: string };
@@ -44,7 +44,7 @@ export interface FileResult {
   readonly file: string;
   readonly outcome: FileOutcome;
   readonly errors: readonly Finding[];
-  /** At most `DETAIL_WARNING_LIMIT` rows on a blocked file; see {@link warningCount}. */
+  /** Empty on a blocked file: the check block evaluates only rules at `error`. */
   readonly warnings: readonly Finding[];
   readonly warningCount: number;
 }

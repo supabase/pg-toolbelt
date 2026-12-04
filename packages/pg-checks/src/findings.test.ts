@@ -201,7 +201,7 @@ describe("parseFindings", () => {
             "kind": "statement",
             "label": "Use the caller's permissions",
             "sql": "alter view public.v set (security_invoker = on);",
-            "why": "public.v then reads its tables with the caller's permissions and RLS, so callers need privileges on the underlying tables or get "permission denied". Grant only what the view exposed, and protect rows with RLS policies, or keep the view in a schema the API does not expose.",
+            "why": "public.v then reads its tables with the caller's permissions and RLS, so callers need privileges on the underlying tables or get "permission denied". Grant only what the view exposed, and protect rows with RLS policies, or keep the view in a schema the API does not expose. Also check the views it reads from: an inner view without security_invoker still bypasses RLS, even in a schema the API does not expose.",
           },
         ],
         "sensitive_columns_exposed": [
@@ -212,7 +212,7 @@ describe("parseFindings", () => {
       "alter table public.users enable row level security;
       create policy "owner access" on public.users for all to authenticated using (auth.uid() = <owner_column>) with check (auth.uid() = <owner_column>);"
       ,
-            "why": "public.users has sensitive columns and no RLS; enable it and add policies for the roles that need access.",
+            "why": "public.users has sensitive columns and no RLS; enable it and add policies for the roles that need access. The owner policy fits only when owners may read every column of their own rows; for data only the server should see, use "Move the sensitive columns".",
           },
           {
             "kind": "guidance",

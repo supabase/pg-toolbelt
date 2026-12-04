@@ -110,11 +110,14 @@ create function ${schema}.f() returns int language sql as 'select 1'`;
             },
           ),
         );
-        if (response.status !== 200 && attempt < 5) {
+        const current = await state(schema, version);
+        if (response.status !== 200) {
+          // The cancel hit before the handler existed: nothing may be committed.
           expect(JSON.stringify(response.body)).toContain("57014");
-          continue;
+          expect(current).toEqual({ t: false, history: 0 });
+          if (attempt < 5) continue;
+          throw new Error("the read never reached its handler in 5 attempts");
         }
-        expect(response.status).toBe(200);
         const result = parseInTransactionWarnRead(
           rowsOf(response.body),
           policy,
@@ -122,7 +125,7 @@ create function ${schema}.f() returns int language sql as 'select 1'`;
         expect(result).toEqual({
           readError: "57014: canceling statement due to statement timeout",
         });
-        expect(await state(schema, version)).toEqual({ t: true, history: 1 });
+        expect(current).toEqual({ t: true, history: 1 });
         return;
       }
     });

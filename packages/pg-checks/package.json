@@ -15,6 +15,7 @@
     "dist",
     "src",
     "!src/**/*.test.ts",
+    "!src/vendor/splinter.sql",
     "LICENSE"
   ],
   "type": "module",
