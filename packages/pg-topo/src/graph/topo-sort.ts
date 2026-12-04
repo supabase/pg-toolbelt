@@ -1,5 +1,6 @@
 import type { StatementClass } from "../classify/classify-statement.ts";
 import type { PhaseTag, StatementNode } from "../model/types.ts";
+import { compareFilePaths } from "../utils/compare-file-paths.ts";
 
 type TopoSortResult = {
   orderedIndices: number[];
@@ -93,7 +94,7 @@ export const compareStatementIndices = (
     return classDelta;
   }
 
-  const pathDelta = left.id.filePath.localeCompare(right.id.filePath);
+  const pathDelta = compareFilePaths(left.id.filePath, right.id.filePath);
   if (pathDelta !== 0) {
     return pathDelta;
   }
