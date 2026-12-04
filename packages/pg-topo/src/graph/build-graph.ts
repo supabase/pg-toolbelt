@@ -464,6 +464,20 @@ export const buildGraph = (
           (consumerFingerprint === undefined ||
             ifNotExistsStatements.get(index) !== consumerFingerprint),
       );
+      // A function calling itself is its own sole compatible match: like an
+      // exact self-match, it needs no edge. An explicit `pg-topo:requires`
+      // keeps the normal path.
+      if (
+        requiredRef.kind === "function" &&
+        consumer.statementClass === "CREATE_FUNCTION" &&
+        !consumer.annotations.requires.some(
+          (ref) => objectRefKey(ref) === requiredKey,
+        ) &&
+        compatibleIndices.length === 1 &&
+        compatibleIndices[0] === consumerIndex
+      ) {
+        continue;
+      }
       if (compatibleProducerIndices.length === 1) {
         const producerIndex = compatibleProducerIndices[0];
         if (typeof producerIndex !== "number") {

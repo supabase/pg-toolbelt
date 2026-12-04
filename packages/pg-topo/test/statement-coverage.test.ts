@@ -574,6 +574,17 @@ describe("statement coverage", () => {
     expect(viewIndex).toBeGreaterThan(fn2Index);
   });
 
+  test("keeps the edge to another overload when a call also matches the calling function", async () => {
+    const result = await analyzeAndSort([
+      "create function public.ro(a int) returns int language sql as $$ select public.ro(lower('X'::text)) $$;",
+      "create function public.ro(a text) returns int language sql as $$ select 1 $$;",
+    ]);
+
+    expect(
+      result.graph.edges.map(({ from, to }) => [from.filePath, to.filePath]),
+    ).toEqual([["<input:1>", "<input:0>"]]);
+  });
+
   test("resolves overloads from explicit casted call-site signatures", async () => {
     const result = await analyzeAndSort([
       "create schema app;",
