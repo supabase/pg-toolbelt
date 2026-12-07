@@ -238,6 +238,7 @@ export const analyzeAndSort = async (
       statementClass,
       parsedStatement.ast,
       parsedStatement.annotations,
+      parsedStatement.plpgsqlHydrated,
     );
 
     runtimeRequireKeys.push(
