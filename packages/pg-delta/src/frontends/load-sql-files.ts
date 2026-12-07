@@ -114,11 +114,23 @@ const RAW_FALLBACK_ALLOWLIST: RegExp[] = [
  * CONCURRENTLY) is re-run RAW on the throwaway shadow, detected by effect
  * (SQLSTATE 25001); its real error, if any, still surfaces to the caller.
  */
+export const __aclProbe: {
+  hook?: {
+    wants(sql: string): boolean;
+    snap(client: PoolClient): Promise<unknown>;
+    record(sql: string, before: unknown, after: unknown): void;
+  };
+} = {};
 async function applyFile(client: PoolClient, sql: string): Promise<void> {
   try {
     await client.query("BEGIN");
+    const h = __aclProbe.hook;
+    const probed = h !== undefined && h.wants(sql);
+    const before = probed ? await h.snap(client) : undefined;
     await client.query(sql);
+    const after = probed ? await h.snap(client) : undefined;
     await client.query("COMMIT");
+    if (probed) h.record(sql, before, after);
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {});
     if (isNonTransactional(error)) {
