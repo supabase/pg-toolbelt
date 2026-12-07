@@ -120,8 +120,8 @@ describe("parseFindings", () => {
           {
             "kind": "statement",
             "label": "Revoke API access",
-            "sql": "revoke select on public.members from public, anon, authenticated;",
-            "why": "public.members exposes auth.users to the API; anon, authenticated and PUBLIC can no longer read it. Grants through other roles they inherit from are not covered.",
+            "sql": "revoke all on public.members from public, anon, authenticated;",
+            "why": "public.members exposes auth.users to the API; anon, authenticated and PUBLIC can no longer read or write through it. Grants through other roles they inherit from are not covered.",
           },
           {
             "kind": "guidance",

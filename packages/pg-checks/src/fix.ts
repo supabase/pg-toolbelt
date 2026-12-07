@@ -158,8 +158,8 @@ export function fixesFor(
       return [
         statement(
           "Revoke API access",
-          `revoke select on ${object} from public, anon, authenticated;`,
-          `${object} exposes auth.users to the API; anon, authenticated and PUBLIC can no longer read it. Grants through other roles they inherit from are not covered.`,
+          `revoke all on ${object} from public, anon, authenticated;`,
+          `${object} exposes auth.users to the API; anon, authenticated and PUBLIC can no longer read or write through it. Grants through other roles they inherit from are not covered.`,
         ),
         guidance(
           "Use a profiles table",
