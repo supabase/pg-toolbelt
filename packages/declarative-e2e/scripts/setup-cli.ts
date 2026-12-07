@@ -7,7 +7,7 @@
  * that checkout (local edits and untracked files are lost), so it only reuses a directory
  * this script cloned and refuses any other existing checkout.
  *
- * Requires git, pnpm, npm, and bun on PATH.
+ * Requires git, npm, and bun on PATH.
  */
 import { $ } from "bun";
 import {
@@ -70,11 +70,19 @@ if (pinned === undefined) {
 }
 cliPackage.devDependencies["@supabase/pg-delta"] = `file:${tarballPath}`;
 await writeFile(cliPackagePath, `${JSON.stringify(cliPackage, null, 2)}\n`);
+// Install with the pnpm release the checkout pins: an older pnpm ignores newer workspace settings
+// and resolves a tree the CLI's `prepare` script rejects.
+const cliRoot = JSON.parse(
+  await readFile(path.join(cliDir, "package.json"), "utf8"),
+);
+const pnpmVersion = cliRoot.devEngines?.packageManager?.version ?? "latest";
 // The checkout ships a mise.toml; mise refuses untrusted configs, so skip it rather than trust it.
-await $`pnpm install --no-frozen-lockfile`.cwd(cliDir).env({
-  ...process.env,
-  MISE_IGNORED_CONFIG_PATHS: path.join(cliDir, "mise.toml"),
-});
+await $`npx --yes pnpm@${pnpmVersion} install --no-frozen-lockfile`
+  .cwd(cliDir)
+  .env({
+    ...process.env,
+    MISE_IGNORED_CONFIG_PATHS: path.join(cliDir, "mise.toml"),
+  });
 
 /** Hashes every file under `dir`, keyed by relative path. */
 async function treeDigest(dir: string): Promise<string> {

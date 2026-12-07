@@ -8,7 +8,7 @@ role, the CLI's shadow databases and baselines, and OrioleDB.
 
 ## Run
 
-Requires Docker, git, pnpm, and bun.
+Requires Docker, git, npm, and bun.
 
 ```sh
 cd packages/declarative-e2e
