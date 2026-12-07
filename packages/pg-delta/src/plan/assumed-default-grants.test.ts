@@ -2,8 +2,8 @@
  * Overlay assumedDefaultGrants: REVOKE injectees the desired ACL does not keep.
  * No Docker — hand-built fact bases.
  */
-import { describe, expect, test } from "bun:test";
-import { buildFactBase, type Fact } from "../core/fact.ts";
+import { describe, expect, spyOn, test } from "bun:test";
+import { buildFactBase, type Fact, FactBase } from "../core/fact.ts";
 import type { Payload } from "../core/hash.ts";
 import type { StableId } from "../core/stable-id.ts";
 import type { AssumedDefaultGrant } from "../policy/policy.ts";
@@ -372,5 +372,52 @@ describe("projected-ADP hygiene under default-owner projection", () => {
     expect(sql).not.toContain(
       `REVOKE ALL ON TABLE "app"."t2" FROM "authenticated"`,
     );
+  });
+
+  test("hygiene scans projected facts once, not once per created table", () => {
+    const facts = spyOn(FactBase.prototype, "facts");
+    const planTables = (n: number) => {
+      const desired = buildFactBase(
+        [
+          { id: postgres, payload: {} },
+          { id: authenticated, payload: {} },
+          { id: app, payload: {} },
+          {
+            id: adp,
+            parent: app,
+            payload: { privileges: ["SELECT"], grantable: [] },
+          },
+          ...Array.from(
+            { length: n },
+            (_, i): Fact => ({
+              id: { kind: "table", schema: "app", name: `t${i}` },
+              parent: app,
+              payload: tablePayload(),
+            }),
+          ),
+        ],
+        [{ from: app, to: postgres, kind: "owner" }],
+      );
+      facts.mockClear();
+      const p = plan(buildFactBase([], []), desired, {
+        assumedRoles: ["postgres", "authenticated"],
+        scope: "database",
+        defaultOwner: "postgres",
+      });
+      return {
+        calls: facts.mock.calls.length,
+        sql: p.actions.map((a) => a.sql).join("\n"),
+      };
+    };
+    try {
+      const one = planTables(1);
+      const many = planTables(20);
+      expect(many.calls).toBe(one.calls);
+      expect(many.sql).toContain(
+        `REVOKE ALL ON TABLE "app"."t19" FROM "authenticated"`,
+      );
+    } finally {
+      facts.mockRestore();
+    }
   });
 });
