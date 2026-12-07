@@ -1,0 +1,11 @@
+{
+  "policy": {
+    "id": "runtime-partitions-unmanaged",
+    "filter": [
+      {
+        "match": { "partitionOf": { "schema": "app", "name": "events" } },
+        "action": "exclude"
+      }
+    ]
+  }
+}

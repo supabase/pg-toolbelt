@@ -103,6 +103,20 @@ async function runCompactModes(
   }
 }
 
+/** Partitioned parent indexes (relkind 'I') that are not valid: some
+ *  partition has no attached child index. */
+async function invalidPartitionedIndexes(pool: pg.Pool): Promise<string[]> {
+  const { rows } = await pool.query<{ name: string }>(
+    `SELECT format('%I.%I', n.nspname, c.relname) AS name
+       FROM pg_index i
+       JOIN pg_class c ON c.oid = i.indexrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind = 'I' AND NOT i.indisvalid
+      ORDER BY 1`,
+  );
+  return rows.map((r) => r.name);
+}
+
 async function proveOn(
   name: string,
   scenarioName: string,
@@ -264,6 +278,25 @@ async function proveOn(
           .join("\n");
         throw new Error(
           `[${name}] proof failed\ndrift:\n${drift}\ndata:\n${data}\nrewrites:\n${rewrites}\nplan:\n${planText}`,
+        );
+      }
+      // A partitioned parent index's indisvalid is attach state, which the
+      // fact base deliberately does not hash (extract/relations.ts forces it
+      // valid). When a policy hides some partitions, the state proof cannot
+      // see a parent left invalid because those partitions never got a child
+      // index. Check the catalog directly: the clone must have no invalid
+      // parent index that the desired database does not also have.
+      const invalidAfter = await invalidPartitionedIndexes(cloneWork);
+      const invalidDesired = new Set(
+        await invalidPartitionedIndexes(desiredWork),
+      );
+      const leftInvalid = invalidAfter.filter((i) => !invalidDesired.has(i));
+      if (leftInvalid.length > 0) {
+        const planText = thePlan.actions
+          .map((a, i) => `  ${i}: ${a.sql}`)
+          .join("\n");
+        throw new Error(
+          `[${name}] plan left partitioned index(es) invalid: ${leftInvalid.join(", ")}\nplan:\n${planText}`,
         );
       }
     } finally {
