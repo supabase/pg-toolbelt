@@ -463,8 +463,8 @@ corpus does not exercise (the #475 grouped-export grant regression, fixed in
   this checkout's pg-delta, so the scenario follows the same RED → GREEN cycle as
   the fix. A scenario for a bug this PR does not fix carries `knownIssue`; the
   suite fails once it passes, so the fix PR removes it.
-- Before calling such a change done, run the suite locally (Docker, git, pnpm,
-  and npm required):
+- Before calling such a change done, run the suite locally (Docker, git, and npm
+  required):
 
   ```bash
   cd packages/declarative-e2e
