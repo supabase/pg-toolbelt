@@ -370,6 +370,18 @@ describe("analyzeAndSort", () => {
     expect(orderedSql).toContain(trigger);
     expect(orderedSql).toContain(policy);
   });
+
+  test.each([
+    "create table if not exists public.log (id int)",
+    "create table public.log as select 1 as id",
+    "select 1 as id into public.log",
+  ])("a SQL body does not depend on the table it creates: %s", async (body) => {
+    const result = await analyzeAndSort([
+      `create function public.ensure_log() returns int language sql as $$ ${body}; select 1 $$;`,
+      "create table public.log (id int default public.ensure_log());",
+    ]);
+    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([]);
+  });
   describe("PL/pgSQL body dependencies", () => {
     const fnB =
       "create function public.fn_b() returns int language sql as $$ select 1 $$;";
