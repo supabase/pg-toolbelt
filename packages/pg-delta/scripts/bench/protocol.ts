@@ -4,6 +4,7 @@ export interface BenchUrls {
   admin: string;
   large: string;
   mutated: string;
+  owned: string;
   empty: string;
 }
 

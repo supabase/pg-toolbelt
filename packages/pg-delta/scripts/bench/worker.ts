@@ -117,6 +117,7 @@ const pools = {
   admin: newPool(urls.admin),
   large: newPool(urls.large),
   mutated: newPool(urls.mutated),
+  owned: newPool(urls.owned),
   empty: newPool(urls.empty),
 };
 
@@ -133,9 +134,10 @@ async function setup(): Promise<Scenario[]> {
   const planOptions = { ...cliPlanOptions, ...raw.planOptions };
   const extractRaw = async (pool: pgTypes.Pool) =>
     (await raw.extract(pool, { redactSecrets: true })).factBase;
-  const [large, mutated, empty] = await Promise.all([
+  const [large, mutated, owned, empty] = await Promise.all([
     extractRaw(pools.large),
     extractRaw(pools.mutated),
+    extractRaw(pools.owned),
     extractRaw(pools.empty),
   ]);
   const supabaseCtx = await engine.resolveProfile(
@@ -190,6 +192,15 @@ async function setup(): Promise<Scenario[]> {
           Promise.resolve(
             engine.plan(supabase.large, supabase.mutated, supabase.planOptions),
           ),
+      }),
+    },
+    {
+      // Every owner change follows the ones it depends on: guards #719.
+      name: "plan (owner changes)",
+      iterations: 3,
+      io: false,
+      run: async () => ({
+        body: () => Promise.resolve(engine.plan(large, owned, planOptions)),
       }),
     },
     {
