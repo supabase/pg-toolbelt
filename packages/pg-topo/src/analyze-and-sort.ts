@@ -21,6 +21,7 @@ import type {
   StatementNode,
 } from "./model/types.ts";
 import { asRecord } from "./utils/ast.ts";
+import { compareFilePaths } from "./utils/compare-file-paths.ts";
 
 const dedupeDiagnostics = (diagnostics: Diagnostic[]): Diagnostic[] => {
   const map = new Map<string, Diagnostic>();
@@ -43,7 +44,7 @@ const dedupeDiagnostics = (diagnostics: Diagnostic[]): Diagnostic[] => {
 const compareDiagnostics = (left: Diagnostic, right: Diagnostic): number => {
   const leftPath = left.statementId?.filePath ?? "";
   const rightPath = right.statementId?.filePath ?? "";
-  const pathDelta = leftPath.localeCompare(rightPath);
+  const pathDelta = compareFilePaths(leftPath, rightPath);
   if (pathDelta !== 0) {
     return pathDelta;
   }

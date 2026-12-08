@@ -534,3 +534,17 @@ describe("kind pre-order (file-kind / statement-kind escalate)", () => {
     ]);
   });
 });
+
+describe("orderForShadow — input order with 11+ files", () => {
+  test("keeps independent statements in input order past ten files", async () => {
+    const files = Array.from({ length: 12 }, (_, i) =>
+      file(`f${i}.sql`, `create table public.t${i}(id int);`),
+    );
+
+    const ordered = await orderForShadow(files);
+
+    expect(ordered.map((f) => f.provenance.filePath)).toEqual(
+      files.map((f) => f.name),
+    );
+  });
+});
