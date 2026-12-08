@@ -169,6 +169,14 @@ const createSqlDependencyVisitor = (
   options: ExpressionDependencyOptions,
 ): UnifiedVisitor => ({
   RangeVar: (path) => {
+    // The table a CREATE TABLE, CTAS or SELECT INTO creates is an output,
+    // not something the statement depends on.
+    if (
+      (path.parent?.tag === "CreateStmt" && path.key === "relation") ||
+      (path.parent?.tag === "IntoClause" && path.key === "rel")
+    ) {
+      return;
+    }
     const rangeVarRecord = asRecord(path.node);
     if (
       options.qualifiedOnly &&

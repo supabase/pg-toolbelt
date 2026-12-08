@@ -285,17 +285,9 @@ export const parseSqlContent = async (
     }
     const annotationResult = parseAnnotations(sql);
 
-    // Advance past leading whitespace so sourceOffset points to the first character
-    // of the statement (e.g. "CREATE"); statement IDs and diagnostics then refer to
-    // the real start of the statement for display and editor jump-to.
-    // stmt_location is a byte offset; convert to a character offset first.
-    let sourceOffset = byteToCharOffset(tokenStart);
-    while (
-      sourceOffset < content.length &&
-      /\s/.test(content[sourceOffset] ?? "")
-    ) {
-      sourceOffset += 1;
-    }
+    // stmt_location is a byte offset of the first token; sourceOffset is a
+    // character offset into `content`.
+    const sourceOffset = byteToCharOffset(tokenStart);
     statements.push({
       id: {
         filePath: sourceLabel,
