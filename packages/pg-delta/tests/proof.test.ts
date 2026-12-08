@@ -518,6 +518,45 @@ describe("plan: generated column kind change", () => {
       }
     }, 60_000);
   }
+
+  // retyping a column a generated column reads drops and re-adds the reader,
+  // which would reset the partition's own expression the same way (PG 16+)
+  test("retyping a column read by a generated column is refused when a partition has its own expression, unless the expression is dropped", async () => {
+    const cluster = await sharedCluster();
+    if ((await cluster.pgMajor()) < 16) return;
+    const source = await cluster.createDb("proof_retype_override_src");
+    const desired = await cluster.createDb("proof_retype_override_dst");
+    const ddl = (type: string) => `
+      CREATE SCHEMA app;
+      CREATE TABLE app.p (id integer, a ${type}, v bigint GENERATED ALWAYS AS (a * 2) STORED)
+        PARTITION BY RANGE (id);
+      CREATE TABLE app.p1 PARTITION OF app.p ${own("STORED")} FOR VALUES FROM (0) TO (100);`;
+    try {
+      await source.pool.query(ddl("integer"));
+      await desired.pool.query(ddl("bigint"));
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      expect(() =>
+        plan(s.factBase, d.factBase),
+      ).toThrowErrorMatchingInlineSnapshot(
+        `"plan: column "app"."p"."a" cannot change its type: generated column "v" reads it and a child table overrides its generation expression, and re-adding it would reset that. Change the type manually, then re-run."`,
+      );
+      // a reader that drops its expression is replaced by that change, which
+      // resets nothing the desired state keeps
+      await desired.pool.query(
+        "ALTER TABLE app.p ALTER COLUMN v DROP EXPRESSION",
+      );
+      const plain = await extract(desired.pool);
+      const verdict = await provePlan(
+        plan(s.factBase, plain.factBase),
+        source.pool,
+        plain.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
 });
 
 describe("proof: auto-seed data preservation", () => {
