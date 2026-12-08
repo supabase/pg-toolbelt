@@ -73,15 +73,18 @@ jobs:
         working-directory: packages/declarative-e2e
         env:
           SUPABASE_CLI_REF: ${{ inputs.cli_ref || 'develop' }}
+          SUPABASE_CLI_DIR: ${{ runner.temp }}/supabase-cli
         run: bun run setup-cli
       # Native Postgres and its prepared database snapshots; a cold cache adds ~40s to every stack
       # start. Keys fall back only within one artifact catalog, so old binaries never accumulate.
       - name: Resolve the stack cache key
         if: matrix.backend == 'stack'
         id: stack-cache
+        env:
+          SUPABASE_CLI_DIR: ${{ runner.temp }}/supabase-cli
         run: |
-          catalog=$(sha256sum packages/declarative-e2e/.cli/cli/packages/stack/src/Artifacts.ts | cut -c1-16)
-          cli=$(git -C packages/declarative-e2e/.cli/cli rev-parse HEAD)
+          catalog=$(sha256sum "$SUPABASE_CLI_DIR/packages/stack/src/Artifacts.ts" | cut -c1-16)
+          cli=$(git -C "$SUPABASE_CLI_DIR" rev-parse HEAD)
           # Only main's caches are visible to every PR, so the nightly run (every scenario, all
           # majors) seeds the cache from scratch and every other run only restores it.
           {
