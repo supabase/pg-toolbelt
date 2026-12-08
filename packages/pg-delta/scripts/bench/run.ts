@@ -25,7 +25,7 @@
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { sharedCluster } from "../../tests/containers.ts";
-import { fixtureSql, MUTATIONS } from "./fixture.ts";
+import { fixtureSql, MUTATIONS, ownerChangesSql } from "./fixture.ts";
 import {
   PROTOCOL_PREFIX,
   type BenchResults,
@@ -61,21 +61,27 @@ const restartEvery = Number(values["restart-every"]);
 const budgetMs = Number(values.budget) * 1000;
 
 const cluster = await sharedCluster();
-const [large, mutated, empty] = await Promise.all([
+const [large, mutated, owned, empty] = await Promise.all([
   cluster.createDb("bench_large"),
   cluster.createDb("bench_mutated"),
+  cluster.createDb("bench_owned"),
   cluster.createDb("bench_empty"),
 ]);
 await large.pool.query(fixtureSql());
 await mutated.pool.query(fixtureSql());
 await mutated.pool.query(MUTATIONS);
+await owned.pool.query(fixtureSql());
+await owned.pool.query(ownerChangesSql());
 // Fresh planner statistics so catalog query plans don't shift mid-run.
-await Promise.all([large, mutated].map((db) => db.pool.query("ANALYZE")));
+await Promise.all(
+  [large, mutated, owned].map((db) => db.pool.query("ANALYZE")),
+);
 
 const urls: BenchUrls = {
   admin: cluster.uriFor("postgres"),
   large: large.uri,
   mutated: mutated.uri,
+  owned: owned.uri,
   empty: empty.uri,
 };
 
@@ -229,5 +235,5 @@ results.meta.rounds = results.rounds.length;
 
 await Promise.all([workers.base.close(), workers.head.close()]);
 await Bun.write(values.out, JSON.stringify(results, null, 2));
-await Promise.all([large.drop(), mutated.drop(), empty.drop()]);
+await Promise.all([large.drop(), mutated.drop(), owned.drop(), empty.drop()]);
 process.exit(0);
