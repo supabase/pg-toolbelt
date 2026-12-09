@@ -4,6 +4,7 @@ import {
   createObjectRefFromAst,
   DEFAULT_SCHEMA,
   dedupeObjectRefs,
+  objectRefKey,
   splitQualifiedName,
 } from "../model/object-ref.ts";
 import type {
@@ -36,6 +37,8 @@ import {
 type ExtractDependenciesResult = {
   provides: ObjectRef[];
   requires: ObjectRef[];
+  /** Refs that Postgres resolves only at run time (plpgsql bodies). */
+  runtimeRequires?: ObjectRef[];
   privilege?: PrivilegeTarget;
 };
 
@@ -372,6 +375,7 @@ const parameterSignaturePart = (
 const extractCreateFunctionDependencies = (
   statementNode: Record<string, unknown>,
   kind: "function" | "procedure",
+  plpgsqlHydrated: unknown,
 ): ExtractDependenciesResult => {
   const provides: ObjectRef[] = [];
   const requires: ObjectRef[] = [];
@@ -427,9 +431,15 @@ const extractCreateFunctionDependencies = (
     requires.push(returnDependency);
   }
 
-  addRoutineBodyDependencies(statementNode, requires);
+  const runtimeRequires: ObjectRef[] = [];
+  addRoutineBodyDependencies(
+    statementNode,
+    requires,
+    runtimeRequires,
+    plpgsqlHydrated,
+  );
 
-  return { provides, requires };
+  return { provides, requires, runtimeRequires };
 };
 
 const extractViewDependencies = (
@@ -1183,6 +1193,7 @@ const extractDoDependencies = (
 const extractDependencyRefs = (
   statementClass: StatementClass,
   ast: unknown,
+  plpgsqlHydrated: unknown,
 ): ExtractDependenciesResult => {
   const astNode = asRecord(ast);
   if (!astNode) {
@@ -1414,11 +1425,13 @@ const extractDependencyRefs = (
       return extractCreateFunctionDependencies(
         asRecord(astNode.CreateFunctionStmt) ?? {},
         "function",
+        plpgsqlHydrated,
       );
     case "CREATE_PROCEDURE":
       return extractCreateFunctionDependencies(
         asRecord(astNode.CreateFunctionStmt) ?? {},
         "procedure",
+        plpgsqlHydrated,
       );
     case "CREATE_AGGREGATE":
       return extractCreateAggregateDependencies(
@@ -1516,18 +1529,39 @@ export const extractDependencies = (
   statementClass: StatementClass,
   ast: unknown,
   annotations: AnnotationHints,
+  plpgsqlHydrated?: unknown,
 ): ExtractDependenciesResult => {
-  const extracted = extractDependencyRefs(statementClass, ast);
+  const extracted = extractDependencyRefs(statementClass, ast, plpgsqlHydrated);
+  const requires = dedupeObjectRefs([
+    ...filterSupersededRequires(
+      [...extracted.requires, ...(extracted.runtimeRequires ?? [])],
+      annotations.requires,
+    ),
+    ...annotations.requires,
+    ...annotations.dependsOn,
+  ]);
+  // A runtime ref stays a hard requirement when anything else requires it too.
+  const hardKeys = new Set(
+    [
+      ...extracted.requires,
+      ...annotations.requires,
+      ...annotations.dependsOn,
+    ].map(objectRefKey),
+  );
+  const runtimeKeys = new Set(
+    (extracted.runtimeRequires ?? []).map(objectRefKey),
+  );
+  const runtimeRequires = requires.filter(
+    (ref) =>
+      runtimeKeys.has(objectRefKey(ref)) && !hardKeys.has(objectRefKey(ref)),
+  );
   return {
     provides: dedupeObjectRefs([
       ...extracted.provides,
       ...annotations.provides,
     ]),
-    requires: dedupeObjectRefs([
-      ...filterSupersededRequires(extracted.requires, annotations.requires),
-      ...annotations.requires,
-      ...annotations.dependsOn,
-    ]),
+    requires,
+    ...(runtimeRequires.length === 0 ? {} : { runtimeRequires }),
     ...(extracted.privilege === undefined
       ? {}
       : { privilege: extracted.privilege }),

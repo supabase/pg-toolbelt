@@ -701,6 +701,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       ? (ownerEdge.to as { kind: "role"; name: string }).name
       : defaultOwner;
   };
+  let defaultPrivilegeFacts: Fact[] | undefined;
   // `target` receives the default grants; `after` is the created fact whose
   // CREATE materializes it (the object itself, or the column for the backing
   // sequence of an identity column).
@@ -737,8 +738,11 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       );
     };
     if (typeof creatingRole === "string") {
-      for (const dp of projectedDesired.facts()) {
-        if (dp.id.kind !== "defaultPrivilege") continue;
+      // collect default-privilege facts once: facts() builds a new array
+      defaultPrivilegeFacts ??= projectedDesired
+        .facts()
+        .filter((f) => f.id.kind === "defaultPrivilege");
+      for (const dp of defaultPrivilegeFacts) {
         const dpid = dp.id as {
           role: string;
           schema: string | null;

@@ -1,5 +1,14 @@
 # @supabase/pg-topo
 
+## 1.0.0-alpha.9
+
+### Patch Changes
+
+- 4125f82: Update `pg-topo:requires` annotations and `externalProviders` signatures for array parameters to use the array type, for example `function:public.f(bigint[])` or `function:public.f(variadic text[])`: the element type no longer matches. Array and `variadic` parameters now get their own signature, so overloads like `f(text, uuid)` and `f(text, uuid[])` are no longer reported as `DUPLICATE_PRODUCER`, and calls order after the overload they reach. A function's `out` parameters no longer count toward its signature.
+- 08d7a62: A column `%type` in a function's argument or return type now depends on its table or view instead of reporting an unresolved type.
+- f0e1dad: `GRANT` / `REVOKE … ON ALL … IN SCHEMA <name>` now depends on schema `<name>` and lists it in `privilege.schemas` with `privilege.allInSchema: true`. It no longer warns about a missing `public.<name>`.
+- 748417b: When `CYCLE_DETECTED` is reported, object `GRANT` and `REVOKE` statements in the `privileges` phase that nothing depends on now move after the cyclic statements, in source order, unless an object grant or revoke that cannot move comes after them on the same family of objects (tables and sequences, routines, or types and domains; any other kind counts as every family). Acyclic input keeps its order, diagnostics and graph. pg-topo drops a dependency inferred only from an executable PL/pgSQL body expression when it would close a cycle. A cyclic strongly connected component keeps the dependencies pg-topo already selected, and its cycle is reported, when a statement that runs code at load depends on it, directly or transitively: a populated `CREATE TABLE AS` or materialized view, a `SELECT`, `UPDATE` or `DO`, or a routine or type that a `CREATE INDEX`, a `CREATE TABLE` with a stored generated column or an EXCLUDE constraint, or an `ALTER TABLE` that adds a column, changes a column type or generation expression, or adds a CHECK or EXCLUDE constraint requires, outside its own component. `DO` body calls and index expressions count only through `-- pg-topo:requires` annotations.
+
 ## 1.0.0-alpha.8
 
 ### Patch Changes

@@ -194,6 +194,177 @@ describe("proof: rewrite observation", () => {
   }, 60_000);
 });
 
+describe("proof: content of a table whose schema changed", () => {
+  async function prove(
+    name: string,
+    sourceSql: string,
+    desiredSql: string,
+    tamper?: (thePlan: Plan) => void,
+  ) {
+    const cluster = await sharedCluster();
+    const source = await cluster.createDb(`${name}_src`);
+    const desired = await cluster.createDb(`${name}_dst`);
+    try {
+      await source.pool.query(sourceSql);
+      await desired.pool.query(desiredSql);
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const thePlan = plan(s.factBase, d.factBase);
+      if (tamper) {
+        tamper(thePlan);
+        thePlan.planId = computePlanId(thePlan); // re-stamp the lie past apply's planId gate
+      }
+      return await provePlan(thePlan, source.pool, d.factBase);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }
+  // changes stored values while declaring no data loss: the lie the proof must catch
+  const undeclared = (thePlan: Plan, sql: string) =>
+    thePlan.actions.push({ ...thePlan.actions[0]!, sql, dataLoss: "none" });
+  const changed = [
+    {
+      table: { schema: "app", name: "t" },
+      before: 1,
+      after: 1,
+      contentChanged: true,
+    },
+  ];
+  const source = `CREATE SCHEMA app;
+    CREATE TABLE app.t (id integer, amount numeric(10,2), r real, v varchar(5));
+    INSERT INTO app.t VALUES (1, 12.75, 0.1, 'ab');`;
+
+  test("a lossless widening is content-verified", async () => {
+    const verdict = await prove(
+      "proof_cast_widen",
+      source,
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id bigint, amount numeric(12,4), r double precision, v text, extra integer);`,
+    );
+    expect(verdict.ok).toBe(true);
+    expect(verdict.coverage.perTable[0]?.contentMode).toBe("fingerprint");
+  }, 60_000);
+
+  test("a narrowing mislabeled lossless fails", async () => {
+    const verdict = await prove(
+      "proof_cast_narrow",
+      source,
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id integer, amount numeric(10,0), r real, v varchar(5));`,
+      (thePlan) => {
+        for (const a of thePlan.actions) a.dataLoss = "none";
+      },
+    );
+    expect(verdict.dataViolations).toEqual(changed);
+  }, 60_000);
+
+  test("a value changed beyond what the old type holds fails", async () => {
+    const verdict = await prove(
+      "proof_cast_precision",
+      source,
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id integer, amount numeric(12,4), r real, v varchar(5));`,
+      (thePlan) => undeclared(thePlan, "UPDATE app.t SET amount = 12.7510"),
+    );
+    expect(verdict.dataViolations).toEqual(changed);
+  }, 60_000);
+
+  test("a scale change hidden by widening to unconstrained numeric fails", async () => {
+    const verdict = await prove(
+      "proof_cast_scale",
+      source,
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id integer, amount numeric, r real, v varchar(5));`,
+      (thePlan) => undeclared(thePlan, "UPDATE app.t SET amount = 12.750"),
+    );
+    expect(verdict.dataViolations).toEqual(changed);
+  }, 60_000);
+
+  test("an undeclared change next to an added column fails", async () => {
+    const verdict = await prove(
+      "proof_cast_addcol",
+      source,
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id integer, amount numeric(10,2), r real, v varchar(5), extra integer);`,
+      (thePlan) => undeclared(thePlan, "UPDATE app.t SET v = 'gone'"),
+    );
+    expect(verdict.dataViolations).toEqual(changed);
+  }, 60_000);
+
+  test("a materialized view redefined with a new column type is not cast back", async () => {
+    // the view is recreated, and json has no cast back to text it round-trips through
+    const verdict = await prove(
+      "proof_cast_matview",
+      `CREATE SCHEMA app;
+       CREATE TABLE app.s (v text);
+       INSERT INTO app.s VALUES ('{"a": 1}');
+       CREATE MATERIALIZED VIEW app.mv AS SELECT v FROM app.s;`,
+      `CREATE SCHEMA app;
+       CREATE TABLE app.s (v text);
+       CREATE MATERIALIZED VIEW app.mv AS SELECT v::json AS v FROM app.s;`,
+    );
+    expect(verdict.ok).toBe(true);
+  }, 60_000);
+
+  test("a declared narrowing of an inheritance parent keeps its child unchecked", async () => {
+    const verdict = await prove(
+      "proof_cast_child",
+      `CREATE SCHEMA app;
+       CREATE TABLE app.p (id integer, amount numeric(10,2));
+       CREATE TABLE app.c () INHERITS (app.p);
+       INSERT INTO app.c VALUES (1, 12.75);`,
+      `CREATE SCHEMA app;
+       CREATE TABLE app.p (id integer, amount numeric(10,0));
+       CREATE TABLE app.c () INHERITS (app.p);`,
+    );
+    expect(verdict.ok).toBe(true);
+    expect(
+      verdict.coverage.perTable.find((c) => c.table.name === "c")?.contentMode,
+    ).toBe("count");
+  }, 60_000);
+
+  test("a column named t leaves its table count-only", async () => {
+    // the whole-row fingerprint's t::text reads the column, not the row
+    const verdict = await prove(
+      "proof_cast_col_t",
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id integer, t timestamp);
+       INSERT INTO app.t VALUES (1, '2026-01-05 10:00:00');`,
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id integer, t timestamp, note text);`,
+    );
+    expect(verdict.ok).toBe(true);
+    expect(verdict.coverage.perTable[0]?.contentMode).toBe("count");
+  }, 60_000);
+
+  test("a table whose row type casts to text stays count-only", async () => {
+    // the cast decides how the whole row prints in the fingerprint
+    const sql = (cols: string) => `CREATE SCHEMA app;
+       CREATE TABLE app.t (${cols});
+       CREATE FUNCTION app.show(app.t) RETURNS text LANGUAGE sql AS 'SELECT ''row''';
+       CREATE CAST (app.t AS text) WITH FUNCTION app.show(app.t);`;
+    const verdict = await prove(
+      "proof_cast_rowcast",
+      `${sql("id integer")} INSERT INTO app.t VALUES (1);`,
+      sql("id integer, extra integer"),
+    );
+    expect(verdict.ok).toBe(true);
+    expect(verdict.coverage.perTable[0]?.contentMode).toBe("count");
+  }, 60_000);
+
+  test("padding dropped after widening char fails", async () => {
+    const verdict = await prove(
+      "proof_cast_bpchar",
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id integer, c char(4));
+       INSERT INTO app.t VALUES (1, 'ab');`,
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id integer, c bpchar);`,
+      (thePlan) => undeclared(thePlan, "UPDATE app.t SET c = 'ab'"),
+    );
+    expect(verdict.dataViolations).toEqual(changed);
+  }, 60_000);
+});
+
 // Not corpus scenarios: a redeclared inherited column does not create from
 // empty yet (docs/roadmap/pg-delta-next-follow-ups.md, "Redeclared inherited columns").
 describe("plan: inherited column order", () => {
@@ -347,6 +518,45 @@ describe("plan: generated column kind change", () => {
       }
     }, 60_000);
   }
+
+  // retyping a column a generated column reads drops and re-adds the reader,
+  // which would reset the partition's own expression the same way (PG 16+)
+  test("retyping a column read by a generated column is refused when a partition has its own expression, unless the expression is dropped", async () => {
+    const cluster = await sharedCluster();
+    if ((await cluster.pgMajor()) < 16) return;
+    const source = await cluster.createDb("proof_retype_override_src");
+    const desired = await cluster.createDb("proof_retype_override_dst");
+    const ddl = (type: string) => `
+      CREATE SCHEMA app;
+      CREATE TABLE app.p (id integer, a ${type}, v bigint GENERATED ALWAYS AS (a * 2) STORED)
+        PARTITION BY RANGE (id);
+      CREATE TABLE app.p1 PARTITION OF app.p ${own("STORED")} FOR VALUES FROM (0) TO (100);`;
+    try {
+      await source.pool.query(ddl("integer"));
+      await desired.pool.query(ddl("bigint"));
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      expect(() =>
+        plan(s.factBase, d.factBase),
+      ).toThrowErrorMatchingInlineSnapshot(
+        `"plan: column "app"."p"."a" cannot change its type: generated column "v" reads it and a child table overrides its generation expression, and re-adding it would reset that. Change the type manually, then re-run."`,
+      );
+      // a reader that drops its expression is replaced by that change, which
+      // resets nothing the desired state keeps
+      await desired.pool.query(
+        "ALTER TABLE app.p ALTER COLUMN v DROP EXPRESSION",
+      );
+      const plain = await extract(desired.pool);
+      const verdict = await provePlan(
+        plan(s.factBase, plain.factBase),
+        source.pool,
+        plain.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
 });
 
 describe("proof: auto-seed data preservation", () => {

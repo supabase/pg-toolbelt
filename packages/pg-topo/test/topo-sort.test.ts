@@ -69,4 +69,25 @@ describe("topoSort", () => {
     ]);
     expect(topoSort(nodes, edges)).toEqual(result);
   });
+
+  test("orders a long chain blocked by a cycle without deep recursion", () => {
+    const count = 50_000;
+    const nodes = Array.from({ length: count }, (_, index) =>
+      node(`chain-${index}.sql`),
+    );
+    const edges = new Map([
+      [0, new Set([1])],
+      [1, new Set([0, 2])],
+    ]);
+    for (let index = 2; index < count - 1; index += 1) {
+      edges.set(index, new Set([index + 1]));
+    }
+
+    const result = topoSort(nodes, edges);
+
+    expect(result.orderedIndices).toEqual(
+      Array.from({ length: count }, (_, index) => index),
+    );
+    expect(result.cycleGroups).toEqual([[0, 1]]);
+  });
 });

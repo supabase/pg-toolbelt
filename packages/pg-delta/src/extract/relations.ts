@@ -118,6 +118,20 @@ const COLUMNS_SQL = `
            a.attnum AS position,
            c.relkind AS table_kind,
            format_type(a.atttypid, a.atttypmod) AS type,
+           COALESCE(
+             (SELECT format('%I.%I', e.extname, COALESCE(te.typname, t.typname))
+                     || CASE WHEN te.oid IS NULL THEN '' ELSE '[]' END
+              FROM pg_depend d
+              JOIN pg_extension e ON e.oid = d.refobjid
+              WHERE d.classid = 'pg_type'::regclass
+                AND d.objid = COALESCE(te.oid, t.oid)
+                AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+                AND e.extnamespace = COALESCE(te.typnamespace, t.typnamespace)),
+             -- built in: created by initdb, below FirstNormalObjectId
+             CASE WHEN t.typnamespace = 'pg_catalog'::regnamespace
+                    AND t.oid < 16384
+               THEN t.typname END) AS type_name,
+           a.atttypmod AS typmod,
            a.attnotnull AS not_null,
            NULLIF(a.attidentity, '') AS identity,
            (SELECT json_build_object('schema', sn.nspname, 'name', sc.relname)
@@ -205,6 +219,8 @@ const COLUMNS_SQL = `
     JOIN pg_class c ON c.oid = a.attrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_type t ON t.oid = a.atttypid
+    -- the element, when t is that element's array type
+    LEFT JOIN pg_type te ON te.oid = t.typelem AND te.typarray = t.oid
     LEFT JOIN pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
     WHERE c.relkind IN ('r', 'p', 'f') AND a.attnum > 0 AND NOT a.attisdropped
       AND a.attislocal
@@ -259,6 +275,15 @@ export const columnsFamily: CatalogFamily = {
             ...(row["generated_override"] === true
               ? { _generatedOverride: true }
               : {}),
+            // Planner-only (plan/rules/tables.ts); absent unless the type is
+            // built in or sits in its extension's schema (an array goes by
+            // its element). The `_` prefix keeps both out of the hash and diff.
+            ...(row["type_name"] == null
+              ? {}
+              : {
+                  _typeName: row["type_name"] as string,
+                  _typmod: Number(row["typmod"]),
+                }),
             type: String(row["type"]),
             notNull: Boolean(row["not_null"]),
             identity:

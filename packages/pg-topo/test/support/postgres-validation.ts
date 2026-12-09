@@ -1,5 +1,4 @@
-import { buildGraph } from "../../src/graph/build-graph";
-import type { AnalyzeResult, StatementNode } from "../../src/model/types";
+import type { AnalyzeResult } from "../../src/model/types";
 import type { RuntimeDiagnostic } from "./postgres/postgres-types";
 import { validateWithPostgres } from "./postgres/postgres-validator";
 
@@ -9,24 +8,6 @@ type PostgresValidationOptions = {
 
 type PostgresValidationResult = {
   diagnostics: RuntimeDiagnostic[];
-};
-
-const validateOrderedWithPostgres = async (
-  orderedStatements: StatementNode[],
-  options: PostgresValidationOptions = {},
-): Promise<PostgresValidationResult> => {
-  const graphState = buildGraph(orderedStatements);
-  const validationResult = await validateWithPostgres(
-    orderedStatements,
-    graphState,
-    {
-      initialMigrationSql: options.initialMigrationSql,
-    },
-  );
-
-  return {
-    diagnostics: validationResult.diagnostics,
-  };
 };
 
 export const validateAnalyzeResultWithPostgres = async (
@@ -45,5 +26,5 @@ export const validateAnalyzeResultWithPostgres = async (
     return { diagnostics: [] };
   }
 
-  return validateOrderedWithPostgres(analyzeResult.ordered, options);
+  return validateWithPostgres(analyzeResult.ordered, options);
 };
