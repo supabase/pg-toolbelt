@@ -283,6 +283,10 @@ export interface PlanSchemaFilesOptions {
   /** Export manifest from the directory (or buildSchemaExport). */
   manifest?: ExportManifest;
   redactSecrets?: boolean;
+  /** `ExtractOptions.concurrency` for the target extract and the loaded
+   *  shadow's extract (opt-in; default serial). Each pool must have room for
+   *  the streams; extract clamps to its `max`. */
+  extractConcurrency?: number;
   skipClusterDdl?: boolean;
   /** Load mode: dedicated cluster allows role DDL. Default: false (databaseScratch). */
   isolatedShadow?: boolean;
@@ -458,6 +462,12 @@ export async function planSchemaFiles(
   }
 
   const redactSecrets = pre.redactSecrets;
+  const extractOptions: ExtractOptions = {
+    redactSecrets,
+    ...(options.extractConcurrency !== undefined
+      ? { concurrency: options.extractConcurrency }
+      : {}),
+  };
   const ctx = await resolveProfile(targetPool, options.profile, {
     ...options.resolveOptions,
     redactSecrets,
@@ -542,7 +552,7 @@ export async function planSchemaFiles(
   // the load can write cluster-wide catalogs (roles) the extract reads.
   let targetExtract: Promise<ExtractResult> | undefined;
   if (isSamePostgresLineage(targetIdentity, shadowIdentity)) {
-    targetExtract = ctx.extract(targetPool, { redactSecrets });
+    targetExtract = ctx.extract(targetPool, extractOptions);
     await targetExtract;
   }
   const rolesOf = (target: ExtractResult): string[] =>
@@ -569,7 +579,7 @@ export async function planSchemaFiles(
       profileAssumedPublications.length > 0 ||
       profileAssumedExtensions.length > 0
     ) {
-      targetExtract ??= ctx.extract(targetPool, { redactSecrets });
+      targetExtract ??= ctx.extract(targetPool, extractOptions);
       const seedTarget = await targetExtract;
       const seed = ctx.assumedSchemaSeed(seedTarget.factBase, { scope });
       if (seed.sql !== "") {
@@ -643,13 +653,13 @@ export async function planSchemaFiles(
       (d) => d.code === "PARSE_ERROR" || d.code === "DISCOVERY_ERROR",
     );
 
-  targetExtract ??= ctx.extract(targetPool, { redactSecrets });
+  targetExtract ??= ctx.extract(targetPool, extractOptions);
   // no-op catch: a rejection during the load is not unhandled; awaits rethrow
   targetExtract.catch(() => {});
   let loadResult;
   try {
     loadResult = await loadSqlFiles(loadInput, shadowPool, {
-      extract: (p, o) => ctx.extract(p, { ...o, redactSecrets }),
+      extract: (p, o) => ctx.extract(p, { ...o, ...extractOptions }),
       ...(seededSchemas.length > 0 ? { seededSchemas, seededRoutines } : {}),
       // assumed (platform) schemas are not the user's to manage — never probed
       assumedSchemas: flatProfile?.assumedSchemas ?? [],

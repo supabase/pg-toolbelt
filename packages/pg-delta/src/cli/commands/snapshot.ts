@@ -19,7 +19,7 @@
 import { saveSnapshot } from "../../frontends/snapshot-file.ts";
 import { exitIfBlocking, printDiagnostics } from "../diagnostics.ts";
 import { makePool } from "../pool.ts";
-import { parseFlags, UsageError } from "../flags.ts";
+import { parseFlags, parsePositiveIntFlag, UsageError } from "../flags.ts";
 import { PROFILE_IDS, resolveCliProfile } from "../profile.ts";
 
 export async function cmdSnapshot(args: string[]): Promise<void> {
@@ -31,11 +31,12 @@ export async function cmdSnapshot(args: string[]): Promise<void> {
       profile: { type: "value" },
       "strict-coverage": { type: "boolean" },
       "unsafe-show-secrets": { type: "boolean" },
+      "extract-concurrency": { type: "value" },
     });
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
-        `${err.message}\nUsage: pgdelta snapshot --source <pg-url> --out <file> [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets]`,
+        `${err.message}\nUsage: pgdelta snapshot --source <pg-url> --out <file> [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets] [--extract-concurrency <n>]`,
       );
     }
     throw err;
@@ -45,8 +46,12 @@ export async function cmdSnapshot(args: string[]): Promise<void> {
   const sourceUrl = flags["source"];
   const outPath = flags["out"];
   const redactSecrets = !flags["unsafe-show-secrets"];
+  const extractConcurrency = parsePositiveIntFlag(
+    "extract-concurrency",
+    flags["extract-concurrency"],
+  );
 
-  const src = makePool(sourceUrl, { role: "source" });
+  const src = makePool(sourceUrl, { role: "source", extractConcurrency });
   try {
     // handler-aware extraction (profile handlers only); no policy/baseline
     // projection — a baseline snapshot is the raw capture. skipBaseline avoids
@@ -59,6 +64,9 @@ export async function cmdSnapshot(args: string[]): Promise<void> {
     process.stderr.write("Extracting...\n");
     const { factBase, pgVersion, diagnostics } = await ctx.extract(src.pool, {
       redactSecrets,
+      ...(extractConcurrency !== undefined
+        ? { concurrency: extractConcurrency }
+        : {}),
     });
     printDiagnostics(diagnostics);
     exitIfBlocking(diagnostics, {

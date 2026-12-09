@@ -8,6 +8,7 @@
  */
 import createDebug from "debug";
 import pg from "pg";
+import { MAX_EXTRACT_CONCURRENCY } from "../extract/parallel.ts";
 import { parseSslConfig, type SslRole } from "../frontends/ssl-config.ts";
 
 const log = createDebug("pgdelta:pool");
@@ -22,6 +23,25 @@ export interface MakePoolOptions {
   label?: string;
   /** Env-var prefix selector for PGDELTA_{SOURCE,TARGET}_SSL* fallbacks. */
   role?: SslRole;
+  /**
+   * `--extract-concurrency <n>`: grow `max` so the coordinator and its n - 1
+   * worker streams fit (extract clamps its streams to the pool's `max`).
+   * Never shrinks below the default and never grows past
+   * MAX_EXTRACT_CONCURRENCY, the extractor's own stream cap. Absent: the
+   * default pool, unchanged.
+   */
+  extractConcurrency?: number | undefined;
+}
+
+/** Connections per CLI pool when no extract concurrency asks for more. */
+const DEFAULT_POOL_MAX = 5;
+
+function poolMax(extractConcurrency: number | undefined): number {
+  if (extractConcurrency === undefined) return DEFAULT_POOL_MAX;
+  return Math.max(
+    DEFAULT_POOL_MAX,
+    Math.min(extractConcurrency, MAX_EXTRACT_CONCURRENCY),
+  );
 }
 
 /** A credential-free label for a connection (host + database only). */
@@ -41,7 +61,7 @@ export function makePool(
   const { ssl, cleanedUrl } = parseSslConfig(url, options.role ?? "target");
   const pool = new pg.Pool({
     connectionString: cleanedUrl,
-    max: 5,
+    max: poolMax(options.extractConcurrency),
     ...(ssl !== undefined ? { ssl } : {}),
   });
   const lbl = options.label ?? safeLabel(url);

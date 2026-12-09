@@ -14,6 +14,7 @@ import {
   CliExit,
   parseFlags,
   parseLockSplitFlags,
+  parsePositiveIntFlag,
   UsageError,
 } from "../flags.ts";
 import {
@@ -36,11 +37,12 @@ export async function cmdApply(args: string[]): Promise<void> {
       "max-locks": { type: "value" },
       "split-to-fit": { type: "boolean" },
       "batch-transactional": { type: "boolean" },
+      "extract-concurrency": { type: "value" },
     });
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
-        `${err.message}\nUsage: pgdelta apply --plan <plan.json> --target <pg-url> [--profile ${PROFILE_IDS}] [--force] [--allow-data-loss] [--max-locks <n>] [--split-to-fit] [--batch-transactional]`,
+        `${err.message}\nUsage: pgdelta apply --plan <plan.json> --target <pg-url> [--profile ${PROFILE_IDS}] [--force] [--allow-data-loss] [--max-locks <n>] [--split-to-fit] [--batch-transactional] [--extract-concurrency <n>]`,
       );
     }
     throw err;
@@ -51,6 +53,10 @@ export async function cmdApply(args: string[]): Promise<void> {
   const targetUrl = flags["target"];
   const force = flags["force"];
   const lockSplit = parseLockSplitFlags(flags);
+  const extractConcurrency = parsePositiveIntFlag(
+    "extract-concurrency",
+    flags["extract-concurrency"],
+  );
 
   const json = readFileSync(planPath, "utf8");
   const thePlan = parsePlan(json);
@@ -73,7 +79,7 @@ export async function cmdApply(args: string[]): Promise<void> {
     thePlan.profile?.id,
   );
 
-  const tgt = makePool(targetUrl);
+  const tgt = makePool(targetUrl, { extractConcurrency });
   try {
     if (force) {
       process.stderr.write(
@@ -117,7 +123,13 @@ export async function cmdApply(args: string[]): Promise<void> {
     const report = await apply(executable, tgt.pool, {
       fingerprintGate: !force,
       ...ctx.applyOptions, // reextract (handler-aware) + baseline
-      reextract: (p) => ctx.extract(p, { redactSecrets }),
+      reextract: (p) =>
+        ctx.extract(p, {
+          redactSecrets,
+          ...(extractConcurrency !== undefined
+            ? { concurrency: extractConcurrency }
+            : {}),
+        }),
       ...(flags["batch-transactional"] === true
         ? { batchTransactional: true }
         : {}),

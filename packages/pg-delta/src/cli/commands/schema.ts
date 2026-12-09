@@ -191,6 +191,7 @@ import {
   CliExit,
   parseFlags,
   parseLockSplitFlags,
+  parsePositiveIntFlag,
   restrictToApplierFromFlags,
   UsageError,
 } from "../flags.ts";
@@ -430,12 +431,13 @@ export async function cmdSchemaExport(args: string[]): Promise<void> {
       scope: { type: "value" },
       "default-owner": { type: "value" },
       "prune-unmanaged": { type: "boolean" },
+      "extract-concurrency": { type: "value" },
     });
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
         `${err.message}\nUsage: pgdelta schema export --source <pg-url> --out-dir <dir> ` +
-          `[--layout by-object|ordered|grouped] [--path-style flat|nested] [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets] [--scope database|cluster] [--prune-unmanaged]\n` +
+          `[--layout by-object|ordered|grouped] [--path-style flat|nested] [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets] [--scope database|cluster] [--prune-unmanaged] [--extract-concurrency <n>]\n` +
           `  [--path-style flat|nested] (flat, the default: <schema>/tables/t.sql + _cluster/roles.sql; nested: the historical schemas/<schema>/… + cluster/…)\n` +
           `  [--default-owner <role|none>] (which owner stays implicit; default: profile default or the database owner; "none" emits every OWNER TO)\n` +
           `  [--prune-unmanaged] (delete .sql files in --out-dir this export does not own; refuse otherwise)\n` +
@@ -451,6 +453,10 @@ export async function cmdSchemaExport(args: string[]): Promise<void> {
   const { flags } = parsed;
   const sourceUrl = flags["source"];
   const outDir = flags["out-dir"];
+  const extractConcurrency = parsePositiveIntFlag(
+    "extract-concurrency",
+    flags["extract-concurrency"],
+  );
   // Management scope of the export (default database-local). `database` omits
   // cluster-global roles/memberships so the directory reloads on any cluster;
   // `cluster` includes them. Stamped in the manifest so `schema apply` matches.
@@ -564,7 +570,7 @@ export async function cmdSchemaExport(args: string[]): Promise<void> {
     }
   }
 
-  const src = makePool(sourceUrl, { role: "source" });
+  const src = makePool(sourceUrl, { role: "source", extractConcurrency });
   try {
     const redactSecrets = !flags["unsafe-show-secrets"];
     const profile = profileById(flags["profile"]);
@@ -573,6 +579,7 @@ export async function cmdSchemaExport(args: string[]): Promise<void> {
       profile,
       scope: exportScope,
       redactSecrets,
+      ...(extractConcurrency !== undefined ? { extractConcurrency } : {}),
       layout,
       pathStyle,
       ...(grouping !== undefined ? { grouping } : {}),
@@ -751,6 +758,7 @@ export async function cmdSchemaApply(args: string[]): Promise<void> {
       "max-locks": { type: "value" },
       "split-to-fit": { type: "boolean" },
       "batch-transactional": { type: "boolean" },
+      "extract-concurrency": { type: "value" },
     });
   } catch (err) {
     if (err instanceof UsageError) {
@@ -758,7 +766,7 @@ export async function cmdSchemaApply(args: string[]): Promise<void> {
         `${err.message}\nUsage: pgdelta schema apply --dir <dir> --target <pg-url> [--shadow <pg-url>] ` +
           `[--renames auto|prompt|off] [--force] [--accept-rename <from>=<to>] ... ` +
           `[--profile ${PROFILE_IDS}] [--restrict-to-applier] [--no-restrict-to-applier] [--strict-coverage] [--strict-function-bodies] [--strict-data-statements] [--no-reorder] [--unsafe-show-secrets] [--isolated-shadow] [--scope database|cluster] [--skip-cluster-ddl] [--keep-shadow] [--allow-data-loss] ` +
-          `[--trusted-local-host <hostname>]... [--allow-remote-shadow] [--allow-same-database-identity] [--max-locks <n>] [--split-to-fit] [--batch-transactional]\n` +
+          `[--trusted-local-host <hostname>]... [--allow-remote-shadow] [--allow-same-database-identity] [--max-locks <n>] [--split-to-fit] [--batch-transactional] [--extract-concurrency <n>]\n` +
           `  [--dry-run] (print the portable apply script to stdout; apply nothing; see pgdelta --help for execution requirements) [--verbose] (stream per-statement progress to stderr) [--out-plan <plan.json>] (write the plan artifact)\n` +
           `  --shadow omitted: a co-located shadow database is created on the target's cluster (database scope only) and dropped after.`,
       );
@@ -777,6 +785,10 @@ export async function cmdSchemaApply(args: string[]): Promise<void> {
   const outPlanPath = flags["out-plan"];
   const lockSplit = parseLockSplitFlags(flags);
   const restrictToApplier = restrictToApplierFromFlags(flags);
+  const extractConcurrency = parsePositiveIntFlag(
+    "extract-concurrency",
+    flags["extract-concurrency"],
+  );
 
   // The export directory's manifest (redaction mode, profile, scope), consulted
   // once and reused. Absent for hand-authored dirs / older exports.
@@ -955,8 +967,8 @@ export async function cmdSchemaApply(args: string[]): Promise<void> {
     process.stderr.write(`  Created shadow database ${coLocated.name}\n`);
   }
 
-  const shadow = makePool(shadowUrl);
-  const tgt = makePool(targetUrl);
+  const shadow = makePool(shadowUrl, { extractConcurrency });
+  const tgt = makePool(targetUrl, { extractConcurrency });
   const releaseResources = async (): Promise<void> => {
     await Promise.all([shadow.end(), tgt.end()]);
     if (coLocated !== undefined) {
@@ -1036,6 +1048,7 @@ export async function cmdSchemaApply(args: string[]): Promise<void> {
       scope,
       ...(manifest !== undefined ? { manifest } : {}),
       redactSecrets,
+      ...(extractConcurrency !== undefined ? { extractConcurrency } : {}),
       skipClusterDdl: flags["skip-cluster-ddl"] === true,
       isolatedShadow: flags["isolated-shadow"] === true,
       // Threaded through so the library guard does not re-refuse what the CLI
@@ -1242,7 +1255,12 @@ export async function cmdSchemaApply(args: string[]): Promise<void> {
     const report = await apply(thePlan, tgt.pool, {
       ...planned.applyOptions,
       reextract: (p) =>
-        planned.extract(p, { redactSecrets: planned.redactSecrets }),
+        planned.extract(p, {
+          redactSecrets: planned.redactSecrets,
+          ...(extractConcurrency !== undefined
+            ? { concurrency: extractConcurrency }
+            : {}),
+        }),
       fingerprintGate: !force,
       ...(onEvent !== undefined ? { onEvent } : {}),
       ...(flags["batch-transactional"] === true

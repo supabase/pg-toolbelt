@@ -47,7 +47,7 @@ describe("extract concurrency help", () => {
     );
     expect(stdout).toMatch(/Default is serial/);
     expect(stdout).toMatch(
-      /plan, diff and\s+schema apply extract two databases at once/,
+      /plan, diff and schema apply\s+extract two databases at once/,
     );
   });
 });

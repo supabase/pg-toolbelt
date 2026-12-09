@@ -32,7 +32,12 @@ import {
   observeDatabaseIdentity,
   type DatabaseIdentityObservationUnavailableCode,
 } from "../connection-safety.ts";
-import { CliExit, parseFlags, UsageError } from "../flags.ts";
+import {
+  CliExit,
+  parseFlags,
+  parsePositiveIntFlag,
+  UsageError,
+} from "../flags.ts";
 import {
   effectiveProfileId,
   isProfilePath,
@@ -447,13 +452,14 @@ export async function cmdProve(args: string[]): Promise<void> {
       "allow-unverified-source-identity": { type: "boolean" },
       "strict-audit": { type: "boolean" },
       "audit-all": { type: "boolean" },
+      "extract-concurrency": { type: "value" },
     });
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
         `${err.message}\nUsage: pgdelta prove --plan <plan.json> --clone <pg-url> --desired-snapshot <file> [--profile ${PROFILE_IDS}] ` +
           `[--trusted-local-host <hostname>]... [--allow-remote-clone] ` +
-          `[--allow-unverified-source-identity] [--strict-audit] [--audit-all]`,
+          `[--allow-unverified-source-identity] [--strict-audit] [--audit-all] [--extract-concurrency <n>]`,
       );
     }
     throw err;
@@ -463,6 +469,10 @@ export async function cmdProve(args: string[]): Promise<void> {
   const planPath = flags["plan"];
   const cloneUrl = flags["clone"];
   const snapshotPath = flags["desired-snapshot"];
+  const extractConcurrency = parsePositiveIntFlag(
+    "extract-concurrency",
+    flags["extract-concurrency"],
+  );
 
   const json = readFileSync(planPath, "utf8");
   const thePlan = parsePlan(json);
@@ -569,7 +579,7 @@ export async function cmdProve(args: string[]): Promise<void> {
     identityStatus = "verified";
   }
 
-  const clone = makePool(cloneUrl);
+  const clone = makePool(cloneUrl, { extractConcurrency });
   try {
     if (thePlan.source.identity !== undefined) {
       let cloneIdentity: SourceDatabaseIdentity | undefined;
@@ -623,7 +633,13 @@ export async function cmdProve(args: string[]): Promise<void> {
     // proven against a default-redacted re-extract. Absent → the extract default.
     const verdict = await provePlan(thePlan, clone.pool, desiredFb, {
       ...proveOptionsFromProfile(ctx.proveOptions),
-      reextract: (p) => ctx.extract(p, { redactSecrets: planRedactSecrets }),
+      reextract: (p) =>
+        ctx.extract(p, {
+          redactSecrets: planRedactSecrets,
+          ...(extractConcurrency !== undefined
+            ? { concurrency: extractConcurrency }
+            : {}),
+        }),
       strictAudit: flags["strict-audit"],
     });
     if (verdict.ok) {

@@ -7,7 +7,7 @@ import { encodeId } from "../../core/stable-id.ts";
 import { resolveView } from "../../policy/policy.ts";
 import { exitIfBlocking, printDiagnostics } from "../diagnostics.ts";
 import { makePool } from "../pool.ts";
-import { parseFlags, UsageError } from "../flags.ts";
+import { parseFlags, parsePositiveIntFlag, UsageError } from "../flags.ts";
 import { PROFILE_IDS, resolveCliProfile } from "../profile.ts";
 import type { Delta } from "../../core/diff.ts";
 
@@ -46,11 +46,12 @@ export async function cmdDiff(args: string[]): Promise<void> {
       profile: { type: "value" },
       "strict-coverage": { type: "boolean" },
       "unsafe-show-secrets": { type: "boolean" },
+      "extract-concurrency": { type: "value" },
     });
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
-        `${err.message}\nUsage: pgdelta diff --source <pg-url> --desired <pg-url> [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets]`,
+        `${err.message}\nUsage: pgdelta diff --source <pg-url> --desired <pg-url> [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets] [--extract-concurrency <n>]`,
       );
     }
     throw err;
@@ -60,9 +61,13 @@ export async function cmdDiff(args: string[]): Promise<void> {
   const sourceUrl = flags["source"];
   const desiredUrl = flags["desired"];
   const redactSecrets = !flags["unsafe-show-secrets"];
+  const extractConcurrency = parsePositiveIntFlag(
+    "extract-concurrency",
+    flags["extract-concurrency"],
+  );
 
-  const src = makePool(sourceUrl, { role: "source" });
-  const dst = makePool(desiredUrl);
+  const src = makePool(sourceUrl, { role: "source", extractConcurrency });
+  const dst = makePool(desiredUrl, { extractConcurrency });
   try {
     // Resolve the profile against the source: handler-aware extraction + the
     // policy / capability / baseline that define the managed view, so a
@@ -72,9 +77,15 @@ export async function cmdDiff(args: string[]): Promise<void> {
       redactSecrets,
     });
     process.stderr.write("Extracting source...\n");
+    const extractOptions = {
+      redactSecrets,
+      ...(extractConcurrency !== undefined
+        ? { concurrency: extractConcurrency }
+        : {}),
+    };
     const [sourceResult, desiredResult] = await Promise.all([
-      ctx.extract(src.pool, { redactSecrets }),
-      ctx.extract(dst.pool, { redactSecrets }),
+      ctx.extract(src.pool, extractOptions),
+      ctx.extract(dst.pool, extractOptions),
     ]);
     process.stderr.write("Extracting desired...\n");
 
