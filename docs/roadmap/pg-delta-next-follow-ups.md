@@ -2367,7 +2367,10 @@ are on main:
   column the child does not declare is no fact, so replacing the parent's
   column drops it and the next plan reports 0 actions. Any parent
   column replace does this (an expression change on main too). The override
-  guard compares generation expressions only.
+  guard compares generation expressions only. Since #738 a retype of a column
+  the generated column reads also replaces it (`p.a` int → bigint under
+  `v numeric GENERATED ALWAYS AS (a::numeric) STORED`), where main failed the
+  retype loudly at apply.
 - **A table rename in the same plan drops the add-side order.** The create
   rule looks the desired parent table up on the source, so a renamed parent
   reads as new and the tie-break orders the two `ADD COLUMN`s.
@@ -2492,3 +2495,15 @@ pre-existing issues on main:
   schema providers match case-insensitively, and `" app "` is trimmed to
   `app`. Each behaves the same for `grant usage on schema` and `alter default
   privileges` on main.
+
+## PR #738 review triage — retype under a generated column
+
+#738 drops and re-adds a generated column around a retype of a column it
+reads. Left as it is on main:
+
+- **`REPLICA IDENTITY USING INDEX` is not restored after its index is
+  rebuilt.** A unique index on the rebuilt generated column is recreated, but
+  the table's replica identity did not change, so its rule never runs and the
+  proof reports `replicaIdentityIndex` drift. A generated column expression
+  change does the same on main. A fix re-emits `REPLICA IDENTITY USING INDEX`
+  after a designated index is recreated, on the shared rebuild path.
