@@ -53,6 +53,7 @@ import {
   analyzeForShadow,
   attachReorderPredecessors,
   classesByFileFromAnalyzed,
+  formatStatementLocation,
   preorderFilesByKind,
   ReorderUnavailableError,
   splitAndReorderFile,
@@ -604,6 +605,7 @@ export async function planSchemaFiles(
   let cycles: ShadowLoadCycle[] = [];
   const loadInput = applyManifestLoadOrder(files, options.manifest?.loadOrder);
   let analyzed: Awaited<ReturnType<typeof analyzeForShadow>> | null = null;
+  const duplicateDiagnostics: Diagnostic[] = [];
   if (reorderOnFailure) {
     try {
       analyzed = await analyzeForShadow(files);
@@ -623,6 +625,42 @@ export async function planSchemaFiles(
         options.onWarning?.(
           `pg-topo could not parse ${parseErrors.length} input(s) — file-kind escalate will use filename hints when a file has no class.`,
         );
+      }
+      // A warning, never a strict block: pg-topo also flags valid input
+      // (per-file search_path, identical copies). Skipped: ambiguous references
+      // (`requiredObjectKey`); constraints, since a primary key and a unique
+      // index on the same columns share a key (#668), which also hides a
+      // guarded drop/re-add of a same-named constraint; and a view's implied
+      // `_RETURN` rule, which repeats the view warning. Under `skipClusterDdl`
+      // the SQL may be rewritten (the CLI strips before calling), so no line:col.
+      const locatableSql = new Map(
+        options.skipClusterDdl === true
+          ? []
+          : files.map((f) => [f.name, f.sql]),
+      );
+      for (const d of analyzed.diagnostics) {
+        const ref = d.objectRefs?.[0];
+        if (
+          d.code !== "DUPLICATE_PRODUCER" ||
+          d.details?.["requiredObjectKey"] !== undefined ||
+          ref?.kind === "constraint" ||
+          (ref?.kind === "rule" && ref.name.endsWith("._RETURN"))
+        ) {
+          continue;
+        }
+        const object =
+          ref === undefined
+            ? "an object"
+            : `${ref.kind} ${ref.schema === undefined ? "" : `${ref.schema}.`}${ref.name}${ref.signature ?? ""}`;
+        const text = `more than one statement defines ${object}; which one takes effect depends on load order.`;
+        duplicateDiagnostics.push({
+          code: "duplicate_producer",
+          severity: "warning",
+          message:
+            d.location === undefined
+              ? text
+              : `${formatStatementLocation(d.location, locatableSql.get(d.location.filePath))}: ${text}`,
+        });
       }
     }
   }
@@ -808,7 +846,11 @@ export async function planSchemaFiles(
 
   return {
     plan: settled.plan,
-    loadDiagnostics: [...loadResult.diagnostics, ...settled.diagnostics],
+    loadDiagnostics: [
+      ...duplicateDiagnostics,
+      ...loadResult.diagnostics,
+      ...settled.diagnostics,
+    ],
     targetDiagnostics: targetResult.diagnostics,
     driftDiagnostics,
     skipped: prepared.skipped,

@@ -148,7 +148,8 @@ Notes:
   --no-reorder (schema apply): skip the statement-reordering assist and load
     raw files at file granularity. Reorder is on by default — it splits files
     into one-statement units and topologically pre-sorts them so authoring
-    order within a file no longer matters.
+    order within a file no longer matters. It also warns when two statements
+    define the same object; --no-reorder (or no @supabase/pg-topo) skips that.
   --strict-data-statements (schema apply): fail (instead of warn) when
     declarative files leave rows in managed user tables (tables in the
     profile's assumed platform schemas are never probed). By default a

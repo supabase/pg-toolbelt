@@ -13,11 +13,16 @@
  */
 import { isCustomPath } from "../frontends/custom-dir.ts";
 import { ShadowLoadError } from "../frontends/load-sql-files.ts";
-import type {
-  OrderedSqlFile,
-  ShadowLoadCycle,
-  ShadowOrderDiagnostic,
-  StatementProvenance,
+import {
+  formatStatementLocation,
+  type OrderedSqlFile,
+  type ShadowLoadCycle,
+  type ShadowOrderDiagnostic,
+} from "../frontends/sql-order.ts";
+
+export {
+  formatStatementLocation,
+  positionToLineColumn,
 } from "../frontends/sql-order.ts";
 
 /** The ordinal prefix `orderForShadow` prepends: digits then `__`. */
@@ -27,48 +32,6 @@ const ORDINAL_PREFIX = /^\d+__/;
  *  not start with the ordinal pattern are returned unchanged. */
 export function stripOrdinalPrefix(name: string): string {
   return name.replace(ORDINAL_PREFIX, "");
-}
-
-/**
- * Convert a 1-based character offset in `content` to 1-based line and column.
- * (Ported from pg-delta's apply-display.) Used to resolve a statement's byte
- * offset to a human file location.
- */
-export function positionToLineColumn(
-  content: string,
-  position: number,
-): { line: number; column: number } {
-  const lines = content.split("\n");
-  let offset = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const lineLen =
-      (lines[i] as string).length + (i < lines.length - 1 ? 1 : 0);
-    if (position <= offset + lineLen) {
-      return { line: i + 1, column: position - offset };
-    }
-    offset += lineLen;
-  }
-  const last = lines.length;
-  const lastLineLen = lines[last - 1]?.length ?? 0;
-  return { line: last, column: lastLineLen + 1 };
-}
-
-/**
- * Render a statement's provenance as `file:line:col` when its source offset and
- * the original file content are both known, else the bare `file` path.
- */
-export function formatStatementLocation(
-  provenance: StatementProvenance,
-  originalContent?: string,
-): string {
-  if (provenance.sourceOffset !== undefined && originalContent !== undefined) {
-    const { line, column } = positionToLineColumn(
-      originalContent,
-      provenance.sourceOffset + 1,
-    );
-    return `${provenance.filePath}:${line}:${column}`;
-  }
-  return provenance.filePath;
 }
 
 /**
