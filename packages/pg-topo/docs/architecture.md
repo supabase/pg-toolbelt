@@ -55,9 +55,16 @@ Behavior:
 
 ## 3) Runtime and parser stack
 
-- SQL and deparse: `plpgsql-parser` (`parseSql`, `deparseSql`)
-- PL/pgSQL body parse: `plpgsql-parser` (`parseSync` with `hydrate: true`)
-- SQL AST traversal: `@pgsql/traverse`
+- Parser: `plpgsql-parser` 18.x (PostgreSQL 18 grammar, `libpg-query` WASM).
+  Each input is parsed once with `parseSync(content, { hydrate: true })`,
+  which also compiles PL/pgSQL bodies with their own function header.
+  `deparseSql` is the fallback for statement text.
+- Statement text: PG18 reports `stmt_location` at the first token, so the
+  ingest slices from the previous statement's `;` to keep the comments above a
+  statement (annotations, and text pg-delta writes back out); `sourceOffset`
+  stays on the first token.
+- AST traversal: `walk` re-exported by `plpgsql-parser` (from
+  `@pgsql/traverse`), one visitor for SQL nodes and hydrated PL/pgSQL bodies.
 - Local runtime validation: Testcontainers PostgreSQL (`@testcontainers/postgresql` + `testcontainers`, devDependencies only) with Bun built-in SQL client (`SQL`)
 
 ## 4) High-level flow
@@ -158,7 +165,8 @@ flowchart TD
 
   exact -->|exactly 1| edgeExact[Add edge reason: requires]
   exact -->|>1 and kind=constraint| edgeConstraint[Fan-out edges reason: requires_constraint_key]
-  exact -->|>1 and non-constraint| dupExact[DUPLICATE_PRODUCER ambiguous exact producer]
+  exact -->|>1, all the same create if not exists| edgeRepeated[Copies chained, edge from the last copy reason: requires]
+  exact -->|>1 and non-constraint otherwise| dupExact[DUPLICATE_PRODUCER ambiguous exact producer]
   exact -->|0| compat{Compatible producers by kind+signature}
 
   compat -->|exactly 1| edgeCompat[Add edge reason: requires_compatible]

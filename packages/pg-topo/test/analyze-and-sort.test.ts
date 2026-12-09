@@ -370,4 +370,86 @@ describe("analyzeAndSort", () => {
     expect(orderedSql).toContain(trigger);
     expect(orderedSql).toContain(policy);
   });
+
+  test.each([
+    "create table if not exists public.log (id int)",
+    "create table public.log as select 1 as id",
+    "select 1 as id into public.log",
+  ])("a SQL body does not depend on the table it creates: %s", async (body) => {
+    const result = await analyzeAndSort([
+      `create function public.ensure_log() returns int language sql as $$ ${body}; select 1 $$;`,
+      "create table public.log (id int default public.ensure_log());",
+    ]);
+    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([]);
+  });
+  describe("PL/pgSQL body dependencies", () => {
+    const fnB =
+      "create function public.fn_b() returns int language sql as $$ select 1 $$;";
+    const requiresFunction = (
+      result: Awaited<ReturnType<typeof analyzeAndSort>>,
+      name: string,
+    ): boolean =>
+      result.graph.edges.some(
+        (edge) =>
+          edge.reason === "requires" &&
+          edge.objectRef?.kind === "function" &&
+          edge.objectRef.schema === "public" &&
+          edge.objectRef.name === name,
+      );
+
+    test("set-returning function with RETURN QUERY", async () => {
+      const result = await analyzeAndSort([
+        "create function public.fn_a() returns setof int language plpgsql as $$ begin return query select public.fn_b(); end; $$;",
+        fnB,
+      ]);
+      expect(requiresFunction(result, "fn_b")).toBe(true);
+    });
+
+    test("trigger function with RETURN NEW", async () => {
+      const result = await analyzeAndSort([
+        "create function public.trg() returns trigger language plpgsql as $$ begin perform public.fn_b(); return new; end; $$;",
+        fnB,
+      ]);
+      expect(requiresFunction(result, "fn_b")).toBe(true);
+    });
+
+    test("%TYPE parameter with a value-returning body", async () => {
+      const result = await analyzeAndSort([
+        "create table public.items(id int);",
+        "create function public.fn_a(x public.items.id%type) returns int language plpgsql as $$ begin return public.fn_b(); end; $$;",
+        fnB,
+      ]);
+      expect(requiresFunction(result, "fn_b")).toBe(true);
+    });
+
+    test("RETURNS TABLE with a %TYPE column and RETURN QUERY", async () => {
+      const result = await analyzeAndSort([
+        "create table public.items(id int);",
+        "create function public.fn_a(x public.items.id%type) returns table(id public.items.id%type) language plpgsql as $$ begin return query select public.fn_b(); end; $$;",
+        fnB,
+      ]);
+      expect(requiresFunction(result, "fn_b")).toBe(true);
+    });
+
+    test("a body that fails to compile does not shift its neighbours' edges", async () => {
+      const result = await analyzeAndSort([
+        [
+          // Assigning to a parameter only compiles with the real header, so
+          // this edge proves the hydrated body reached its own statement.
+          "create function public.fn_c(x int) returns int language plpgsql as $$ begin x := public.fn_b(); return x; end; $$;",
+          "create function public.bad() returns void language plpgsql as $$ begin return 1; end; $$;",
+          "create function public.fn_d() returns int language plpgsql as $$ begin return public.fn_e(); end; $$;",
+          "create function public.fn_e() returns int language sql as $$ select 2 $$;",
+          fnB,
+        ].join("\n"),
+      ]);
+      expect(requiresFunction(result, "fn_b")).toBe(true);
+      expect(requiresFunction(result, "fn_e")).toBe(true);
+      const edgeTargets = result.graph.edges
+        .filter((edge) => edge.objectRef?.kind === "function")
+        .map((edge) => `${edge.to.statementIndex}->${edge.objectRef?.name}`)
+        .sort();
+      expect(edgeTargets).toEqual(["0->fn_b", "2->fn_e"]);
+    });
+  });
 });

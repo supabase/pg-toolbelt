@@ -203,7 +203,13 @@ export function expandReplacements(
       }
       for (const edge of source.incomingEdgesByEncoded(toKey)) {
         const fromKey = encodeId(edge.from);
-        if (targets.has(fromKey)) continue;
+        // A seed not yet destroyed still rebuilds when it depends on another
+        // target (a generated column retyped with the column it reads).
+        if (
+          targets.has(fromKey) &&
+          (fullDestroy.has(fromKey) || !rebuildSeeds.has(fromKey))
+        )
+          continue;
         const dependent = source.get(edge.from);
         if (!dependent || !desired.has(edge.from)) continue;
         // An extension MEMBER whose owning extension this plan DESTROYS (drop
@@ -230,12 +236,18 @@ export function expandReplacements(
           worklist.push(fromKey);
           continue;
         }
-        if (!isRebuildable(dependent.id.kind)) continue;
-        // reached only via a kind-restricted seed: honor the allowed kinds
-        if (!fullDestroy.has(toKey)) {
-          const allowed = rebuildSeeds.get(toKey);
-          if (allowed && !allowed.has(dependent.id.kind)) continue;
-        }
+        // reached only via a kind-restricted seed: honor the allowed kinds. A
+        // kind the seed names rebuilds even when it is not rebuildable on its
+        // own (a generated column reading a retyped column).
+        const allowed = fullDestroy.has(toKey)
+          ? undefined
+          : rebuildSeeds.get(toKey);
+        if (
+          allowed
+            ? !allowed.has(dependent.id.kind)
+            : !isRebuildable(dependent.id.kind)
+        )
+          continue;
         replaceIds.add(fromKey);
         fullDestroy.add(fromKey);
         targets.add(fromKey);

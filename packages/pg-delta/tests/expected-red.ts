@@ -354,10 +354,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     },
   ],
   [
-    "alter-column-type--collation-change-read-by-generated",
-    { failure: "cannot alter type of a column used by a generated column" },
-  ],
-  [
     "publication-operations--row-filter-column-collation-change",
     {
       failure:

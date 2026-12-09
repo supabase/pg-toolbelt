@@ -190,7 +190,23 @@ export const analyzeAndSort = async (
   const statementNodes: StatementNode[] = [];
   const runtimeRequireKeys: Set<string>[] = [];
   const loadTimeCallers = new Map<number, LoadTimeCaller>();
+  // statement index -> position-free AST and annotations of a `create … if not exists`
+  const ifNotExistsStatements = new Map<number, string>();
   for (const parsedStatement of parsedStatements) {
+    const root = asRecord(parsedStatement.ast);
+    if (asRecord(root && Object.values(root)[0])?.if_not_exists === true) {
+      ifNotExistsStatements.set(
+        statementNodes.length,
+        JSON.stringify(
+          {
+            ast: parsedStatement.ast,
+            annotations: parsedStatement.annotations,
+          },
+          (key, value) => (key === "location" ? undefined : value),
+        ),
+      );
+    }
+
     const statementClass = classifyStatement(parsedStatement.ast);
     const createAs = asRecord(asRecord(parsedStatement.ast)?.CreateTableAsStmt);
     if (
@@ -222,6 +238,7 @@ export const analyzeAndSort = async (
       statementClass,
       parsedStatement.ast,
       parsedStatement.annotations,
+      parsedStatement.plpgsqlHydrated,
     );
 
     runtimeRequireKeys.push(
@@ -248,6 +265,7 @@ export const analyzeAndSort = async (
     options?.externalProviders,
     runtimeRequireKeys,
     loadTimeCallers,
+    ifNotExistsStatements,
   );
   diagnostics.push(...graphState.diagnostics);
 

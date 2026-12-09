@@ -288,16 +288,13 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(await hasEdge(sql, 1, 0)).toBe(true);
   });
 
-  test.failing(
-    "CAST(x AS domain) in a view depends on CREATE DOMAIN",
-    async () => {
-      const sql = [
-        "create view public.v as select cast(1 as public.dd) as x",
-        "create domain public.dd as int",
-      ];
-      expect(await hasEdge(sql, 1, 0)).toBe(true);
-    },
-  );
+  test("CAST(x AS domain) in a view depends on CREATE DOMAIN", async () => {
+    const sql = [
+      "create view public.v as select cast(1 as public.dd) as x",
+      "create domain public.dd as int",
+    ];
+    expect(await hasEdge(sql, 1, 0)).toBe(true);
+  });
 
   test.failing(
     "CREATE INDEX expression and WHERE calls require the functions",
@@ -350,7 +347,7 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
     expect(await hasEdge(sql, 2, 0)).toBe(true);
   });
 
-  test.failing("rule action requires the table it writes", async () => {
+  test("rule action requires the table it writes", async () => {
     const r = await requiresOf(
       [
         "create rule r as on insert to public.v do instead insert into public.t default values",
@@ -380,7 +377,7 @@ describe("#653 / CLI-3270 edges only the default phase order covers", () => {
 describe("#654 / CLI-3271 type casts in views and SQL bodies are not dependencies", () => {
   const base = "create view public.base as select 1 as x";
 
-  test.failing("cast to a view row type in a view", async () => {
+  test("cast to a view row type in a view", async () => {
     const o = await order([
       "create view public.top as select null::public.base as r",
       base,
@@ -388,7 +385,7 @@ describe("#654 / CLI-3271 type casts in views and SQL bodies are not dependencie
     expect(before(o, "public.base as", "public.top")).toBe(true);
   });
 
-  test.failing("cast to a view row type in a SQL function body", async () => {
+  test("cast to a view row type in a SQL function body", async () => {
     const o = await order([
       "create function public.f() returns int language sql as 'select (null::public.base).x'",
       base,
