@@ -13,8 +13,10 @@ import { extract } from "../src/extract/extract.ts";
 import {
   buildSchemaExport,
   exportSqlFiles,
+  hasBlockingDiagnostics,
   loadSqlFiles,
   planSchemaFiles,
+  prepareSchemaFiles,
   provisionCoLocatedShadow,
   readExportManifest,
   renderPlanFiles,
@@ -1206,6 +1208,76 @@ describe("public schema frontends", () => {
       ).toMatchObject({ rows: [{ absent: true }] });
     } finally {
       await Promise.all([target.drop(), shadow.drop()]);
+    }
+  }, 90_000);
+
+  test("planSchemaFiles warns when two files define the same object (#694)", async () => {
+    const cluster = await sharedCluster();
+    const target = await cluster.createDb("frontend_dup_target");
+    const shadow = await cluster.createDb("frontend_dup_shadow");
+    const skipShadow = await cluster.createDb("frontend_dup_skip_shadow");
+    try {
+      const definitions = (n: number) =>
+        `create or replace function public.dup() returns int language sql as 'select ${n}';\n` +
+        `create or replace view public.v as select ${n} as x;\n`;
+      const planned = await planSchemaFiles(
+        target.pool,
+        shadow.pool,
+        [
+          { name: "a.sql", sql: definitions(1) },
+          { name: "b.sql", sql: definitions(2) },
+          { name: "c.sql", sql: "comment on view public.v is 'x';\n" },
+          // a primary key plus a unique index on the same columns is not a
+          // duplicate (#668)
+          {
+            name: "t.sql",
+            sql: "create table public.t (id int primary key);\ncreate unique index t_id_uq on public.t (id);\n",
+          },
+        ],
+        { profile: rawProfile, scope: "database" },
+      );
+      expect(
+        planned.loadDiagnostics
+          .filter((d) => d.code === "duplicate_producer")
+          .map((d) => `${d.severity} ${d.message}`),
+      ).toEqual([
+        "warning a.sql:1:1: more than one statement defines function public.dup(); which one takes effect depends on load order.",
+        "warning a.sql:2:1: more than one statement defines view public.v; which one takes effect depends on load order.",
+        "warning b.sql:1:1: more than one statement defines function public.dup(); which one takes effect depends on load order.",
+        "warning b.sql:2:1: more than one statement defines view public.v; which one takes effect depends on load order.",
+      ]);
+      expect(
+        hasBlockingDiagnostics(planned.loadDiagnostics, {
+          strictCoverage: true,
+        }),
+      ).toBe(false);
+
+      // `schema apply --skip-cluster-ddl` strips before planning, so offsets
+      // index stripped SQL and the warnings name the file only
+      const stripped = prepareSchemaFiles(
+        [
+          {
+            name: "a.sql",
+            sql: `create role frontend_dup_skip_role;\n${definitions(1)}`,
+          },
+          { name: "b.sql", sql: definitions(2) },
+        ],
+        { scope: "database", skipClusterDdl: true },
+      );
+      if (!stripped.ok) throw new Error(stripped.message);
+      const skipped = await planSchemaFiles(
+        target.pool,
+        skipShadow.pool,
+        stripped.files,
+        { profile: rawProfile, scope: "database", skipClusterDdl: true },
+      );
+      expect(
+        skipped.loadDiagnostics
+          .filter((d) => d.code === "duplicate_producer")
+          .map((d) => d.message.split(": ")[0]),
+      ).toEqual(["a.sql", "a.sql", "b.sql", "b.sql"]);
+    } finally {
+      await Promise.all([target.drop(), shadow.drop(), skipShadow.drop()]);
     }
   }, 90_000);
 
