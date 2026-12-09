@@ -8,7 +8,7 @@ role, the CLI's shadow databases and baselines, and OrioleDB.
 
 ## Run
 
-Requires Docker, git, pnpm, and bun.
+Requires Docker, git, npm, and bun.
 
 ```sh
 cd packages/declarative-e2e
@@ -21,7 +21,7 @@ DECLARATIVE_BACKEND=legacy bun test tests/
 
 `DECLARATIVE_BACKEND` picks the CLI's local backend:
 
-- `stack` (default): the new stack backend (`[experimental] stack = true`),
+- `stack` (default): the new stack backend (`[experimental.stack] enabled = true`),
   created with `start --runtime native` (database only), so Postgres runs without
   Docker. `DECLARATIVE_STACK_RUNTIME` overrides the runtime (`docker`,
   `podman`, `auto`).
@@ -36,7 +36,9 @@ runs only restore it, since GitHub shares only `main`'s caches across PRs.
 
 - `SUPABASE_CLI_REF`: CLI branch or tag, default `develop`. Its `init` must
   write `config.jsonc` (supabase/cli#7756 or later).
-- `SUPABASE_CLI_DIR`: checkout location, default `.cli/cli`. Use a directory
+- `SUPABASE_CLI_DIR`: checkout location, default a per-checkout directory under
+  `~/.cache/pg-toolbelt-declarative-e2e`. Keep it outside this repo, or the
+  CLI's install scripts pick up this repo's `node_modules`. Use a directory
   `setup-cli` creates. Re-runs force-reset it, so it refuses any existing
   checkout it did not clone, including your own `supabase/cli` clone.
 - Re-run `setup-cli` after changing pg-delta. The CLI loads the packed tarball,

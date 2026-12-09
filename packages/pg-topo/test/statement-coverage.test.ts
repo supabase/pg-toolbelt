@@ -574,6 +574,17 @@ describe("statement coverage", () => {
     expect(viewIndex).toBeGreaterThan(fn2Index);
   });
 
+  test("keeps the edge to another overload when a call also matches the calling function", async () => {
+    const result = await analyzeAndSort([
+      "create function public.ro(a int) returns int language sql as $$ select public.ro(lower('X'::text)) $$;",
+      "create function public.ro(a text) returns int language sql as $$ select 1 $$;",
+    ]);
+
+    expect(
+      result.graph.edges.map(({ from, to }) => [from.filePath, to.filePath]),
+    ).toEqual([["<input:1>", "<input:0>"]]);
+  });
+
   test("resolves overloads from explicit casted call-site signatures", async () => {
     const result = await analyzeAndSort([
       "create schema app;",
@@ -680,4 +691,17 @@ describe("statement coverage", () => {
     expect(diag?.details?.producerProvides).toBeDefined();
     expect(diag?.details?.consumerRequires).toBeDefined();
   });
+
+  test("validates a consumer of repeated if not exists creates against Postgres", async () => {
+    const createTable = "create table if not exists t (id int);";
+    const result = await analyzeAndSort([
+      "create table c () inherits (t);",
+      createTable,
+      `-- another file\n${createTable}`,
+    ]);
+    const validation = await validateAnalyzeResultWithPostgres(result);
+
+    expect(result.diagnostics).toEqual([]);
+    expect(validation.diagnostics).toEqual([]);
+  }, 120000);
 });

@@ -594,8 +594,20 @@ export function buildActionGraph(
       }
     }
   }
-  for (const [before, after] of alterAfterDep) {
-    if (!actionReaches(edges, after, before)) edges.push([before, after]);
+  if (alterAfterDep.length > 0) {
+    // one adjacency map for every check, kept current as edges are accepted
+    const adj = new Map<number, number[]>();
+    const link = (u: number, v: number): void => {
+      const list = adj.get(u) ?? [];
+      list.push(v);
+      adj.set(u, list);
+    };
+    for (const [u, v] of edges) link(u, v);
+    for (const [before, after] of alterAfterDep) {
+      if (reachesIn(adj, after, before)) continue;
+      edges.push([before, after]);
+      link(before, after);
+    }
   }
   return edges;
 }

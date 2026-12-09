@@ -2,12 +2,13 @@
  * Prepares a Supabase CLI checkout that runs from source against this repo's pg-delta.
  *
  * Clones supabase/cli at SUPABASE_CLI_REF (default `develop`) into SUPABASE_CLI_DIR
- * (default `.cli/cli`), installs the working tree's pg-delta as a packed tarball in place
- * of the CLI's pinned version, and writes `.cli/bin/supabase`. A later run force-resets
- * that checkout (local edits and untracked files are lost), so it only reuses a directory
- * this script cloned and refuses any other existing checkout.
+ * (default under `~/.cache/pg-toolbelt-declarative-e2e`), installs the working tree's
+ * pg-delta as a packed tarball in place of the CLI's pinned version, and writes
+ * `.cli/bin/supabase`. A later run force-resets that checkout (local edits and untracked
+ * files are lost), so it only reuses a directory this script cloned and refuses any other
+ * existing checkout.
  *
- * Requires git, pnpm, npm, and bun on PATH.
+ * Requires git, npm, and bun on PATH.
  */
 import { $ } from "bun";
 import {
@@ -18,13 +19,22 @@ import {
   readFile,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 const packageDir = path.resolve(import.meta.dir, "..");
 const pgDeltaDir = path.resolve(packageDir, "..", "pg-delta");
+// Outside this repo by default: the CLI's install scripts resolve packages up the directory tree
+// and would pick up this repo's node_modules. Keyed by checkout, so worktrees never share one.
+const cacheHome = process.env["XDG_CACHE_HOME"] ?? "";
 const cliDir = path.resolve(
-  process.env["SUPABASE_CLI_DIR"] ?? path.join(packageDir, ".cli", "cli"),
+  process.env["SUPABASE_CLI_DIR"] ??
+    path.join(
+      path.isAbsolute(cacheHome) ? cacheHome : path.join(homedir(), ".cache"),
+      "pg-toolbelt-declarative-e2e",
+      Bun.hash(packageDir).toString(36),
+      "cli",
+    ),
 );
 const cliRef = process.env["SUPABASE_CLI_REF"] ?? "develop";
 const binPath = path.join(packageDir, ".cli", "bin", "supabase");
@@ -70,11 +80,19 @@ if (pinned === undefined) {
 }
 cliPackage.devDependencies["@supabase/pg-delta"] = `file:${tarballPath}`;
 await writeFile(cliPackagePath, `${JSON.stringify(cliPackage, null, 2)}\n`);
+// Install with the pnpm release the checkout pins: an older pnpm ignores newer workspace settings
+// and resolves a tree the CLI's `prepare` script rejects.
+const cliRoot = JSON.parse(
+  await readFile(path.join(cliDir, "package.json"), "utf8"),
+);
+const pnpmVersion = cliRoot.devEngines?.packageManager?.version ?? "latest";
 // The checkout ships a mise.toml; mise refuses untrusted configs, so skip it rather than trust it.
-await $`pnpm install --no-frozen-lockfile`.cwd(cliDir).env({
-  ...process.env,
-  MISE_IGNORED_CONFIG_PATHS: path.join(cliDir, "mise.toml"),
-});
+await $`npx --yes pnpm@${pnpmVersion} install --no-frozen-lockfile`
+  .cwd(cliDir)
+  .env({
+    ...process.env,
+    MISE_IGNORED_CONFIG_PATHS: path.join(cliDir, "mise.toml"),
+  });
 
 /** Hashes every file under `dir`, keyed by relative path. */
 async function treeDigest(dir: string): Promise<string> {

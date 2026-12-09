@@ -375,6 +375,7 @@ const parameterSignaturePart = (
 const extractCreateFunctionDependencies = (
   statementNode: Record<string, unknown>,
   kind: "function" | "procedure",
+  plpgsqlHydrated: unknown,
 ): ExtractDependenciesResult => {
   const provides: ObjectRef[] = [];
   const requires: ObjectRef[] = [];
@@ -431,7 +432,12 @@ const extractCreateFunctionDependencies = (
   }
 
   const runtimeRequires: ObjectRef[] = [];
-  addRoutineBodyDependencies(statementNode, requires, runtimeRequires);
+  addRoutineBodyDependencies(
+    statementNode,
+    requires,
+    runtimeRequires,
+    plpgsqlHydrated,
+  );
 
   return { provides, requires, runtimeRequires };
 };
@@ -1187,6 +1193,7 @@ const extractDoDependencies = (
 const extractDependencyRefs = (
   statementClass: StatementClass,
   ast: unknown,
+  plpgsqlHydrated: unknown,
 ): ExtractDependenciesResult => {
   const astNode = asRecord(ast);
   if (!astNode) {
@@ -1418,11 +1425,13 @@ const extractDependencyRefs = (
       return extractCreateFunctionDependencies(
         asRecord(astNode.CreateFunctionStmt) ?? {},
         "function",
+        plpgsqlHydrated,
       );
     case "CREATE_PROCEDURE":
       return extractCreateFunctionDependencies(
         asRecord(astNode.CreateFunctionStmt) ?? {},
         "procedure",
+        plpgsqlHydrated,
       );
     case "CREATE_AGGREGATE":
       return extractCreateAggregateDependencies(
@@ -1520,8 +1529,9 @@ export const extractDependencies = (
   statementClass: StatementClass,
   ast: unknown,
   annotations: AnnotationHints,
+  plpgsqlHydrated?: unknown,
 ): ExtractDependenciesResult => {
-  const extracted = extractDependencyRefs(statementClass, ast);
+  const extracted = extractDependencyRefs(statementClass, ast, plpgsqlHydrated);
   const requires = dedupeObjectRefs([
     ...filterSupersededRequires(
       [...extracted.requires, ...(extracted.runtimeRequires ?? [])],

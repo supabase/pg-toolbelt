@@ -385,6 +385,25 @@ export const tableRules: Record<string, KindRules> = {
           const sourceGenerated = sourceColumn.payload["generatedExpr"] != null;
           const sourceVirtual =
             sourceColumn.payload["generatedVirtual"] === true;
+          // A generated column reading this one is dropped and re-added
+          // around the retype (`rebuildsDependents`). The re-add resets a
+          // child table's own generation expression, which is no fact.
+          for (const edge of sourceView.incomingEdges(fact.id)) {
+            if (edge.from.kind !== "column" || !view.get(edge.from)) continue;
+            // a reader that becomes a plain column has no expression to reset
+            if (view.get(edge.from)?.payload["generatedExpr"] == null) continue;
+            if (
+              sourceView.get(edge.from)?.payload["_generatedOverride"] ===
+                true ||
+              view.get(edge.from)?.payload["_generatedOverride"] === true
+            ) {
+              throw new Error(
+                `plan: column ${rel(schema, table)}.${qid(column)} cannot change its type: ` +
+                  `generated column ${qid(edge.from.name)} reads it and a child table overrides its generation expression, and re-adding it would reset that. ` +
+                  `Change the type manually, then re-run.`,
+              );
+            }
+          }
           // Foreign tables have no local storage, so PostgreSQL rejects the
           // USING cast clause ("<rel> is not a table", 42809) — it would force a
           // rewrite. The plain TYPE change is metadata-only and carries no
