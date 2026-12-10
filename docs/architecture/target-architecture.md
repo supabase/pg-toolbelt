@@ -693,8 +693,8 @@ members are attached as a clearly-labeled, advisory static-analysis hint
 (`suspected cycle a → b → a`) on top of the PG error — the assist annotates a
 failure Postgres already produced, it never decides the load failed. A separate
 `schema lint` command surfaces the analyzer's diagnostics for proactive
-authoring, deliberately kept **out of the apply path** so apply stays
-Postgres-truth.
+authoring; apply only echoes duplicate producers as non-blocking warnings, so
+it stays Postgres-truth.
 
 **Consequences.** Correctness lives in the split plus the shadow's rounds; the
 assist can degrade to nothing (uninstalled, or `--no-reorder`) and the loader
