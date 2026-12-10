@@ -50,6 +50,8 @@ export type ApplyResult =
   | {
       readonly outcome: "blocked" | "timed_out";
       readonly check: CheckError;
+      /** The driver error's SQLSTATE before normalization (SB001, SB002, 57014). */
+      readonly rawCode: string | undefined;
       readonly ms: number;
     }
   | {
@@ -275,6 +277,7 @@ export async function applyMigrationLikeCli(
       return {
         outcome: check.kind === "blocked" ? "blocked" : "timed_out",
         check,
+        rawCode: (error as { code?: string }).code,
         ms: ms(),
       };
     }

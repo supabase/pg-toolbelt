@@ -392,6 +392,101 @@ commit;`,
     expect(await historyRows(version)).toBe(0);
   });
 
+  test("a cancel inside the DO handler surfaces as SB002 and rolls back", async () => {
+    const { schema, version, exposedSchemas } = await fixture();
+    // Enough RLS policies that the rule scan alone outlasts the
+    // 10 ms timeout (the scan takes over 30 ms here), so the cancel lands while the DO's handler is active.
+    await client.query(`do $$
+      begin
+        for i in 1..100 loop
+          execute format('create table ${schema}.big_%s (id int primary key, owner uuid)', i);
+          execute format('alter table ${schema}.big_%s enable row level security', i);
+          for j in 1..60 loop
+            execute format('create policy p%s on ${schema}.big_%s for select to authenticated using (owner = auth.uid())', j, i);
+          end loop;
+        end loop;
+      end $$`);
+    const result = await applyMigrationLikeCli(
+      client,
+      {
+        version,
+        name: "slow-scan",
+        statements: [`create table ${schema}.t (id int primary key)`],
+      },
+      resolvePolicy(Object.fromEntries(RULES.map((rule) => [rule, "error"]))),
+      { exposedSchemas, timeoutMs: 10 },
+    );
+    expect(result.outcome).toBe("timed_out");
+    if (result.outcome !== "timed_out") return;
+    expect(result.rawCode).toBe("SB002");
+    expect(await exists(`${schema}.t`)).toBe(false);
+    expect(await historyRows(version)).toBe(0);
+  });
+
+  test("quote_all_identifiers does not hide policy findings from the check or the read", async () => {
+    const { schema, version, exposedSchemas } = await fixture();
+    const policy = errorOn("rls_policy_always_true", {
+      rls_references_user_metadata: "error",
+    });
+    const result = await applyMigrationLikeCli(
+      client,
+      {
+        version,
+        name: "quoted",
+        statements: [
+          "set quote_all_identifiers = on",
+          `create table ${schema}.t (id int primary key)`,
+          `alter table ${schema}.t enable row level security`,
+          `create policy always on ${schema}.t for update to authenticated using (true)`,
+          `create policy meta on ${schema}.t for select to authenticated using ((current_setting('request.jwt.claims', true)::jsonb -> 'user_metadata' ->> 'role') = 'admin')`,
+        ],
+      },
+      policy,
+      { exposedSchemas },
+    );
+    if (result.outcome === "apply_error") throw result.error;
+    expect(result.outcome).toBe("blocked");
+    if (result.outcome !== "blocked" || result.check.kind !== "blocked") return;
+    expect(result.check.errors.map((f) => f.rule).sort()).toEqual([
+      "rls_policy_always_true",
+      "rls_references_user_metadata",
+    ]);
+    expect(await exists(`${schema}.t`)).toBe(false);
+
+    // The after-commit read runs in a session that has the setting on too.
+    await applyMigrationLikeCli(
+      client,
+      {
+        version,
+        name: "quoted-applied",
+        statements: [
+          `create table ${schema}.t (id int primary key)`,
+          `alter table ${schema}.t enable row level security`,
+          `create policy always on ${schema}.t for update to authenticated using (true)`,
+          `create policy meta on ${schema}.t for select to authenticated using ((current_setting('request.jwt.claims', true)::jsonb -> 'user_metadata' ->> 'role') = 'admin')`,
+        ],
+      },
+      resolvePolicy({}),
+      { exposedSchemas },
+    );
+    await client.query("set quote_all_identifiers = on");
+    try {
+      const findings = await readFindings(client, policy, exposedSchemas);
+      expect(
+        findings
+          .filter((f) => f.schema === schema)
+          .map((f) => f.rule)
+          .sort(),
+      ).toEqual(["rls_policy_always_true", "rls_references_user_metadata"]);
+      expect(
+        (await client.query("show quote_all_identifiers")).rows[0]
+          .quote_all_identifiers,
+      ).toBe("on");
+    } finally {
+      await client.query("reset quote_all_identifiers");
+    }
+  });
+
   test("the check timeout does not cut the file's own slow statement", async () => {
     const { schema, version, exposedSchemas } = await fixture();
     const result = await applyMigrationLikeCli(

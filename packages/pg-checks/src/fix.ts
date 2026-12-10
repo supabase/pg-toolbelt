@@ -147,7 +147,7 @@ export function fixesFor(
         template(
           "Enable RLS with policies",
           `${enableRls}\n${ownerPolicy}`,
-          `${object} has sensitive columns and no RLS; enable it and add policies for the roles that need access. The owner policy fits only when owners may read every column of their own rows; for data only the server should see, use "Move the sensitive columns".`,
+          `${object} has sensitive columns and no RLS; enable it and add policies for the roles that need access. Enabling RLS also activates any permissive policies already on it, so review those first. The owner policy fits only when owners may read every column of their own rows; for data only the server should see, use "Move the sensitive columns".`,
         ),
         guidance(
           "Move the sensitive columns",

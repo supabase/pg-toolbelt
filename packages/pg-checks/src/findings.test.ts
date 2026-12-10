@@ -212,7 +212,7 @@ describe("parseFindings", () => {
       "alter table public.users enable row level security;
       create policy "owner access" on public.users for all to authenticated using (auth.uid() = <owner_column>) with check (auth.uid() = <owner_column>);"
       ,
-            "why": "public.users has sensitive columns and no RLS; enable it and add policies for the roles that need access. The owner policy fits only when owners may read every column of their own rows; for data only the server should see, use "Move the sensitive columns".",
+            "why": "public.users has sensitive columns and no RLS; enable it and add policies for the roles that need access. Enabling RLS also activates any permissive policies already on it, so review those first. The owner policy fits only when owners may read every column of their own rows; for data only the server should see, use "Move the sensitive columns".",
           },
           {
             "kind": "guidance",

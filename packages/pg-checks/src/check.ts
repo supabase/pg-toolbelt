@@ -144,16 +144,18 @@ export function buildCheckStatements(
   // only the lint query (seen on hosted). A cancel while Postgres compiles the
   // DO is still uncatchable: executors map a raw 57014 from this statement
   // with parseCheckError(..., { fromCheck: true }). On a raise the transaction
-  // aborts, so only the success path restores search_path and pgrst.db_schemas.
+  // aborts, so only the success path restores search_path, quote_all_identifiers and pgrst.db_schemas.
   const dbSchemasSet = dbSchemasSteps(options);
   const check = `do $sbc$
 declare
   prev_search_path pg_catalog.text := pg_catalog.current_setting('search_path');
+  prev_quote_all pg_catalog.text := pg_catalog.current_setting('quote_all_identifiers');
   prev_db_schemas pg_catalog.text := pg_catalog.current_setting('pgrst.db_schemas', true);
   findings pg_catalog.jsonb;
 begin
   begin
     perform pg_catalog.set_config('search_path', '', true);
+    perform pg_catalog.set_config('quote_all_identifiers', 'off', true);
     ${dbSchemasSet.set}
     execute $sbcq$
 ${select}
@@ -163,6 +165,7 @@ $sbcq$ into findings;
         detail = findings::pg_catalog.text;
     end if;
     perform pg_catalog.set_config('search_path', prev_search_path, true);
+    perform pg_catalog.set_config('quote_all_identifiers', prev_quote_all, true);
     ${dbSchemasSet.restore}
   exception when query_canceled then
     raise exception using errcode = '${CHECK_TIMED_OUT_SQLSTATE}', message = 'security check timed out',
@@ -236,7 +239,7 @@ export function buildAfterCommitRead(
   const statements = [
     "begin",
     `set local statement_timeout = '${checkTimeout(options)}ms'`,
-    `select pg_catalog.set_config('search_path', '', true), case when ${dbSchemasDiffer("pg_catalog.current_setting('pgrst.db_schemas', true)", options)} then pg_catalog.set_config('pgrst.db_schemas', ${quoteLiteral(dbSchemas(options))}, true) end`,
+    `select pg_catalog.set_config('search_path', '', true), pg_catalog.set_config('quote_all_identifiers', 'off', true), case when ${dbSchemasDiffer("pg_catalog.current_setting('pgrst.db_schemas', true)", options)} then pg_catalog.set_config('pgrst.db_schemas', ${quoteLiteral(dbSchemas(options))}, true) end`,
     lintSelect("l.*", rules, policy.exclude),
     "rollback",
   ];
@@ -292,16 +295,19 @@ export function buildInTransactionWarnRead(
   const read = `do $sbc$
 declare
   prev_search_path pg_catalog.text := pg_catalog.current_setting('search_path');
+  prev_quote_all pg_catalog.text := pg_catalog.current_setting('quote_all_identifiers');
   prev_db_schemas pg_catalog.text := pg_catalog.current_setting('pgrst.db_schemas', true);
   findings pg_catalog.jsonb;
 begin
   begin
     perform pg_catalog.set_config('search_path', '', true);
+    perform pg_catalog.set_config('quote_all_identifiers', 'off', true);
     ${dbSchemasSet.set}
     execute $sbcq$
 ${select}
 $sbcq$ into findings;
     perform pg_catalog.set_config('search_path', prev_search_path, true);
+    perform pg_catalog.set_config('quote_all_identifiers', prev_quote_all, true);
     ${dbSchemasSet.restore}
     perform pg_catalog.set_config('sbc.findings', pg_catalog.jsonb_build_object('findings', findings)::pg_catalog.text, true);
   exception when query_canceled or others then
