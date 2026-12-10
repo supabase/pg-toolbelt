@@ -80,14 +80,18 @@ export interface ShadowLoadCycle {
 }
 
 /** A pg-topo static-analysis diagnostic, mapped back to the original source.
- *  Surfaced for proactive authoring (`schema lint`) — advisory, never consulted
- *  on the apply path. */
+ *  Surfaced for proactive authoring (`schema lint`); on the apply path only a
+ *  duplicate definition is reported, as an advisory warning. */
 export interface ShadowOrderDiagnostic {
   /** pg-topo diagnostic code (e.g. `UNKNOWN_STATEMENT_CLASS`, `CYCLE_DETECTED`). */
   code: string;
   message: string;
   /** Source location of the offending statement, when pg-topo provides one. */
   location?: StatementProvenance;
+  /** pg-topo object refs the diagnostic is about, when it provides them. */
+  objectRefs?: ObjectRef[];
+  /** pg-topo structured details (e.g. `requiredObjectKey`), when it provides them. */
+  details?: Record<string, unknown>;
 }
 
 /** Result of analyzing files for shadow loading: the reordered single-statement
@@ -97,6 +101,48 @@ export interface ShadowOrderResult {
   files: OrderedSqlFile[];
   cycles: ShadowLoadCycle[];
   diagnostics: ShadowOrderDiagnostic[];
+}
+
+/**
+ * Convert a 1-based character offset in `content` to 1-based line and column.
+ * (Ported from pg-delta's apply-display.) Used to resolve a statement's byte
+ * offset to a human file location.
+ */
+export function positionToLineColumn(
+  content: string,
+  position: number,
+): { line: number; column: number } {
+  const lines = content.split("\n");
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const lineLen =
+      (lines[i] as string).length + (i < lines.length - 1 ? 1 : 0);
+    if (position <= offset + lineLen) {
+      return { line: i + 1, column: position - offset };
+    }
+    offset += lineLen;
+  }
+  const last = lines.length;
+  const lastLineLen = lines[last - 1]?.length ?? 0;
+  return { line: last, column: lastLineLen + 1 };
+}
+
+/**
+ * Render a statement's provenance as `file:line:col` when its source offset and
+ * the original file content are both known, else the bare `file` path.
+ */
+export function formatStatementLocation(
+  provenance: StatementProvenance,
+  originalContent?: string,
+): string {
+  if (provenance.sourceOffset !== undefined && originalContent !== undefined) {
+    const { line, column } = positionToLineColumn(
+      originalContent,
+      provenance.sourceOffset + 1,
+    );
+    return `${provenance.filePath}:${line}:${column}`;
+  }
+  return provenance.filePath;
 }
 
 /**
@@ -283,13 +329,15 @@ export async function analyzeForShadow(
     };
   });
 
-  // map every pg-topo diagnostic back to source for `schema lint`.
+  // map every pg-topo diagnostic back to source.
   const orderDiagnostics: ShadowOrderDiagnostic[] = diagnostics.map((d) => ({
     code: d.code,
     message: d.message,
     ...(d.statementId === undefined
       ? {}
       : { location: toProvenance(d.statementId) }),
+    ...(d.objectRefs === undefined ? {} : { objectRefs: d.objectRefs }),
+    ...(d.details === undefined ? {} : { details: d.details }),
   }));
 
   return { files: orderedFiles, cycles, diagnostics: orderDiagnostics };
