@@ -1,0 +1,4 @@
+CREATE VIEW item AS SELECT 1 AS id;
+CREATE TABLE snap (seen date NOT NULL, received date NOT NULL, saved item)
+  PARTITION BY RANGE (seen);
+CREATE TABLE snap_2024 PARTITION OF snap FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
