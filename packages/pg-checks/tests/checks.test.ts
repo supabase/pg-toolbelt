@@ -5,7 +5,13 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type pg from "pg";
-import { RULES, buildCheckBlock, resolvePolicy } from "../src/index.ts";
+import {
+  RULES,
+  buildCheckBlock,
+  buildInTransactionWarnRead,
+  parseInTransactionWarnRead,
+  resolvePolicy,
+} from "../src/index.ts";
 import { applyMigrationLikeCli, readFindings } from "./cli-executor.ts";
 import {
   SUPABASE_IMAGES,
@@ -145,11 +151,12 @@ commit;`,
   test("a passing check restores the file's own SET LOCALs before the history insert", async () => {
     const { schema, version, exposedSchemas } = await fixture();
     await client.query(`create schema if not exists obs;
-      create table if not exists obs.seen (version text, statement_timeout text, search_path text, db_schemas text);
+      create table if not exists obs.seen (version text, statement_timeout text, search_path text, db_schemas text, quote_all text);
       create or replace function obs.record() returns trigger language plpgsql as $$
       begin
         insert into obs.seen values (new.version, pg_catalog.current_setting('statement_timeout'),
-          pg_catalog.current_setting('search_path'), pg_catalog.current_setting('pgrst.db_schemas', true));
+          pg_catalog.current_setting('search_path'), pg_catalog.current_setting('pgrst.db_schemas', true),
+          pg_catalog.current_setting('quote_all_identifiers'));
         return new;
       end $$;
       create or replace trigger record before insert on supabase_migrations.schema_migrations
@@ -163,6 +170,7 @@ commit;`,
           "set local statement_timeout = '7min'",
           `set local search_path = ${schema}, public`,
           "select pg_catalog.set_config('pgrst.db_schemas', 'mine', true)",
+          "set local quote_all_identifiers = on",
           "create table t (id int primary key)",
           "alter table t enable row level security",
           "create policy p on t for select to authenticated using (auth.uid() is not null)",
@@ -182,6 +190,7 @@ commit;`,
       statement_timeout: "7min",
       search_path: `${schema}, public`,
       db_schemas: "mine",
+      quote_all: "on",
     });
     await client.query(
       "drop trigger record on supabase_migrations.schema_migrations",
@@ -394,28 +403,30 @@ commit;`,
 
   test("a cancel inside the DO handler surfaces as SB002 and rolls back", async () => {
     const { schema, version, exposedSchemas } = await fixture();
-    // Enough RLS policies that the rule scan alone outlasts the
-    // 10 ms timeout (the scan takes over 30 ms here), so the cancel lands while the DO's handler is active.
-    await client.query(`do $$
-      begin
-        for i in 1..100 loop
-          execute format('create table ${schema}.big_%s (id int primary key, owner uuid)', i);
-          execute format('alter table ${schema}.big_%s enable row level security', i);
-          for j in 1..60 loop
-            execute format('create policy p%s on ${schema}.big_%s for select to authenticated using (owner = auth.uid())', j, i);
-          end loop;
-        end loop;
-      end $$`);
-    const result = await applyMigrationLikeCli(
-      client,
-      {
-        version,
-        name: "slow-scan",
-        statements: [`create table ${schema}.t (id int primary key)`],
-      },
-      resolvePolicy(Object.fromEntries(RULES.map((rule) => [rule, "error"]))),
-      { exposedSchemas, timeoutMs: 10 },
-    );
+    // An access exclusive lock on pg_policy from a second connection blocks the
+    // rule scan inside the DO's EXECUTE (after the handler exists), so the
+    // timeout cancel lands there every time.
+    const locker = await db.connect("supabase_admin");
+    let result: Awaited<ReturnType<typeof applyMigrationLikeCli>>;
+    try {
+      await locker.query("begin");
+      await locker.query(
+        "lock table pg_catalog.pg_policy in access exclusive mode",
+      );
+      result = await applyMigrationLikeCli(
+        client,
+        {
+          version,
+          name: "slow-scan",
+          statements: [`create table ${schema}.t (id int primary key)`],
+        },
+        resolvePolicy(Object.fromEntries(RULES.map((rule) => [rule, "error"]))),
+        { exposedSchemas, timeoutMs: 100 },
+      );
+    } finally {
+      await locker.query("rollback").catch(() => undefined);
+      await locker.end();
+    }
     expect(result.outcome).toBe("timed_out");
     if (result.outcome !== "timed_out") return;
     expect(result.rawCode).toBe("SB002");
@@ -484,6 +495,40 @@ commit;`,
       ).toBe("on");
     } finally {
       await client.query("reset quote_all_identifiers");
+    }
+  });
+
+  test("quote_all_identifiers does not hide policy findings from the in-transaction warn read", async () => {
+    const admin = await db.connect("supabase_admin");
+    try {
+      const { schema, exposedSchemas } = await fixture(admin);
+      const policy = resolvePolicy({});
+      await admin.query("set quote_all_identifiers = on");
+      const results = await admin.query(`begin;
+create table ${schema}.t (id int primary key);
+alter table ${schema}.t enable row level security;
+create policy always on ${schema}.t for update to authenticated using (true);
+create policy meta on ${schema}.t for select to authenticated using ((current_setting('request.jwt.claims', true)::jsonb -> 'user_metadata' ->> 'role') = 'admin');
+${buildInTransactionWarnRead(policy, { exposedSchemas })}
+commit;`);
+      const rows = (Array.isArray(results) ? results : [results]).flatMap(
+        (r) => r.rows,
+      );
+      const read = parseInTransactionWarnRead(rows, policy);
+      expect("findings" in read).toBe(true);
+      if (!("findings" in read)) return;
+      expect(
+        read.findings
+          .filter((f) => f.schema === schema)
+          .map((f) => f.rule)
+          .sort(),
+      ).toEqual(["rls_policy_always_true", "rls_references_user_metadata"]);
+      expect(
+        (await admin.query("show quote_all_identifiers")).rows[0]
+          .quote_all_identifiers,
+      ).toBe("on");
+    } finally {
+      await admin.end();
     }
   });
 
