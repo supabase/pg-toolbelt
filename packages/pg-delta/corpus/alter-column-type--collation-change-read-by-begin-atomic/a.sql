@@ -1,0 +1,3 @@
+CREATE TABLE t (id int, v text COLLATE "C");
+CREATE FUNCTION f() RETURNS text LANGUAGE sql
+  BEGIN ATOMIC SELECT min(v) FROM t; END;
