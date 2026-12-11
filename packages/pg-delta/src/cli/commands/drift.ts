@@ -9,7 +9,12 @@ import { encodeId } from "../../core/stable-id.ts";
 import { loadSnapshot } from "../../frontends/snapshot-file.ts";
 import { exitIfBlocking, printDiagnostics } from "../diagnostics.ts";
 import { makePool } from "../pool.ts";
-import { CliExit, parseFlags, UsageError } from "../flags.ts";
+import {
+  CliExit,
+  parseFlags,
+  parsePositiveIntFlag,
+  UsageError,
+} from "../flags.ts";
 import {
   PROFILE_IDS,
   reconcileSnapshotProfile,
@@ -25,11 +30,12 @@ export async function cmdDrift(args: string[]): Promise<void> {
       profile: { type: "value" },
       "strict-coverage": { type: "boolean" },
       "unsafe-show-secrets": { type: "boolean" },
+      "extract-concurrency": { type: "value" },
     });
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
-        `${err.message}\nUsage: pgdelta drift --env <pg-url> --snapshot <file> [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets]`,
+        `${err.message}\nUsage: pgdelta drift --env <pg-url> --snapshot <file> [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets] [--extract-concurrency <n>]`,
       );
     }
     throw err;
@@ -38,8 +44,12 @@ export async function cmdDrift(args: string[]): Promise<void> {
   const { flags } = parsed;
   const envUrl = flags["env"];
   const snapshotPath = flags["snapshot"];
+  const extractConcurrency = parsePositiveIntFlag(
+    "extract-concurrency",
+    flags["extract-concurrency"],
+  );
 
-  const env = makePool(envUrl);
+  const env = makePool(envUrl, { extractConcurrency });
   try {
     const {
       factBase: snapshotFb,
@@ -95,7 +105,12 @@ export async function cmdDrift(args: string[]): Promise<void> {
       factBase: liveFb,
       pgVersion: livePgVersion,
       diagnostics,
-    } = await ctx.extract(env.pool, { redactSecrets });
+    } = await ctx.extract(env.pool, {
+      redactSecrets,
+      ...(extractConcurrency !== undefined
+        ? { concurrency: extractConcurrency }
+        : {}),
+    });
     printDiagnostics(diagnostics);
     // Combined set (snapshot + live), same as every other multi-source
     // command — blocking semantics/exit codes are unchanged: this only

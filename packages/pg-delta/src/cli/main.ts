@@ -65,21 +65,24 @@ Commands:
   plan           --source <pg-url> --desired <pg-url>
                  [--renames auto|prompt|off] [--no-compact] [--out <plan.json>]
                  [--accept-rename <from>=<to>] ... [--max-locks <n>]
+                 [--extract-concurrency <n>]
   apply          --plan <plan.json> --target <pg-url> [--force] [--allow-data-loss]
                  [--max-locks <n>] [--split-to-fit] [--batch-transactional]
+                 [--extract-concurrency <n>]
   render         --plan <plan.json> --out <base>.sql [--allow-drops]
   prove          --plan <plan.json> --clone <pg-url> --desired-snapshot <file>
                  [--strict-audit] [--audit-all]
                  [--trusted-local-host <hostname>]... [--allow-remote-clone]
-                 [--allow-unverified-source-identity]
-  diff           --source <pg-url> --desired <pg-url>
-  drift          --env <pg-url> --snapshot <file>
-  snapshot       --source <pg-url> --out <file>
+                 [--allow-unverified-source-identity] [--extract-concurrency <n>]
+  diff           --source <pg-url> --desired <pg-url> [--extract-concurrency <n>]
+  drift          --env <pg-url> --snapshot <file> [--extract-concurrency <n>]
+  snapshot       --source <pg-url> --out <file> [--extract-concurrency <n>]
   schema export  --source <pg-url> --out-dir <dir> [--layout by-object|ordered|grouped]
                  [--path-style flat|nested]   (flat: <schema>/…, _cluster/…)
                  [--format-options <json>]   (pretty-print SQL; any layout)
                  grouped adds: [--grouping-mode single-file|subdirectory]
                  [--group-patterns <json>] [--flat-schemas <csv>] [--no-group-partitions]
+                 [--extract-concurrency <n>]
   schema apply   --dir <dir> [--shadow <pg-url>] --target <pg-url>
                  [--renames auto|prompt|off] [--force] [--allow-data-loss]
                  [--scope database|cluster] [--isolated-shadow] [--strict-data-statements]
@@ -88,6 +91,7 @@ Commands:
                  [--accept-rename <from>=<to>] ... [--no-reorder]
                  [--dry-run] [--verbose] [--out-plan <plan.json>]
                  [--max-locks <n>] [--split-to-fit] [--batch-transactional]
+                 [--extract-concurrency <n>]
   schema lint    --dir <dir>
 
 Notes:
@@ -198,6 +202,16 @@ Notes:
     transactional segment as bounded simple-protocol batches instead of
     one query per statement. COMMIT stays its own round trip. Default is
     one query per statement.
+  --extract-concurrency <n> (plan, diff, drift, snapshot, apply, prove,
+    schema export, schema apply): opt-in. Extract each catalog over up to n
+    connections that share one snapshot; the result is identical to a serial
+    extraction, only faster on a high-latency link. Default is serial (one
+    connection per extraction). n is capped at 8, each pool is sized to fit
+    it, and extraction silently stays serial when the snapshot cannot be
+    shared (a standby, or a pooler that rejects SET TRANSACTION SNAPSHOT).
+    Every stream is a database connection: plan, diff and schema apply
+    extract two databases at once, so they can open up to 2n connections.
+    Keep n small against servers with a tight connection limit.
   --unsafe-show-secrets (plan, diff, drift, snapshot, schema export, schema apply):
     emit REAL foreign-data option values and subscription conninfo instead of
     redacted placeholders. Off by default; raises a loud warning when set.
@@ -224,6 +238,7 @@ Subcommands:
                  [--format-options <json>]   (pretty-print SQL; any layout)
                  grouped adds: [--grouping-mode single-file|subdirectory]
                  [--group-patterns <json>] [--flat-schemas <csv>] [--no-group-partitions]
+                 [--extract-concurrency <n>]
   schema apply   --dir <dir> [--shadow <pg-url>] --target <pg-url>
                  [--renames auto|prompt|off] [--force] [--allow-data-loss]
                  [--scope database|cluster] [--isolated-shadow] [--strict-data-statements]
@@ -232,6 +247,7 @@ Subcommands:
                  [--accept-rename <from>=<to>] ... [--no-reorder]
                  [--dry-run] [--verbose] [--out-plan <plan.json>]
                  [--max-locks <n>] [--split-to-fit] [--batch-transactional]
+                 [--extract-concurrency <n>]
   schema lint    --dir <dir>
                  Statically check the SQL files (pg-topo) for shadow-load
                  cycles and other issues, without touching a database.

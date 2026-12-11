@@ -43,7 +43,7 @@ const USAGE =
   `[--profile ${PROFILE_IDS}] ` +
   "[--renames auto|prompt|off] [--no-compact] [--out <plan.json>] " +
   "[--accept-rename <from>=<to>] ... [--restrict-to-applier] [--no-restrict-to-applier] [--strict-coverage] " +
-  "[--unsafe-show-secrets] [--max-locks <n>]\n";
+  "[--unsafe-show-secrets] [--max-locks <n>] [--extract-concurrency <n>]\n";
 
 export function formatPlanIdentityWarning(
   code: DatabaseIdentityObservationUnavailableCode,
@@ -80,6 +80,7 @@ export async function cmdPlan(args: string[]): Promise<void> {
       "strict-coverage": { type: "boolean" },
       "unsafe-show-secrets": { type: "boolean" },
       "max-locks": { type: "value" },
+      "extract-concurrency": { type: "value" },
     });
   } catch (err) {
     if (err instanceof UsageError) {
@@ -95,6 +96,10 @@ export async function cmdPlan(args: string[]): Promise<void> {
   const outPath = flags["out"];
   const acceptRenameRaw = flags["accept-rename"]; // string[]
   const maxLocks = parsePositiveIntFlag("max-locks", flags["max-locks"]);
+  const extractConcurrency = parsePositiveIntFlag(
+    "extract-concurrency",
+    flags["extract-concurrency"],
+  );
 
   // --renames default for CLI is "prompt"
   let renames: RenameMode = "prompt";
@@ -128,8 +133,8 @@ export async function cmdPlan(args: string[]): Promise<void> {
     }
   }
 
-  const src = makePool(sourceUrl, { role: "source" });
-  const dst = makePool(desiredUrl);
+  const src = makePool(sourceUrl, { role: "source", extractConcurrency });
+  const dst = makePool(desiredUrl, { extractConcurrency });
   try {
     // redaction mode is passed into profile resolution so a profile-declared
     // baseline captured in the OTHER mode is rejected (its secret-bearing facts
@@ -146,9 +151,15 @@ export async function cmdPlan(args: string[]): Promise<void> {
 
     process.stderr.write("Extracting source...\n");
     process.stderr.write("Extracting desired...\n");
+    const extractOptions = {
+      redactSecrets,
+      ...(extractConcurrency !== undefined
+        ? { concurrency: extractConcurrency }
+        : {}),
+    };
     const [sourceResult, desiredResult] = await Promise.all([
-      ctx.extract(src.pool, { redactSecrets }),
-      ctx.extract(dst.pool, { redactSecrets }),
+      ctx.extract(src.pool, extractOptions),
+      ctx.extract(dst.pool, extractOptions),
     ]);
     let sourceIdentity;
     try {

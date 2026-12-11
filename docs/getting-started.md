@@ -234,15 +234,15 @@ has drifted (and prints the deltas) — handy in CI.
 
 | Command | What it does | Key flags |
 |---|---|---|
-| `diff` | Print the deltas between two live DBs | `--source` `--desired` `[--strict-coverage]` |
-| `plan` | Produce a plan artifact (JSON) | `--source` `--desired` `[--out]` `[--profile]` `[--renames]` `[--no-compact]` `[--accept-rename]` `[--restrict-to-applier]` `[--no-restrict-to-applier]` `[--strict-coverage]` |
+| `diff` | Print the deltas between two live DBs | `--source` `--desired` `[--strict-coverage]` `[--extract-concurrency]` |
+| `plan` | Produce a plan artifact (JSON) | `--source` `--desired` `[--out]` `[--profile]` `[--renames]` `[--no-compact]` `[--accept-rename]` `[--restrict-to-applier]` `[--no-restrict-to-applier]` `[--strict-coverage]` `[--extract-concurrency]` |
 | `render` | Write a plan out as reviewable `.sql` | `--plan` `--out` `[--allow-drops]` |
-| `apply` | Apply a plan to a target | `--plan` `--target` `[--profile]` `[--force]` `[--allow-data-loss]` |
-| `prove` | Apply a plan to a clone and verify convergence + data preservation | `--plan` `--clone` `--desired-snapshot` `[--profile]` `[--strict-audit]` `[--audit-all]` `[--trusted-local-host]` `[--allow-remote-clone]` `[--allow-unverified-source-identity]` |
-| `snapshot` | Save a database's fact base to a file | `--source` `--out` `[--strict-coverage]` |
-| `drift` | Compare a live DB against a saved snapshot | `--env` `--snapshot` `[--strict-coverage]` |
-| `schema export` | Export a live DB to `.sql` files | `--source` `--out-dir` `[--scope]` `[--layout]` `[--path-style]` `[--format-options]` `[--no-format]` `[--profile]` `[--strict-coverage]` |
-| `schema apply` | Load `.sql` files via a shadow DB and migrate a target | `--dir` `[--shadow]` `--target` `[--scope]` `[--isolated-shadow]` `[--renames]` `[--accept-rename]` `[--force]` `[--allow-data-loss]` `[--no-reorder]` `[--trusted-local-host]` `[--allow-remote-shadow]` `[--profile]` `[--restrict-to-applier]` `[--no-restrict-to-applier]` `[--strict-coverage]` `[--dry-run]` `[--verbose]` `[--out-plan]` |
+| `apply` | Apply a plan to a target | `--plan` `--target` `[--profile]` `[--force]` `[--allow-data-loss]` `[--extract-concurrency]` |
+| `prove` | Apply a plan to a clone and verify convergence + data preservation | `--plan` `--clone` `--desired-snapshot` `[--profile]` `[--strict-audit]` `[--audit-all]` `[--trusted-local-host]` `[--allow-remote-clone]` `[--allow-unverified-source-identity]` `[--extract-concurrency]` |
+| `snapshot` | Save a database's fact base to a file | `--source` `--out` `[--strict-coverage]` `[--extract-concurrency]` |
+| `drift` | Compare a live DB against a saved snapshot | `--env` `--snapshot` `[--strict-coverage]` `[--extract-concurrency]` |
+| `schema export` | Export a live DB to `.sql` files | `--source` `--out-dir` `[--scope]` `[--layout]` `[--path-style]` `[--format-options]` `[--no-format]` `[--profile]` `[--strict-coverage]` `[--extract-concurrency]` |
+| `schema apply` | Load `.sql` files via a shadow DB and migrate a target | `--dir` `[--shadow]` `--target` `[--scope]` `[--isolated-shadow]` `[--renames]` `[--accept-rename]` `[--force]` `[--allow-data-loss]` `[--no-reorder]` `[--trusted-local-host]` `[--allow-remote-shadow]` `[--profile]` `[--restrict-to-applier]` `[--no-restrict-to-applier]` `[--strict-coverage]` `[--dry-run]` `[--verbose]` `[--out-plan]` `[--extract-concurrency]` |
 | `schema lint` | Statically check `.sql` files for load-order problems (no database) | `--dir` `[--custom-migration-refs warn\|off]` |
 
 Common flags, explained:
@@ -254,6 +254,14 @@ Common flags, explained:
   below.
 - **`--strict-coverage`** — refuse to act while user objects exist in a kind the
   engine doesn't model yet (instead of silently ignoring them).
+- **`--extract-concurrency <n>`** — opt-in: extract each catalog over up to `n`
+  connections that share one snapshot (capped at 8). The result is identical
+  to the default serial extraction; it only saves round-trip time on a
+  high-latency link, and stays serial when the snapshot cannot be shared (a
+  standby, or a pooler that rejects `SET TRANSACTION SNAPSHOT`). Every stream
+  is a connection, and `plan`, `diff` and `schema apply` extract two databases
+  at once, so they can open up to `2n`: keep `n` small against a server with a
+  tight connection limit.
 - **`--strict-audit`** — on `prove`, fail when the plan's projection audit has
   suspicious entries. Acknowledged-only entries do not block; baseline and
   `managedBy` causes are non-blocking by themselves, while any suspicious cause

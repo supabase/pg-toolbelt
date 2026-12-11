@@ -28,6 +28,28 @@ describe("schema help", () => {
     expect(stdout).toContain("--verbose");
     expect(stdout).toContain("--out-plan");
   });
+
+  test("lists --extract-concurrency on both schema frontends", async () => {
+    const { stdout, exitCode } = await runHelp("schema", "--help");
+
+    expect(exitCode).toBe(0);
+    expect(stdout.match(/\[--extract-concurrency <n>\]/g)?.length).toBe(2);
+  });
+});
+
+describe("extract concurrency help", () => {
+  test("documents the opt-in flag and its connection cost", async () => {
+    const { stdout, exitCode } = await runHelp("--help");
+
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain(
+      "--extract-concurrency <n> (plan, diff, drift, snapshot, apply, prove,",
+    );
+    expect(stdout).toMatch(/Default is serial/);
+    expect(stdout).toMatch(
+      /plan, diff and schema apply\s+extract two databases at once/,
+    );
+  });
 });
 
 describe("top-level help", () => {

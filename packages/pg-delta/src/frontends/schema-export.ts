@@ -36,6 +36,10 @@ export interface BuildSchemaExportOptions {
   scope?: ManagementScope;
   /** Secret redaction mode. Default: `true`. */
   redactSecrets?: boolean;
+  /** `ExtractOptions.concurrency` for the source extract (opt-in; default
+   *  serial). The pool must have room for the streams; extract clamps to its
+   *  `max`. */
+  extractConcurrency?: number;
   /** Extra resolveProfile options (restrictToApplier, baselineDir, …). */
   resolveOptions?: Omit<ResolveProfileOptions, "redactSecrets">;
   layout?: "by-object" | "ordered" | "grouped";
@@ -87,6 +91,9 @@ export async function buildSchemaExport(
 
   const { factBase, diagnostics, pgVersion } = await ctx.extract(pool, {
     redactSecrets,
+    ...(options.extractConcurrency !== undefined
+      ? { concurrency: options.extractConcurrency }
+      : {}),
   });
 
   const assumed = ctx.planOptions.policy
