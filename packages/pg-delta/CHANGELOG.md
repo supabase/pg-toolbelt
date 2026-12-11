@@ -1,5 +1,18 @@
 # @supabase/pg-delta
 
+## 1.0.0-alpha.63
+
+### Patch Changes
+
+- f0b18a3: Speed up planning changes that alter many objects depending on another altered object, such as a schema's owner changing along with its tables: the ordering check now reuses one dependency map instead of rebuilding it for every object. Plans are unchanged.
+- 9bf9c1e: Changing the type of a column that a generated column reads no longer fails at apply with `cannot alter type of a column used by a generated column`. The plan drops the generated column before the `ALTER COLUMN … TYPE` and adds it back with its expression after, so PostgreSQL recomputes its values. The drop is reported as destructive, so `apply` needs `--allow-data-loss`, and the generated column moves to the end of the table. When a partition or child table overrides that generated column's expression, the plan refuses the change instead of resetting the override.
+- 3819448: Speed up planning schemas that create many objects: default-privilege facts are now collected once per plan instead of once for each created object.
+- 1e5c8ae: `planSchemaFiles` and `schema apply` now emit a `duplicate_producer` warning, naming each statement as `file:line:col` (file name only under `--skip-cluster-ddl`), when two statements define the same object (which one takes effect depends on load order); it never blocks, even with `--strict-coverage`. The check runs in the reorder assist, so `--no-reorder` or a missing `@supabase/pg-topo` skips it.
+- Updated dependencies [fb838c9]
+- Updated dependencies [2591f8a]
+- Updated dependencies [98b4abf]
+  - @supabase/pg-topo@1.0.0-alpha.10
+
 ## 1.0.0-alpha.62
 
 ### Minor Changes

@@ -1,5 +1,13 @@
 # @supabase/pg-topo
 
+## 1.0.0-alpha.10
+
+### Patch Changes
+
+- fb838c9: Move to the PostgreSQL 18 parser line (`plpgsql-parser` 18.x). This drops about 21 MB of unused Babel and protobufjs from installs. `@pgsql/traverse` is no longer a direct dependency. Statement text still carries the comments above each statement, and `-- pg-topo:` annotations after `;;` or a leading `;` now apply. `sourceOffset` points at the statement's first keyword instead of a comment above it. PL/pgSQL bodies are compiled with their own function header, so set-returning functions (`RETURN QUERY` / `RETURN NEXT`) now get body dependencies. `validateSqlSyntax` now accepts PostgreSQL 18 syntax. The 18.x AST walker also visits casts and rule actions, so a view or SQL body casting to a domain or a view's row type, and a rule writing to a table, now order after what they reference (CLI-3270, CLI-3271).
+- 2591f8a: Treat a `create … if not exists` statement repeated across files (for example `create schema if not exists app;` at the top of each file) as one object instead of reporting `DUPLICATE_PRODUCER`. Statements that use the object are ordered after every copy. A plain `create` next to an `if not exists` one, or two `if not exists` statements that differ, still report the duplicate.
+- 98b4abf: A function that calls itself no longer gets an `UNRESOLVED_DEPENDENCY` when it is the only definition matching the call.
+
 ## 1.0.0-alpha.9
 
 ### Patch Changes
