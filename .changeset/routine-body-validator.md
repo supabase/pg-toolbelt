@@ -1,0 +1,9 @@
+---
+"@supabase/pg-delta": patch
+---
+
+Post-load routine body validation (`invalid_routine_body`, `--strict-function-bodies` / `strictFunctionBodies`) now only reports real problems in your own routines. It used to replay every routine as `CREATE OR REPLACE FUNCTION` with `check_function_bodies = on`, so a non-superuser loading role got "permission denied for schema …" or "must be owner of function …" for perfectly valid routines, and the replay mutated the shadow and re-fired DDL event triggers. Bodies are now checked by calling the language's own validator on the stored routine, applying the routine's own `SET` clauses (such as `SET search_path`) while it runs and rolling them back afterwards, so nothing in the shadow changes and no ownership or schema CREATE privilege is needed.
+
+When the loading role cannot validate a routine (it lacks `EXECUTE` on the routine or `USAGE` on its language, or Postgres denies it access to something the body references), the load now reports a distinct `routine_body_not_validated` diagnostic instead of a bogus `invalid_routine_body`. It is a warning by default and an error under `--strict-function-bodies`, so a strict check that could not run never passes silently. Diagnostics also carry the routine as `subject` and the Postgres SQLSTATE (and DETAIL, when present) in `context`. A lost connection, timeout, or other server shutdown during validation now fails the load instead of being reported as an invalid routine.
+
+Routines in assumed (platform) schemas that were not seeded into the shadow, such as `auth` or `storage` in an isolated shadow pre-provisioned by the Supabase CLI, are no longer validated. This relies on the policy excluding those schemas from scope (the Supabase policy does), which makes their facts reference-only. Changing a routine in a seeded schema still fails loud, including one that cannot be validated.
