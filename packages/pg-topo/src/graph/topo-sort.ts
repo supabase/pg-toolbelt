@@ -56,8 +56,9 @@ const STATEMENT_CLASS_WEIGHT: Partial<Record<StatementClass, number>> = {
 
   ALTER_OWNER: 53,
   COMMENT: 54,
+  // Equal weights keep grants and revokes in written order.
   GRANT: 55,
-  REVOKE: 56,
+  REVOKE: 55,
   ALTER_DEFAULT_PRIVILEGES: 57,
 };
 
