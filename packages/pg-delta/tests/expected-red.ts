@@ -63,11 +63,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "table-ops--inherits-redeclared-column-on-existing-child:reverse",
     { failure: 'cannot drop inherited column "x"' },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/615 - the FK stays in place while both ends are retyped.
-  [
-    "alter-column-type--fk-retype-both-ends",
-    { failure: 'foreign key constraint "t3_t2_id_fkey" cannot be implemented' },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/616 - the retype resets the column's collation to the type default.
   [
     "alter-column-type--collation-kept-on-retype",
@@ -92,11 +87,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "identity-operations--add-identity-needs-not-null-and-type:forward",
     { failure: "must be declared NOT NULL before identity can be added" },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/619 - the enum rebuild retypes the column while a policy still references it.
-  [
-    "type-ops--enum-remove-label-policy:forward",
-    { failure: "cannot alter type of a column used in a policy definition" },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/620 - the retype always casts directly, even where no cast exists.
   [
     "alter-column-type--no-cast:forward",
@@ -105,31 +95,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
   [
     "alter-column-type--no-cast:reverse",
     { failure: "cannot cast type integer to text[]" },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/635 - the collation is dropped and re-created while a column uses it.
-  // The libc scenario fails on every major; the ICU one (the issue's form) is PG 15+ only because of #641.
-  [
-    "collation-ops--libc-locale-change-used-by-column",
-    {
-      failure:
-        "cannot drop collation public.co because other objects depend on it",
-    },
-  ],
-  [
-    "collation-ops--determinism-change-used-by-column",
-    {
-      failure:
-        "cannot drop collation public.co because other objects depend on it",
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/636 - the function is dropped while a generated column still calls it.
-  // PG 15+ refuses the drop; PG 14 drops the column with the function, so the proof reports drift.
-  [
-    "function-ops--replace-used-by-generated-column",
-    {
-      failure:
-        /cannot drop function public\.f\(integer\) because other objects depend on it|proof failed\s+drift:\s+add column:public\.t\.c\b/,
-    },
   ],
   // https://github.com/supabase/pg-toolbelt/issues/640 - the new range is created before the old one releases its multirange name.
   [
@@ -351,15 +316,55 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
         'cannot alter table "t2" because column "t1.r" uses its row type',
     },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/678 - the enum rebuild creates the type without its privileges.
+  // https://github.com/supabase/pg-toolbelt/issues/698 - a collation-only column change drops and re-adds the column, so its values
+  // are lost (a STORED generated column reading it and a publication row filter over it are rebuilt around the drop).
   [
-    "type-ops--enum-remove-label-keeps-grant:forward",
-    { failure: "add acl:(type:public.mood).corpus_enum_user" },
+    "alter-column-type--collation-change-keeps-data",
+    { failure: '"public"."t": 1 -> 1 rows' },
   ],
   [
-    "type-ops--enum-remove-label-keeps-public-revoke:forward",
+    "alter-column-type--collation-change-read-by-begin-atomic",
+    { failure: '"public"."t": 1 -> 1 rows' },
+  ],
+  [
+    "alter-column-type--collation-change-read-by-generated",
+    { failure: '"public"."t": 1 -> 1 rows' },
+  ],
+  [
+    "publication-operations--row-filter-column-collation-change",
+    { failure: '"public"."t": 1 -> 1 rows' },
+  ],
+  [
+    "alter-column-type--collation-fk-both-ends-nondeterministic",
+    { failure: 'column "code" of relation "parent" contains null values' },
+  ],
+  // https://github.com/supabase/pg-toolbelt/issues/635 - the unique index is rebuilt across the collation re-create, which drops
+  // the table's REPLICA IDENTITY USING INDEX designation.
+  [
+    "collation-ops--locale-change-replica-identity-index",
     {
-      failure: 'set acl:(type:public.mood).PUBLIC.privileges: ["USAGE"] -> []',
+      failure: 'set table:public.t.replicaIdentityIndex: null -> "t_name_key"',
     },
+  ],
+  // https://github.com/supabase/pg-toolbelt/issues/635 - with the column also retyped, the retype both releases and consumes the
+  // re-created collation, so it cycles with the collation's DROP + CREATE.
+  [
+    "collation-ops--locale-change-and-column-retype",
+    { failure: /dependency cycle among[\s\S]*DROP COLLATION "public"\."co"/ },
+  ],
+  // https://github.com/supabase/pg-toolbelt/issues/636 - the STORED generated column is now rebuilt around the function replace,
+  // but the function body names the enum unqualified, and apply runs with search_path = pg_catalog.
+  [
+    "type-ops--enum-remove-label-and-function-replace-used-by-generated",
+    { failure: 'type "mood" does not exist' },
+  ],
+  // https://github.com/supabase/pg-toolbelt/issues/701 - a typed table's column is added or dropped with ALTER TABLE as well as through ALTER TYPE ... CASCADE.
+  [
+    "type-ops--composite-add-attribute-typed-table:forward",
+    { failure: "cannot add column to typed table" },
+  ],
+  [
+    "type-ops--composite-add-attribute-typed-table:reverse",
+    { failure: "cannot drop column from typed table" },
   ],
 ]);

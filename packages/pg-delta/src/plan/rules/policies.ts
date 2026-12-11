@@ -9,7 +9,6 @@ export const policyRules: Record<string, KindRules> = {
   policy: {
     weight: 16,
     cascadesToChildren: true,
-    rebuildable: true,
     // Never fold a policy's drop into its table's DROP (mirrors the FK-constraint
     // exception). A policy's USING / WITH CHECK can reference another object (a
     // view, function, …) dropped separately; PostgreSQL refuses to drop that

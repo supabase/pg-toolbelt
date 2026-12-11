@@ -90,6 +90,10 @@ export async function fetchDependencyRows(
              d.refclassid, d.refobjid, d.refobjsubid
       FROM pg_depend d
       WHERE d.deptype IN ('n', 'a')
+        -- a publication membership's auto dependency on its own publication
+        -- is its parent link, already carried by the fact
+        AND NOT (d.classid = 'pg_publication_rel'::regclass
+                 AND d.refclassid = 'pg_publication'::regclass)
         -- sequence OWNED BY is carried as payload + ALTER SEQUENCE … OWNED BY
         -- (pg_dump's model); the auto edge would cycle with the column default
         AND NOT (d.deptype = 'a'
@@ -304,9 +308,17 @@ export async function fetchDependencyRows(
       SELECT pb.oid, json_build_object('kind','publication','name',pb.pubname) AS id
       FROM pg_publication pb
     ),
+    -- a membership's dependencies (its table, and the columns its column
+    -- list and row filter read) belong to the membership, which is rebuilt
+    -- around a change to them, not to the publication
     pubrel AS (
-      SELECT pr.oid, json_build_object('kind','publication','name',pb.pubname) AS id
-      FROM pg_publication_rel pr JOIN pg_publication pb ON pb.oid = pr.prpubid
+      SELECT pr.oid, json_build_object('kind','publicationRel',
+               'publication',pb.pubname,'schema',prn.nspname,
+               'table',prc.relname) AS id
+      FROM pg_publication_rel pr
+      JOIN pg_publication pb ON pb.oid = pr.prpubid
+      JOIN pg_class prc ON prc.oid = pr.prrelid
+      JOIN pg_namespace prn ON prn.oid = prc.relnamespace
     ),
     fdw AS (
       SELECT fd.oid, json_build_object('kind','fdw','name',fd.fdwname) AS id
@@ -504,6 +516,13 @@ export function applyDependencyRows(
           schema: o["schema"] as string,
           name: o["name"] as string,
           args: (o["args"] as unknown as string[]).map(String),
+        };
+      case "publicationRel":
+        return {
+          kind: "publicationRel",
+          publication: o["publication"] as string,
+          schema: o["schema"] as string,
+          table: o["table"] as string,
         };
       default:
         return undefined;

@@ -1214,8 +1214,11 @@ function adpCustomizesObjtype(adp: AdpIndex, target: StableId): boolean {
 function materializedObjects(
   actions: readonly Action[],
   desired: FactBase,
+  recreatedInPlace: ReadonlySet<string>,
 ): Set<string> {
-  const created = new Set<string>();
+  // an in-place alter that re-creates its subject (an enum value-set rebuild)
+  // leaves it with the same built-in defaults as a fresh CREATE
+  const created = new Set<string>(recreatedInPlace);
   for (const action of actions) {
     const fresh =
       action.verb === "create" ||
@@ -1304,6 +1307,7 @@ export function elideDefaultAclCreates(
   actions: readonly Action[],
   desired: FactBase,
   capability?: ApplierCapability,
+  recreatedInPlace: ReadonlySet<string> = new Set(),
 ): Action[] {
   // ADP lookup table, built ONCE. The predicate below used to re-scan
   // `desired.facts()` (a freshly materialized array) per acl-create action,
@@ -1311,7 +1315,11 @@ export function elideDefaultAclCreates(
   // large catalog.
   const adp = buildAdpIndex(desired, capability);
 
-  const createdObjects = materializedObjects(actions, desired);
+  const createdObjects = materializedObjects(
+    actions,
+    desired,
+    recreatedInPlace,
+  );
 
   const elidable = new Set<string>();
   for (const action of actions) {
@@ -1510,8 +1518,13 @@ export function elideCoCreateRevokeBeforeGrant(
   desired: FactBase,
   capability?: ApplierCapability,
   assumedDefaultGrants: readonly AssumedDefaultGrant[] = [],
+  recreatedInPlace: ReadonlySet<string> = new Set(),
 ): Action[] {
-  const createdObjects = materializedObjects(actions, desired);
+  const createdObjects = materializedObjects(
+    actions,
+    desired,
+    recreatedInPlace,
+  );
   if (createdObjects.size === 0) return [...actions];
 
   // index default-privilege facts once (small set) for the superset guard.

@@ -7,7 +7,6 @@ export const constraintRules: Record<string, KindRules> = {
   constraint: {
     weight: 10,
     cascadesToChildren: true,
-    rebuildable: true,
     namedAfterParent: (fact) => p(fact, "_inherited") !== true,
     renamedThroughParent: (fact) => p(fact, "_inherited") === true,
     namesRelation: (fact) => ["p", "u", "x"].includes(str(p(fact, "type"))),

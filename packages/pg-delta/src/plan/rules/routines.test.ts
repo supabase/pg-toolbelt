@@ -13,7 +13,7 @@ import { describe, expect, test } from "bun:test";
 import { buildFactBase, type Fact } from "../../core/fact.ts";
 import { encodeId, type StableId } from "../../core/stable-id.ts";
 import { routineRules } from "./routines.ts";
-import { triggerRules } from "./triggers.ts";
+import { reactionFor } from "./dependent-reactions.ts";
 
 const fnId: StableId = { kind: "function", schema: "s", name: "f", args: [] };
 const schemaFact: Fact = { id: { kind: "schema", name: "s" }, payload: {} };
@@ -85,6 +85,19 @@ describe("eventTrigger stays rebuildable (backing-function demolition)", () => {
   // Alpine cannot express a same-id replace of an `() RETURNS event_trigger`
   // plpgsql function to drive it through the corpus.
   test("eventTrigger is rebuildable", () => {
-    expect(triggerRules.eventTrigger!.rebuildable).toBe(true);
+    const et: Fact = { id: { kind: "eventTrigger", name: "et" }, payload: {} };
+    const fn: Fact = { id: fnId, parent: schemaFact.id, payload: {} };
+    const source = buildFactBase([schemaFact, fn, et], []);
+    expect(
+      reactionFor({
+        dependent: et,
+        dependency: fn,
+        edge: { from: et.id, to: fnId, kind: "depends" },
+        transition: "replaced",
+        isRetyped: () => false,
+        isMigrated: () => false,
+        source,
+      }),
+    ).toEqual({ kind: "rebuild" });
   });
 });
