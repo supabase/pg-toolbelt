@@ -157,6 +157,7 @@
     "partition-replace-index-attach",
     "pg-cron-username-elision",
     "pg-delta-clean-room-rewrite",
+    "pg-delta-exclude-unit-tests",
     "pg-delta-partition-check-constraint-inhcount",
     "pg-delta-public-default-privilege-diff",
     "pg-delta-review-fidelity-fixes",
