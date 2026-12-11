@@ -15,14 +15,20 @@
  *   3. USER routine (schema not seeded) → WARNING by default (code
  *      `invalid_routine_body`), FATAL only under `strictFunctionBodies: true`.
  *
- * This file covers class 3 (the mission) and the strict opt-in, plus an
- * end-to-end export → apply round-trip against a fresh database with default
- * (lenient) settings.
+ * Routine bodies are validated by calling the language validator on the stored
+ * routine, never by replaying its DDL, so what the loading role owns or may
+ * create does not matter; a routine it cannot EXECUTE is reported as
+ * `routine_body_not_validated` instead. This file covers class 3 (the mission)
+ * and the strict opt-in, those validation semantics, and an end-to-end
+ * export → apply round-trip against a fresh database with default (lenient)
+ * settings.
  *
  * Stock alpine image; Docker required.
  */
 import { describe, expect, test } from "bun:test";
 import pg from "pg";
+import type { Diagnostic } from "../src/core/diagnostic.ts";
+import type { StableId } from "../src/core/stable-id.ts";
 import { extract } from "../src/extract/extract.ts";
 import { exportSqlFiles } from "../src/frontends/export-sql-files.ts";
 import {
@@ -30,7 +36,7 @@ import {
   ShadowLoadError,
 } from "../src/frontends/load-sql-files.ts";
 import { queryText } from "./apply-test-helpers.ts";
-import { createTestDb, sharedCluster } from "./containers.ts";
+import { createTestDb, sharedCluster, type TestDb } from "./containers.ts";
 
 async function captureError(promise: Promise<unknown>): Promise<unknown> {
   return promise.then(
@@ -45,15 +51,27 @@ async function captureError(promise: Promise<unknown>): Promise<unknown> {
 const LEGACY_FN_SQL =
   "CREATE FUNCTION public.legacy() RETURNS int LANGUAGE sql AS 'SELECT x FROM nonexistent';";
 
-// Enough valid user routines to span several re-validation round trips.
+// Enough valid user routines to span several re-validation round trips. The
+// catalog query orders routines by name, so `m*` sorts after `legacy` and
+// before `zz_legacy`.
 const MANY_FNS_SQL = Array.from(
   { length: 450 },
   (_, i) =>
-    `CREATE FUNCTION public.f${i}() RETURNS int LANGUAGE sql AS 'SELECT ${i}';`,
+    `CREATE FUNCTION public.m${i}() RETURNS int LANGUAGE sql AS 'SELECT ${i}';`,
 ).join("\n");
 
+// Many valid routines that each carry their own `SET search_path = ''`, as
+// many real projects do on every function (bodies fully qualified).
+const MANY_CONFIG_FNS_SQL = `CREATE TABLE public.base (a int);
+${Array.from(
+  { length: 450 },
+  (_, i) =>
+    `CREATE FUNCTION public.c${i}() RETURNS int LANGUAGE sql SET search_path = '' AS 'SELECT count(*)::int + ${i} FROM public.base';`,
+).join("\n")}`;
+
 // LEGACY_FN_SQL first, then the valid routines, then a second broken routine
-// created last, so the two failures land in the first and a later round trip.
+// created last: sorted by name, `legacy` lands in the first validation chunk
+// and `zz_legacy` in a later one.
 const BROKEN_FIRST_AND_LAST_SQL = `${LEGACY_FN_SQL}
 ${MANY_FNS_SQL}
 CREATE FUNCTION public.zz_legacy() RETURNS int LANGUAGE sql AS 'SELECT y FROM nonexistent';`;
@@ -69,6 +87,37 @@ function recordQueries(pool: pg.Pool): string[] {
     };
   });
   return queries;
+}
+
+/** The statements that called a language validator on stored routines. */
+function validatorStatements(queries: string[]): string[] {
+  return queries.filter((q) => /validator\(/.test(q));
+}
+
+/** The statements of the post-load validation phase: everything the loader
+ *  sends between enabling `check_function_bodies` and releasing its session,
+ *  restricted to what validation itself issues. */
+function validationPhaseStatements(queries: string[]): string[] {
+  const start = queries.findIndex((q) =>
+    q.startsWith("SET check_function_bodies = on"),
+  );
+  const end = queries.findIndex((q, i) => i > start && q.startsWith("RESET"));
+  return queries
+    .slice(start + 1, end)
+    .filter((q) => /^(BEGIN|ROLLBACK)|set_config|validator\(/.test(q.trim()));
+}
+
+/** A pool connected to `shadow`'s database as the non-superuser `role`. */
+function loaderPoolFor(shadow: TestDb, role: string): pg.Pool {
+  const pool = new pg.Pool({
+    connectionString: shadow.uri.replace(
+      "postgres://test:test@",
+      `postgres://${role}:loader@`,
+    ),
+    max: 2,
+  });
+  pool.on("error", () => {});
+  return pool;
 }
 
 describe("loadSqlFiles — lenient user-routine body validation", () => {
@@ -122,28 +171,45 @@ describe("loadSqlFiles — lenient user-routine body validation", () => {
     }
   }, 60_000);
 
-  test("re-validation sends many routine definitions in a few round trips", async () => {
+  test("re-validation sends many routines in a few round trips", async () => {
     const shadow = await createTestDb("revalbatch");
     const queries = recordQueries(shadow.pool);
     try {
-      await loadSqlFiles(
+      const result = await loadSqlFiles(
         [{ name: "01_fns.sql", sql: MANY_FNS_SQL }],
         shadow.pool,
       );
-      const checksOn = queries.indexOf("SET check_function_bodies = on");
-      expect(checksOn).toBeGreaterThan(-1);
-      const revalidation = queries
-        .slice(checksOn)
-        .filter((q) => q.startsWith("CREATE OR REPLACE"));
-      // 450 routines: a handful of chunked round trips, not one per routine.
-      expect(revalidation.length).toBeGreaterThan(0);
-      expect(revalidation.length).toBeLessThan(10);
+      expect(
+        result.diagnostics.filter((d) => d.code === "invalid_routine_body"),
+      ).toEqual([]);
+      expect(validatorStatements(queries).length).toBeGreaterThan(0);
+      expect(validatorStatements(queries).length).toBeLessThan(10);
     } finally {
       await shadow.drop();
     }
+
+    // Routines carrying their own SET clause are batched too, not validated one
+    // by one in a transaction each.
+    const configShadow = await createTestDb("revalbatchconfig");
+    const configQueries = recordQueries(configShadow.pool);
+    try {
+      const result = await loadSqlFiles(
+        [{ name: "01_fns.sql", sql: MANY_CONFIG_FNS_SQL }],
+        configShadow.pool,
+      );
+      expect(
+        result.diagnostics.filter((d) => d.code.includes("routine_body")),
+      ).toEqual([]);
+      expect(validationPhaseStatements(configQueries).length).toBeGreaterThan(
+        0,
+      );
+      expect(validationPhaseStatements(configQueries).length).toBeLessThan(20);
+    } finally {
+      await configShadow.drop();
+    }
   }, 60_000);
 
-  test("a routine the loading role cannot replace costs no extra round trips", async () => {
+  test("a valid routine the loading role does not own costs no diagnostic and no extra round trips", async () => {
     const shadow = await createTestDb("revalunowned");
     const owner = `reval_owner_${shadow.name}`;
     const loader = `reval_loader_${shadow.name}`;
@@ -157,14 +223,7 @@ describe("loadSqlFiles — lenient user-routine body validation", () => {
        CREATE FUNCTION public.platform_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
        ALTER FUNCTION public.platform_fn() OWNER TO "${owner}";`,
     );
-    const loaderPool = new pg.Pool({
-      connectionString: shadow.uri.replace(
-        "postgres://test:test@",
-        `postgres://${loader}:loader@`,
-      ),
-      max: 2,
-    });
-    loaderPool.on("error", () => {});
+    const loaderPool = loaderPoolFor(shadow, loader);
     const queries = recordQueries(loaderPool);
     try {
       const result = await loadSqlFiles(
@@ -172,29 +231,429 @@ describe("loadSqlFiles — lenient user-routine body validation", () => {
         loaderPool,
       );
       expect(
-        result.diagnostics.filter((d) => d.code === "invalid_routine_body"),
-      ).toMatchInlineSnapshot(`
-        [
-          {
-            "code": "invalid_routine_body",
-            "message": "public.platform_fn: must be owner of function platform_fn",
-            "severity": "warning",
-          },
-        ]
-      `);
-      const checksOn = queries.indexOf("SET check_function_bodies = on");
-      expect(checksOn).toBeGreaterThan(-1);
-      const revalidation = queries
-        .slice(checksOn)
-        .filter((q) => q.startsWith("CREATE OR REPLACE"));
-      expect(revalidation.length).toBeGreaterThan(0);
-      expect(revalidation.length).toBeLessThan(10);
+        result.diagnostics.filter((d) => d.code.includes("routine_body")),
+      ).toEqual([]);
+      expect(validatorStatements(queries).length).toBeLessThan(10);
     } finally {
       await loaderPool.end();
       await shadow.drop();
       await shadow.cluster.adminPool.query(
         `DROP ROLE IF EXISTS "${loader}"; DROP ROLE IF EXISTS "${owner}";`,
       );
+    }
+  }, 60_000);
+
+  test("a valid routine in a schema the loading role cannot create in is not reported", async () => {
+    const shadow = await createTestDb("revalnocreate");
+    const loader = `reval_loader_${shadow.name}`;
+    await shadow.pool.query(
+      `CREATE ROLE "${loader}" LOGIN PASSWORD 'loader' NOSUPERUSER;
+       GRANT ALL ON DATABASE "${shadow.name}" TO "${loader}";
+       REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+       GRANT USAGE ON SCHEMA public TO "${loader}";
+       CREATE FUNCTION public.owned_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
+       ALTER FUNCTION public.owned_fn() OWNER TO "${loader}";`,
+    );
+    const loaderPool = loaderPoolFor(shadow, loader);
+    try {
+      const result = await loadSqlFiles(
+        [{ name: "01_app.sql", sql: "CREATE SCHEMA app;" }],
+        loaderPool,
+      );
+      expect(
+        result.diagnostics.filter((d) => d.code.includes("routine_body")),
+      ).toEqual([]);
+    } finally {
+      await loaderPool.end();
+      await shadow.drop();
+      await shadow.cluster.adminPool.query(`DROP ROLE IF EXISTS "${loader}"`);
+    }
+  }, 60_000);
+
+  test("a routine's own SET search_path applies while it is validated and never leaks into the session", async () => {
+    const shadow = await createTestDb("revalproconfig");
+    const sql = `CREATE SCHEMA s;
+CREATE TABLE s.t (a int);
+CREATE FUNCTION s.ok() RETURNS int LANGUAGE sql SET search_path = s AS 'SELECT a FROM t LIMIT 1';
+CREATE FUNCTION s.bad() RETURNS int LANGUAGE sql SET search_path = s AS 'SELECT a FROM missing';`;
+    const pool = new pg.Pool({ connectionString: shadow.uri, max: 1 });
+    pool.on("error", () => {});
+    try {
+      const before = (await pool.query(`SHOW search_path`)).rows[0];
+      const result = await loadSqlFiles([{ name: "01_s.sql", sql }], pool);
+      expect(
+        result.diagnostics
+          .filter((d) => d.code === "invalid_routine_body")
+          .map((d) => d.message),
+      ).toEqual(['s.bad: relation "missing" does not exist']);
+      expect((await pool.query(`SHOW search_path`)).rows[0]).toEqual(before);
+    } finally {
+      await pool.end();
+      await shadow.drop();
+    }
+  }, 60_000);
+
+  describe("a routine the loading role cannot execute", () => {
+    async function withSecretRoutine<T>(
+      run: (loaderPool: pg.Pool) => Promise<T>,
+    ): Promise<T> {
+      const shadow = await createTestDb("revalsecret");
+      const loader = `reval_loader_${shadow.name}`;
+      await shadow.pool.query(
+        `CREATE ROLE "${loader}" LOGIN PASSWORD 'loader' NOSUPERUSER;
+         GRANT ALL ON DATABASE "${shadow.name}" TO "${loader}";
+         GRANT ALL ON SCHEMA public TO "${loader}";
+         CREATE FUNCTION public.secret_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
+         REVOKE EXECUTE ON FUNCTION public.secret_fn() FROM PUBLIC;`,
+      );
+      const loaderPool = loaderPoolFor(shadow, loader);
+      try {
+        return await run(loaderPool);
+      } finally {
+        await loaderPool.end();
+        await shadow.drop();
+        await shadow.cluster.adminPool.query(`DROP ROLE IF EXISTS "${loader}"`);
+      }
+    }
+    const files = [{ name: "01_app.sql", sql: "CREATE SCHEMA app;" }];
+    const subject: StableId = {
+      kind: "function",
+      schema: "public",
+      name: "secret_fn",
+      args: [],
+    };
+
+    test("is reported as not validated, a warning by default", async () => {
+      await withSecretRoutine(async (loaderPool) => {
+        const result = await loadSqlFiles(files, loaderPool);
+        const notValidated = result.diagnostics.filter(
+          (d) => d.code === "routine_body_not_validated",
+        );
+        expect(notValidated).toHaveLength(1);
+        expect(notValidated[0]?.severity).toBe("warning");
+        expect(notValidated[0]?.subject).toEqual(subject);
+        expect(notValidated[0]?.message).toStartWith("public.secret_fn:");
+        expect(notValidated[0]?.context?.["sqlstate"]).toBe("42501");
+        expect(
+          result.diagnostics.filter((d) => d.code === "invalid_routine_body"),
+        ).toEqual([]);
+      });
+    }, 60_000);
+
+    test("is an error under strictFunctionBodies", async () => {
+      await withSecretRoutine(async (loaderPool) => {
+        const err = await captureError(
+          loadSqlFiles(files, loaderPool, { strictFunctionBodies: true }),
+        );
+        expect(err).toBeInstanceOf(ShadowLoadError);
+        expect((err as ShadowLoadError).message).toBe(
+          "1 routine body could not be validated",
+        );
+        const detail = (err as ShadowLoadError).details[0];
+        expect(detail?.code).toBe("routine_body_not_validated");
+        expect(detail?.severity).toBe("error");
+        expect(detail?.subject).toEqual(subject);
+        expect(detail?.context?.["sqlstate"]).toBe("42501");
+      });
+    }, 60_000);
+  });
+
+  test("a routine in a seeded schema that cannot be validated fails the load even without strict mode", async () => {
+    const shadow = await createTestDb("revalseeded");
+    const loader = `reval_loader_${shadow.name}`;
+    await shadow.pool.query(
+      `CREATE ROLE "${loader}" LOGIN PASSWORD 'loader' NOSUPERUSER;
+       GRANT ALL ON DATABASE "${shadow.name}" TO "${loader}";
+       GRANT ALL ON SCHEMA public TO "${loader}";
+       CREATE SCHEMA platform;
+       GRANT ALL ON SCHEMA platform TO "${loader}";
+       CREATE FUNCTION platform.secret_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
+       REVOKE EXECUTE ON FUNCTION platform.secret_fn() FROM PUBLIC;`,
+    );
+    const loaderPool = loaderPoolFor(shadow, loader);
+    try {
+      // Empty seed set: the routine is not an unchanged seed.
+      const err = await captureError(
+        loadSqlFiles(
+          [{ name: "01_app.sql", sql: "CREATE SCHEMA app;" }],
+          loaderPool,
+          { seededSchemas: ["platform"], seededRoutines: new Map() },
+        ),
+      );
+      expect(err).toBeInstanceOf(ShadowLoadError);
+      const detail = (err as ShadowLoadError).details.find(
+        (d) => d.code === "routine_body_not_validated",
+      );
+      expect(detail?.severity).toBe("error");
+      expect(detail?.message).toStartWith("platform.secret_fn:");
+    } finally {
+      await loaderPool.end();
+      await shadow.drop();
+      await shadow.cluster.adminPool.query(`DROP ROLE IF EXISTS "${loader}"`);
+    }
+  }, 60_000);
+
+  test("a SECURITY DEFINER routine whose body needs access only its owner has is not validated, not invalid", async () => {
+    const shadow = await createTestDb("revaldefiner");
+    const owner = `reval_owner_${shadow.name}`;
+    const loader = `reval_loader_${shadow.name}`;
+    // The owner alone may use `priv`; parse analysis checks schema USAGE as the
+    // loading role, so the body cannot be checked from here.
+    await shadow.pool.query(
+      `CREATE ROLE "${owner}";
+       CREATE ROLE "${loader}" LOGIN PASSWORD 'loader' NOSUPERUSER;
+       GRANT ALL ON DATABASE "${shadow.name}" TO "${loader}";
+       GRANT ALL ON SCHEMA public TO "${loader}";
+       CREATE SCHEMA priv;
+       CREATE TABLE priv.t (a int);
+       ALTER SCHEMA priv OWNER TO "${owner}";
+       ALTER TABLE priv.t OWNER TO "${owner}";
+       CREATE FUNCTION public.definer_fn() RETURNS int LANGUAGE sql SECURITY DEFINER
+         AS 'SELECT count(*)::int FROM priv.t';
+       ALTER FUNCTION public.definer_fn() OWNER TO "${owner}";`,
+    );
+    const loaderPool = loaderPoolFor(shadow, loader);
+    try {
+      const result = await loadSqlFiles(
+        [{ name: "01_app.sql", sql: "CREATE SCHEMA app;" }],
+        loaderPool,
+        { mode: "isolatedCluster", assumedSchemas: ["priv"] },
+      );
+      const notValidated = result.diagnostics.filter(
+        (d) => d.code === "routine_body_not_validated",
+      );
+      expect(notValidated).toHaveLength(1);
+      expect(notValidated[0]?.severity).toBe("warning");
+      expect(notValidated[0]?.context?.["sqlstate"]).toBe("42501");
+      expect(notValidated[0]?.subject).toEqual({
+        kind: "function",
+        schema: "public",
+        name: "definer_fn",
+        args: [],
+      });
+      expect(
+        result.diagnostics.filter((d) => d.code === "invalid_routine_body"),
+      ).toEqual([]);
+    } finally {
+      await loaderPool.end();
+      await shadow.drop();
+      await shadow.cluster.adminPool.query(
+        `DROP ROLE IF EXISTS "${loader}"; DROP ROLE IF EXISTS "${owner}";`,
+      );
+    }
+  }, 60_000);
+
+  test("a foreign-owned SECURITY DEFINER routine whose SET search_path hides a schema only its owner can use is not validated, not invalid", async () => {
+    const shadow = await createTestDb("revaldefsp");
+    const owner = `reval_owner_${shadow.name}`;
+    const loader = `reval_loader_${shadow.name}`;
+    // Postgres drops `priv` from the loader's search_path (no USAGE), so the
+    // validator says 42P01 for `t`: a privilege artifact, not a bad body.
+    await shadow.pool.query(
+      `CREATE ROLE "${owner}";
+       CREATE ROLE "${loader}" LOGIN PASSWORD 'loader' NOSUPERUSER;
+       GRANT ALL ON DATABASE "${shadow.name}" TO "${loader}";
+       GRANT ALL ON SCHEMA public TO "${loader}";
+       CREATE SCHEMA priv;
+       CREATE TABLE priv.t (a int);
+       ALTER SCHEMA priv OWNER TO "${owner}";
+       ALTER TABLE priv.t OWNER TO "${owner}";
+       CREATE FUNCTION public.definer_sp_fn() RETURNS int LANGUAGE sql SECURITY DEFINER
+         SET search_path = priv
+         AS 'SELECT count(*)::int FROM t';
+       ALTER FUNCTION public.definer_sp_fn() OWNER TO "${owner}";`,
+    );
+    const loaderPool = loaderPoolFor(shadow, loader);
+    try {
+      const result = await loadSqlFiles(
+        [{ name: "01_app.sql", sql: "CREATE SCHEMA app;" }],
+        loaderPool,
+        { mode: "isolatedCluster", assumedSchemas: ["priv"] },
+      );
+      const notValidated = result.diagnostics.filter(
+        (d) => d.code === "routine_body_not_validated",
+      );
+      expect(notValidated).toHaveLength(1);
+      expect(notValidated[0]?.severity).toBe("warning");
+      expect(notValidated[0]?.context?.["sqlstate"]).toBe("42P01");
+      expect(notValidated[0]?.subject).toEqual({
+        kind: "function",
+        schema: "public",
+        name: "definer_sp_fn",
+        args: [],
+      });
+      expect(
+        result.diagnostics.filter((d) => d.code === "invalid_routine_body"),
+      ).toEqual([]);
+    } finally {
+      await loaderPool.end();
+      await shadow.drop();
+      await shadow.cluster.adminPool.query(
+        `DROP ROLE IF EXISTS "${loader}"; DROP ROLE IF EXISTS "${owner}";`,
+      );
+    }
+  }, 60_000);
+
+  test("a broken sql-standard body is reported with its subject, SQLSTATE and message in lenient and strict mode", async () => {
+    const sql = `CREATE TABLE public.t (a int, b text);
+CREATE FUNCTION public.f() RETURNS SETOF public.t LANGUAGE sql STABLE
+BEGIN ATOMIC SELECT t.b, t.a FROM public.t; END;`;
+    const shadow = await createTestDb("revalsetof");
+    try {
+      const result = await loadSqlFiles([{ name: "01.sql", sql }], shadow.pool);
+      const warning = result.diagnostics.find(
+        (d) => d.code === "invalid_routine_body",
+      );
+      expect(warning?.severity).toBe("warning");
+      expect(warning?.subject).toEqual({
+        kind: "function",
+        schema: "public",
+        name: "f",
+        args: [],
+      });
+      expect(warning?.message).toStartWith("public.f: ");
+      expect(warning?.context?.["sqlstate"]).toBe("42P13");
+
+      const strict = await createTestDb("revalsetofstrict");
+      try {
+        const err = await captureError(
+          loadSqlFiles([{ name: "01.sql", sql }], strict.pool, {
+            strictFunctionBodies: true,
+          }),
+        );
+        expect(err).toBeInstanceOf(ShadowLoadError);
+        expect((err as ShadowLoadError).details).toEqual([
+          { ...(warning as Diagnostic), severity: "error" },
+        ]);
+      } finally {
+        await strict.drop();
+      }
+    } finally {
+      await shadow.drop();
+    }
+  }, 60_000);
+
+  test("exactly the broken overload is reported", async () => {
+    const shadow = await createTestDb("revaloverload");
+    try {
+      const result = await loadSqlFiles(
+        [
+          {
+            name: "01.sql",
+            sql: `CREATE FUNCTION public.o(a int) RETURNS int LANGUAGE sql AS 'SELECT a';
+CREATE FUNCTION public.o(a text) RETURNS int LANGUAGE sql AS 'SELECT x FROM nonexistent';`,
+          },
+        ],
+        shadow.pool,
+      );
+      const diagnostics = result.diagnostics.filter(
+        (d) => d.code === "invalid_routine_body",
+      );
+      expect(diagnostics).toHaveLength(1);
+      expect(diagnostics[0]?.subject).toEqual({
+        kind: "function",
+        schema: "public",
+        name: "o",
+        args: ["text"],
+      });
+    } finally {
+      await shadow.drop();
+    }
+  }, 60_000);
+
+  test("a connection lost during validation fails the load instead of becoming a diagnostic", async () => {
+    const shadow = await createTestDb("revalconnlost");
+    const pool = new pg.Pool({ connectionString: shadow.uri, max: 1 });
+    pool.on("error", () => {});
+    const terminated: boolean[] = [];
+    let validatorAttempts = 0;
+    pool.on("connect", (client) => {
+      client.on("error", () => {});
+      const query = client.query.bind(client) as (
+        ...args: unknown[]
+      ) => unknown;
+      (client as { query: unknown }).query = async (...args: unknown[]) => {
+        if (/validator\(/.test(queryText(args[0]))) {
+          validatorAttempts++;
+          // Kill exactly this loader session, from the control pool.
+          const { pid } = (
+            (await query(`SELECT pg_backend_pid() AS pid`)) as {
+              rows: { pid: number }[];
+            }
+          ).rows[0] as { pid: number };
+          const res = await shadow.pool.query(
+            `SELECT pg_terminate_backend($1) AS ok`,
+            [pid],
+          );
+          terminated.push((res.rows[0] as { ok: boolean }).ok);
+        }
+        return query(...args);
+      };
+    });
+    try {
+      const err = await captureError(
+        loadSqlFiles([{ name: "01_fn.sql", sql: LEGACY_FN_SQL }], pool),
+      );
+      expect(terminated).toEqual([true]);
+      expect(validatorAttempts).toBe(1);
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(ShadowLoadError);
+      expect((err as { details?: unknown }).details).toBeUndefined();
+    } finally {
+      await pool.end().catch(() => {});
+      await shadow.drop();
+    }
+  }, 60_000);
+
+  test("a forward reference resolved by a later file passes validation", async () => {
+    const shadow = await createTestDb("revalforward");
+    try {
+      const result = await loadSqlFiles(
+        [
+          {
+            name: "01_fn.sql",
+            sql: "CREATE FUNCTION public.f() RETURNS int LANGUAGE sql AS 'SELECT count(*)::int FROM public.later';",
+          },
+          { name: "02_table.sql", sql: "CREATE TABLE public.later (a int);" },
+        ],
+        shadow.pool,
+      );
+      expect(
+        result.diagnostics.filter((d) => d.code.includes("routine_body")),
+      ).toEqual([]);
+    } finally {
+      await shadow.drop();
+    }
+  }, 60_000);
+
+  test("routines of an assumed schema that was not seeded are not validated, user routines still are", async () => {
+    const shadow = await createTestDb("revalassumed");
+    // A pre-provisioned platform schema holding a broken routine, created
+    // before the load with body checks off.
+    await shadow.pool.query(
+      `CREATE SCHEMA plat;
+       SET check_function_bodies = off;
+       CREATE FUNCTION plat.broken() RETURNS int LANGUAGE sql AS 'SELECT x FROM nonexistent';
+       RESET check_function_bodies;`,
+    );
+    try {
+      const result = await loadSqlFiles(
+        [
+          {
+            name: "01_fn.sql",
+            sql: "CREATE FUNCTION public.user_broken() RETURNS int LANGUAGE sql AS 'SELECT x FROM nonexistent';",
+          },
+        ],
+        shadow.pool,
+        { mode: "isolatedCluster", assumedSchemas: ["plat"] },
+      );
+      expect(
+        result.diagnostics
+          .filter((d) => d.code.includes("routine_body"))
+          .map((d) => d.message.split(":")[0]),
+      ).toEqual(["public.user_broken"]);
+    } finally {
+      await shadow.drop();
     }
   }, 60_000);
 
@@ -216,65 +675,35 @@ describe("loadSqlFiles — lenient user-routine body validation", () => {
         [
           {
             "code": "invalid_routine_body",
+            "context": {
+              "sqlstate": "42P01",
+            },
             "message": "public.legacy: relation "nonexistent" does not exist",
             "severity": "error",
+            "subject": {
+              "args": [],
+              "kind": "function",
+              "name": "legacy",
+              "schema": "public",
+            },
           },
           {
             "code": "invalid_routine_body",
+            "context": {
+              "sqlstate": "42P01",
+            },
             "message": "public.zz_legacy: relation "nonexistent" does not exist",
             "severity": "error",
+            "subject": {
+              "args": [],
+              "kind": "function",
+              "name": "zz_legacy",
+              "schema": "public",
+            },
           },
         ]
       `);
     } finally {
-      await shadow.drop();
-    }
-  }, 60_000);
-
-  test("re-validation survives a session transaction_timeout shorter than a batch", async () => {
-    const shadow = await createTestDb("revaltxtimeout");
-    if ((await shadow.cluster.pgMajor()) < 17) {
-      await shadow.drop();
-      return; // transaction_timeout is PG 17+
-    }
-    // The file loads with check_function_bodies off and finishes in time;
-    // only re-validating public.slow_fn (check on) sleeps past the timeout.
-    const sql = `CREATE TABLE public.hits (n int);
-CREATE FUNCTION public.slow_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
-CREATE FUNCTION public.slow_revalidation() RETURNS event_trigger LANGUAGE plpgsql AS $$
-BEGIN
-  IF current_setting('check_function_bodies') = 'on' AND EXISTS (
-    SELECT 1 FROM pg_event_trigger_ddl_commands()
-    WHERE object_identity = 'public.slow_fn()'
-  ) THEN
-    PERFORM pg_sleep(5);
-    INSERT INTO public.hits VALUES (1);
-  END IF;
-END
-$$;
-CREATE EVENT TRIGGER slow_revalidation ON ddl_command_end
-  EXECUTE FUNCTION public.slow_revalidation();`;
-    const loaderPool = new pg.Pool({
-      connectionString: shadow.uri,
-      max: 1,
-      options: "-c transaction_timeout=2s",
-    });
-    loaderPool.on("error", () => {});
-    try {
-      const result = await loadSqlFiles(
-        [{ name: "01_slow.sql", sql }],
-        loaderPool,
-      );
-      // only the row the trigger wrote; no connection or body diagnostics
-      expect(result.diagnostics.map((d) => d.code)).toEqual(["data_statement"]);
-      const hits = await shadow.pool.query(
-        `SELECT count(*)::int AS n FROM public.hits`,
-      );
-      expect(hits.rows[0]).toEqual({ n: 1 });
-      const after = await loaderPool.query(`SHOW transaction_timeout`);
-      expect(after.rows[0]).toEqual({ transaction_timeout: "2s" });
-    } finally {
-      await loaderPool.end();
       await shadow.drop();
     }
   }, 60_000);
