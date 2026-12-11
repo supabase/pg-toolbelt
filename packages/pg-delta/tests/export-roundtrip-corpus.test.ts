@@ -53,7 +53,6 @@ const REDECLARED_ADD = 'column "x" of relation "z_child" already exists';
 const ISSUE_622 = "https://github.com/supabase/pg-toolbelt/issues/622";
 const ISSUE_638 = "https://github.com/supabase/pg-toolbelt/issues/638";
 const ISSUE_641 = "https://github.com/supabase/pg-toolbelt/issues/641";
-const ISSUE_630 = "https://github.com/supabase/pg-toolbelt/issues/630";
 const ISSUE_677 = "https://github.com/supabase/pg-toolbelt/issues/677";
 interface KnownGap {
   ref: string;
@@ -140,13 +139,6 @@ const KNOWN_GAPS = new Map<string, KnownGap>([
     "partitioned-table-operations--new-partition-custom-index-name/b",
     { ref: ISSUE_638 },
   ],
-  // #630: a default privilege a role holds on its own objects does not survive
-  // export and reload.
-  [
-    "default-privileges-edge-case--global-revoke-from-self/b",
-    { ref: ISSUE_630 },
-  ],
-  ["default-privileges-edge-case--schema-grant-to-self/b", { ref: ISSUE_630 }],
   // #677: t2's domain column is exported as a trailing ADD COLUMN, which the
   // load runs after t1 uses t2's row type. Grouped keeps t2 whole and passes.
   [
