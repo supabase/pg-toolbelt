@@ -422,7 +422,15 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       const destroys: StableId[] = [rootFact.id, ...redirectedOnto(rootKey)];
       const walk = (fact: Fact): void => {
         for (const child of source.childrenOf(fact.id)) {
-          if (cascadesToChildren(fact.id.kind)) {
+          // an FK keeps its own DROP, as on a plain removal: folded into its
+          // table's DROP it would order that DROP after the referenced
+          // table's, which cycles when the referenced table must go first
+          // (an inheritance child of the replaced table). A removed one
+          // already has that DROP from the removal pass.
+          const ownDrop =
+            rulesForId(child.id).suppressible?.(child) === false &&
+            !removed.has(encodeId(child.id));
+          if (cascadesToChildren(fact.id.kind) && !ownDrop) {
             destroys.push(child.id);
             walk(child);
           } else {

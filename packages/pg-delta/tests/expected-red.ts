@@ -38,22 +38,8 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
   // this pin's sibling scenario covers.
   ["type-ops--enum-add-value-used-in-domain-default:reverse", {}],
   // Inheritance children that redeclare a parent column (attislocal and
-  // attinhcount > 0). Detection only; the fixes are tracked in
+  // attinhcount > 0); tracked in
   // docs/roadmap/pg-delta-next-follow-ups.md#redeclared-inherited-columns.
-  // Creating the child: its local columns arrive as ADD COLUMN after
-  // CREATE TABLE ... INHERITS, which Postgres rejects for an inherited name.
-  [
-    "table-ops--inherits-redeclared-column:reverse",
-    { failure: 'column "x" of relation "z_child" already exists' },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-parent-default:reverse",
-    { failure: 'column "x" of relation "z_child" already exists' },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-multi-parent:reverse",
-    { failure: 'column "x" inherits conflicting default values' },
-  ],
   // An existing child starts or stops redeclaring an inherited column.
   [
     "table-ops--inherits-redeclared-column-on-existing-child:forward",
@@ -258,73 +244,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     {
       failure: /dependency cycle among[\s\S]*RENAME COLUMN "c1_r" TO "c1"/,
     },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/622 - ALTER COLUMN TYPE is also planned on the child's merged column.
-  [
-    "table-ops--inherits-redeclared-column-retype",
-    { failure: 'cannot alter inherited column "x"' },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/623 - before PG 18 the parent's DROP NOT NULL recurses into the child's own NOT NULL.
-  [
-    "table-ops--inherits-parent-drop-not-null:forward",
-    { maxMajor: 17, failure: "set column:s.c.a.notNull: false -> true" },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/624 - the column REVOKE is ordered both before the DROP and after ADD COLUMN.
-  [
-    "partitioned-table-operations--partitioned-to-plain-column-grant:forward",
-    {
-      failure:
-        /dependency cycle among(?=[\s\S]*DROP TABLE "public"\."t")(?=[\s\S]*REVOKE ALL \("a"\) ON TABLE "public"\."t")(?=[\s\S]*ADD COLUMN "a")/,
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/625 - ADD/DROP TABLE p also covers its inheritance child, which is then planned again.
-  [
-    "publication-operations--inheritance-children-membership:forward",
-    { failure: 'relation "c" is already member of publication "pub_inh"' },
-  ],
-  [
-    "publication-operations--inheritance-children-membership:reverse",
-    { failure: 'relation "c" is not part of the publication' },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/625 - DROP TABLE p also removes c, which the plan never re-adds.
-  [
-    "publication-operations--inheritance-membership-moves-to-child:forward",
-    { failure: "add publicationRel:pub_inh.s.c" },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/625 - ADD TABLE p fails because c is already a member.
-  [
-    "publication-operations--inheritance-membership-moves-to-child:reverse",
-    { failure: 'relation "c" is already member of publication "pub_inh"' },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/626 - an FK to the partitioned table gives each partition a constraint row, so a bare DROP TABLE of a partition is refused (DETACH first).
-  [
-    "partitioned-table-operations--drop-partition-referenced-by-fk:forward",
-    { failure: "cannot drop table s.t_a because other objects depend on it" },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/626 - moving a hash partition is a DROP + CREATE, refused for the same reason.
-  [
-    "partitioned-table-operations--move-partition-sibling-fk",
-    { failure: "cannot drop table s.t_a because other objects depend on it" },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/632 - p and c are both replaced around the FK between them, and the plan loops.
-  [
-    "table-ops--inherits-parent-to-partitioned-fk-to-child:forward",
-    {
-      failure:
-        /dependency cycle among(?=[\s\S]*DROP TABLE "s"\."c")(?=[\s\S]*DROP TABLE "s"\."p")(?=[\s\S]*ADD CONSTRAINT "p_fk" FOREIGN KEY)/,
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/633 - the proof's count(*) on a parent includes its children's rows.
-  [
-    "table-ops--inherits-drop-child-keeps-parent-rows:forward",
-    { failure: '"s"."p": 2 -> 1 rows' },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/633 - the proof's count(*) on a parent includes its children's rows, so
-  // leaving the parent reads as 2 -> 1 even in place. #634 (the drop and re-create of the child) is pinned in
-  // corpus/table-ops--inherits-join-leave-parent/budget.json.
-  [
-    "table-ops--inherits-join-leave-parent:forward",
-    { failure: '"s"."p": 2 -> 1 rows' },
   ],
   // https://github.com/supabase/pg-toolbelt/issues/638 - the attached partition index is dropped on its own, which PostgreSQL refuses.
   [

@@ -142,6 +142,34 @@ export const tableRules: Record<string, KindRules> = {
           }
           cols = colFacts.map(columnClause).join(", ");
           for (const c of colFacts) alsoProduces.push(c.id);
+        } else if (parentT != null) {
+          // An INHERITS child's column merged with an inherited one cannot be
+          // added afterwards ("already exists"), so it is declared here. Its
+          // own default goes inline too, else DEFAULT NULL: otherwise it
+          // takes a parent's default, or fails on conflicting ones.
+          const merged = view
+            .childrenOf(fact.id)
+            .filter(
+              (c) => c.id.kind === "column" && p(c, "_inherited") === true,
+            )
+            .sort(
+              (a, b) => Number(p(a, "_position")) - Number(p(b, "_position")),
+            );
+          cols = merged
+            .map((c) => {
+              alsoProduces.push(c.id);
+              if (p(c, "generatedExpr") != null || p(c, "identity") != null) {
+                return columnClause(c);
+              }
+              const def = view
+                .childrenOf(c.id)
+                .find((d) => d.id.kind === "default");
+              if (def === undefined) return `${columnClause(c)} DEFAULT NULL`;
+              alsoProduces.push(def.id);
+              consumes.push(...dependencyConsumes(view, def.id));
+              return `${columnClause(c)} DEFAULT ${str(p(def, "expr"))}`;
+            })
+            .join(", ");
         }
         createSql = `CREATE ${unlogged}TABLE ${relName} (${cols})`;
         if (parentT != null) {
@@ -191,10 +219,25 @@ export const tableRules: Record<string, KindRules> = {
       specs.push(...materializedIndexFixups);
       return specs;
     },
-    drop: (fact) => {
+    drop: (fact, view) => {
       const id = fact.id as { schema: string; name: string };
+      const dropSql = `DROP TABLE ${rel(id.schema, id.name)}`;
+      const parentT = p(fact, "parentTable") as {
+        schema: string;
+        name: string;
+      } | null;
+      // An FK that references a partitioned table keeps a pg_constraint row on
+      // every partition, so PostgreSQL refuses a bare DROP of one; detaching
+      // first removes those rows.
+      const detach =
+        view !== undefined &&
+        parentT != null &&
+        p(fact, "partitionBound") != null &&
+        partitionTreeReferencedByForeignKey(view, parentT);
       return {
-        sql: `DROP TABLE ${rel(id.schema, id.name)}`,
+        sql: detach
+          ? `ALTER TABLE ${rel(parentT.schema, parentT.name)} DETACH PARTITION ${rel(id.schema, id.name)};\n${dropSql}`
+          : dropSql,
         dataLoss: "destructive",
       };
     },
@@ -357,6 +400,15 @@ export const tableRules: Record<string, KindRules> = {
           // statements on `desiredIdentity`, not the source.
           const sourceFact = sourceView.get(fact.id);
           const sourceColumn = sourceFact ?? fact;
+          // A merged column must keep its parent's type, so the parent changes
+          // too, and its ALTER recurses here; PostgreSQL refuses this one
+          // ("cannot alter inherited column").
+          if (
+            p(sourceColumn, "_inherited") === true &&
+            p(fact, "_inherited") === true
+          ) {
+            return [];
+          }
           const sourceIdentity = sourceColumn.payload["identity"] ?? null;
           const desiredIdentity = fact.payload["identity"] ?? null;
           // `generated` stays SOURCE-side: a generatedExpr change routes through
@@ -513,8 +565,19 @@ export const tableRules: Record<string, KindRules> = {
           const def = to
             ? view.childrenOf(fact.id).find((c) => c.id.kind === "default")
             : undefined;
+          // Before PG 18 DROP NOT NULL recurses into inheritance children,
+          // clearing a child's own NOT NULL. ONLY is refused on a partitioned
+          // table, so it is used just for a plain parent whose child keeps it.
+          const parentTable = fact.parent && view.get(fact.parent);
+          const only =
+            !to &&
+            parentTable !== undefined &&
+            p(parentTable, "partitionKey") == null &&
+            redeclaringChildColumns(view, fact).some(
+              (c) => p(c, "notNull") === true,
+            );
           return {
-            sql: `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} ${to ? "SET" : "DROP"} NOT NULL`,
+            sql: `ALTER TABLE ${only ? "ONLY " : ""}${rel(schema, table)} ALTER COLUMN ${qid(column)} ${to ? "SET" : "DROP"} NOT NULL`,
             ...(def ? { after: [def.id] } : {}),
           };
         },
@@ -873,6 +936,34 @@ function redeclaringChildColumns(view: FactView, fact: Fact): Fact[] {
   };
   walk(fact.parent);
   return columns;
+}
+
+/** Whether a foreign key references a column or key of the partitioned
+ *  `parent` or one of its ancestors, read from the FK's catalog dependencies. */
+function partitionTreeReferencedByForeignKey(
+  view: FactView,
+  parent: { schema: string; name: string },
+): boolean {
+  const seen = new Set<string>();
+  let at: { schema: string; name: string } | null = parent;
+  while (at != null) {
+    const tableId: StableId = { kind: "table", ...at };
+    if (seen.has(encodeId(tableId))) return false;
+    seen.add(encodeId(tableId));
+    for (const child of view.childrenOf(tableId)) {
+      for (const edge of view.incomingEdges(child.id)) {
+        const from = view.get(edge.from);
+        if (from?.id.kind === "constraint" && p(from, "type") === "f") {
+          return true;
+        }
+      }
+    }
+    at = (view.get(tableId)?.payload["parentTable"] ?? null) as {
+      schema: string;
+      name: string;
+    } | null;
+  }
+  return false;
 }
 
 function columnRef(fact: Fact): {

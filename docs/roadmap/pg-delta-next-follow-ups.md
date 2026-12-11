@@ -2405,17 +2405,11 @@ expected error, in `tests/expected-red.ts` (engine) and `KNOWN_GAPS` of
 makes one pass, or makes it fail differently, fails the suite until the pin is
 updated.
 
-- **Creating the child** (`table-ops--inherits-redeclared-column`,
-  `-parent-default`, `-multi-parent`; reverse direction and export of side
-  `a`). The child renders as `CREATE TABLE c () INHERITS (p)` followed by
-  `ADD COLUMN` for its local columns, and Postgres rejects the ADD for an
-  inherited name. Suggested fix: write all of an INHERITS child's local
-  columns into its `CREATE TABLE`, with their defaults (two parents with
-  conflicting defaults only accept the child's default inline), plus
-  `DEFAULT NULL` when a parent has a default and the child has none (otherwise
-  Postgres copies the parent default and the proof reports drift). The child
-  create must also run after any same-plan change to the matching parent
-  columns.
+- ~~**Creating the child**~~ resolved (#622): extraction marks a merged
+  column (`attinhcount > 0`) `_inherited`, and `CREATE TABLE ... INHERITS`
+  declares those columns inline with their own default, else `DEFAULT NULL`.
+  The child's `ALTER COLUMN ... TYPE` on a merged column is skipped, since the
+  parent's recurses into it.
 - ~~**Parent and kept child change the column together**~~ ✅ resolved in
   #607 (`-add-with-parent`, `-drop-with-parent`; forward, no longer pinned).
   The column rule now orders the child's ADD before the parent's (Postgres
