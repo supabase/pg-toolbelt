@@ -359,10 +359,10 @@ export const tableRules: Record<string, KindRules> = {
           const sourceColumn = sourceFact ?? fact;
           const sourceIdentity = sourceColumn.payload["identity"] ?? null;
           const desiredIdentity = fact.payload["identity"] ?? null;
-          // `generated` stays SOURCE-side: a generatedExpr change routes through
-          // a column replace, so whenever `type.alter` runs at all the source
-          // and desired generated-ness are necessarily the same.
-          const sourceGenerated = sourceColumn.payload["generatedExpr"] != null;
+          // `generated` reads DESIRED too: the only generatedExpr change that
+          // is not a column replace is a STORED column becoming plain, and its
+          // DROP EXPRESSION (`generatedExpr` < `type`) has already run here.
+          const desiredGenerated = fact.payload["generatedExpr"] != null;
           const sourceVirtual =
             sourceColumn.payload["generatedVirtual"] === true;
           // A generated column reading this one is dropped and re-added
@@ -417,7 +417,7 @@ export const tableRules: Record<string, KindRules> = {
           // still rewrite the table, so rewriteRisk stays. A VIRTUAL one
           // (PG 18) stores no value and is not rewritten.
           const usingCast =
-            isForeign || sourceGenerated
+            isForeign || desiredGenerated
               ? ""
               : ` USING ${qid(column)}${hop}::${str(to)}`;
           const typeSpec: ActionSpec = {
@@ -445,7 +445,7 @@ export const tableRules: Record<string, KindRules> = {
           // gains identity in this same plan is ALREADY an identity column here,
           // and an identity column that loses it is already plain (so the no-op
           // is emitted, harmlessly, after DROP IDENTITY).
-          if (desiredIdentity == null && !sourceGenerated) {
+          if (desiredIdentity == null && !desiredGenerated) {
             specs.push({ sql: `${target} DROP DEFAULT` });
           }
           // An identity column's implicit sequence is typed after the column, so
@@ -586,7 +586,31 @@ export const tableRules: Record<string, KindRules> = {
         },
       },
       collation: "replace",
-      generatedExpr: "replace",
+      generatedExpr: {
+        // A STORED column that becomes plain keeps its values with DROP
+        // EXPRESSION. Any other change is replaced: SET EXPRESSION is PG17+
+        // only, a column that becomes identity is replaced too, and a VIRTUAL
+        // one also changes `generatedVirtual`, which always replaces. So is
+        // a column another table of its inheritance tree declares too, or
+        // whose descendant has its own expression: DROP EXPRESSION recurses
+        // into it, and the declarations and that expression's inputs change
+        // apart.
+        replaceWhen: (_from, to, fact) =>
+          to != null ||
+          p(fact, "identity") != null ||
+          p(fact, "_redeclared") === true ||
+          p(fact, "_generatedOverride") === true,
+        alter: (fact, _from, _to, _view, sourceView) => {
+          const { schema, table, column } = columnRef(fact);
+          return {
+            // IF EXISTS: a column inheriting from two parents gets both
+            // parents' recursion
+            sql: `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} DROP EXPRESSION IF EXISTS`,
+            // the expression's columns, before a same-plan drop of them
+            releases: dependencyConsumes(sourceView, fact.id),
+          };
+        },
+      },
       generatedVirtual: {
         // PG 18 has no ALTER between STORED and VIRTUAL, so the column is
         // always replaced and `alter` never renders. The replacement re-adds

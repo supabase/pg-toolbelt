@@ -203,6 +203,18 @@ const COLUMNS_SQL = `
              JOIN pg_attrdef pad ON pad.adrelid = k.inhrelid AND pad.adnum = k.attnum
              WHERE pg_get_expr(pad.adbin, pad.adrelid) <> pg_get_expr(ad.adbin, ad.adrelid))
            ELSE false END AS generated_override,
+           -- Another table of the column's inheritance tree declares it too:
+           -- an ancestor (attinhcount) or a descendant.
+           a.attinhcount > 0 OR (c.relhassubclass AND EXISTS (
+             WITH RECURSIVE kids AS (
+               SELECT i.inhrelid FROM pg_inherits i WHERE i.inhparent = c.oid
+               UNION
+               SELECT i.inhrelid
+               FROM kids k JOIN pg_inherits i ON i.inhparent = k.inhrelid)
+             SELECT 1
+             FROM kids k
+             JOIN pg_attribute pa ON pa.attrelid = k.inhrelid
+               AND pa.attname = a.attname AND pa.attislocal)) AS redeclared,
            CASE WHEN a.attcollation <> t.typcollation THEN (
              SELECT quote_ident(cn.nspname) || '.' || quote_ident(co.collname)
              FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace
@@ -275,6 +287,7 @@ export const columnsFamily: CatalogFamily = {
             ...(row["generated_override"] === true
               ? { _generatedOverride: true }
               : {}),
+            ...(row["redeclared"] === true ? { _redeclared: true } : {}),
             // Planner-only (plan/rules/tables.ts); absent unless the type is
             // built in or sits in its extension's schema (an array goes by
             // its element). The `_` prefix keeps both out of the hash and diff.

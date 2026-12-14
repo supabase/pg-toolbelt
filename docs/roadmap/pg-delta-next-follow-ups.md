@@ -2507,3 +2507,45 @@ reads. Left as it is on main:
   proof reports `replicaIdentityIndex` drift. A generated column expression
   change does the same on main. A fix re-emits `REPLICA IDENTITY USING INDEX`
   after a designated index is recreated, on the shared rebuild path.
+
+## CLI-3336 / PR #693 review triage — stored generated column to plain
+
+#693 changes a STORED generated column that becomes plain in place with
+`DROP EXPRESSION`, which keeps its values. Left as a replace, or as on main:
+
+- **An expression change stays a replace on PG 17+.** `g int GENERATED ALWAYS
+  AS (a + 1) STORED` → `(a + 2)` plans `DROP COLUMN` + `ADD COLUMN`.
+  `SET EXPRESSION` is PG 17+ only, and rule callbacks get no server major.
+- **Inheritance shapes keep main's lossy replace.** `p (a int, g int GENERATED
+  ALWAYS AS (a + 1) STORED)`, `c (g int) INHERITS (p)` → `g int` on both
+  drops and re-adds both columns (`_redeclared`). So does a child's or
+  partition's own expression on an inherited column (`_generatedOverride`):
+  - PG 17+ INHERITS: `p (g int GENERATED ALWAYS AS (1) STORED)`, `c (x int)
+    INHERITS (p)`, `ALTER TABLE c ALTER COLUMN g SET EXPRESSION AS (x + 1)` →
+    `p (g int)`, `c () INHERITS (p)`.
+  - PG 16+ partition: `p (a int, v int GENERATED ALWAYS AS (a * 2) STORED)
+    PARTITION BY RANGE (a)`, `p1 PARTITION OF p (v WITH OPTIONS GENERATED
+    ALWAYS AS (a * 3) STORED) FOR VALUES FROM (0) TO (100)` → `v int` on both.
+
+  If the column is NOT NULL, the replace re-adds it with no default and fails
+  on a populated table, as on main. `DROP EXPRESSION` recurses through the
+  tree, so keeping values needs each child's ADD / DROP / retype ordered after
+  the ancestor's `DROP EXPRESSION`, and the child expression's `pg_depend`
+  inputs in that action's releases (a column the child does not declare is no
+  fact today).
+- **An enum value-set rebuild with generated → plain fails.** `CREATE TYPE
+  s.mood AS ENUM ('a','b','c'); s.t (x int, m s.mood GENERATED ALWAYS AS
+  ('a'::s.mood) STORED)` → `ENUM ('a','b'); m s.mood`: `cannot specify USING
+  when altering type of generated column`. The rebuild's retype runs before
+  `DROP EXPRESSION`; ordering it after the column moves `DROP TYPE` first.
+  Main replaces the column; two migrations work around it.
+- **A new default on a type created in the same plan runs first.** `s.t (x
+  int, g text GENERATED ALWAYS AS ('one'::text) STORED)` → `CREATE TYPE s.mood
+  AS ENUM ('one'); g s.mood DEFAULT 'one'::s.mood`: `type "s.mood" does not
+  exist`. A plain `g text` source fails the same way on main; the new
+  default needs an edge to the column's retype.
+- **Retyping an input while its reader becomes plain replaces the reader.**
+  `s.t (a int, v int GENERATED ALWAYS AS (a * 2) STORED)` → `(a bigint, v
+  int)` plans `DROP COLUMN v`, `ADD COLUMN v integer`, then the retype (#738
+  `rebuildsDependents`); `DROP EXPRESSION` before the retype would keep `v`. A
+  seeded corpus case of this still passes the data proof.
