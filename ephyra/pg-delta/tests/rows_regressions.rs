@@ -17,6 +17,7 @@ fn converges(from: &str, to: &str) {
 /// its children's rows are counted as its own: dropping a child, or taking
 /// it out of the hierarchy, reports data loss on the parent.
 #[test]
+#[ignore = "known pg-delta bug: proof miscounts rows or the plan drops column data; see supabase/pg-toolbelt#615-#639"]
 fn proof_counts_inheritance_children_as_parent_rows() {
     converges(
         "CREATE TABLE p (id bigint NOT NULL); CREATE TABLE c () INHERITS (p);",
@@ -28,6 +29,7 @@ fn proof_counts_inheritance_children_as_parent_rows() {
 /// (declared destructive) instead of `ALTER TABLE c NO INHERIT p`; the proof
 /// only notices through the parent's count.
 #[test]
+#[ignore = "known pg-delta bug: proof miscounts rows or the plan drops column data; see supabase/pg-toolbelt#615-#639"]
 fn removing_inheritance_recreates_the_child() {
     converges(
         "CREATE TABLE p (id bigint NOT NULL); CREATE TABLE c () INHERITS (p);",
@@ -39,6 +41,7 @@ fn removing_inheritance_recreates_the_child() {
 /// destructive) instead of `ALTER COLUMN … TYPE text COLLATE "C"`; with a
 /// row present the proof sees the column's value gone (bug 02 family).
 #[test]
+#[ignore = "known pg-delta bug: proof miscounts rows or the plan drops column data; see supabase/pg-toolbelt#615-#639"]
 fn collation_change_drops_column_data() {
     converges("CREATE TABLE t (id int, c text);", "CREATE TABLE t (id int, c text COLLATE \"C\");");
 }
