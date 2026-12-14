@@ -94,11 +94,15 @@ await $`npx --yes pnpm@${pnpmVersion} install --no-frozen-lockfile`
     MISE_IGNORED_CONFIG_PATHS: path.join(cliDir, "mise.toml"),
   });
 
-/** Hashes every file under `dir`, keyed by relative path. */
-async function treeDigest(dir: string): Promise<string> {
+/** Hashes every file under `dir` that `include` accepts, keyed by relative path. */
+async function treeDigest(
+  dir: string,
+  include: (file: string) => boolean = () => true,
+): Promise<string> {
   const files = (await readdir(dir, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => path.relative(dir, path.join(entry.parentPath, entry.name)))
+    .filter(include)
     .sort();
   const hasher = new Bun.CryptoHasher("sha256");
   for (const file of files) {
@@ -109,6 +113,8 @@ async function treeDigest(dir: string): Promise<string> {
 }
 
 // Same version strings are common (the pin often equals the workspace version); compare sources.
+// The package's `files` leaves out `src/**/*.test.ts`, so drop those from the workspace side only:
+// a unit test leaking into the tarball, or a missing or stale runtime file, still fails the check.
 const installedDir = path.join(
   cliDir,
   "apps",
@@ -119,7 +125,10 @@ const installedDir = path.join(
 );
 if (
   (await treeDigest(path.join(installedDir, "src"))) !==
-  (await treeDigest(path.join(pgDeltaDir, "src")))
+  (await treeDigest(
+    path.join(pgDeltaDir, "src"),
+    (file) => !file.endsWith(".test.ts"),
+  ))
 ) {
   throw new Error(
     `${installedDir}/src does not match the workspace pg-delta sources`,
