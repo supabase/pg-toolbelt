@@ -409,6 +409,8 @@ commit;`,
     const locker = await db.connect("supabase_admin");
     let result: Awaited<ReturnType<typeof applyMigrationLikeCli>>;
     try {
+      // Drops the lock on its own if the check's timeout ever stops firing.
+      await locker.query("set idle_in_transaction_session_timeout = '5s'");
       await locker.query("begin");
       await locker.query(
         "lock table pg_catalog.pg_policy in access exclusive mode",
