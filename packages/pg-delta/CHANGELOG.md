@@ -1,5 +1,11 @@
 # @supabase/pg-delta
 
+## 1.0.0-alpha.64
+
+### Patch Changes
+
+- 769ec52: Exclude unit test sources from the published package while keeping the TypeScript sources used by Bun.
+
 ## 1.0.0-alpha.63
 
 ### Patch Changes
