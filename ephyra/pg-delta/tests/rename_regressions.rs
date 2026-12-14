@@ -47,7 +47,7 @@ fn type_rename_with_column() {
 /// A partition's index (attached to the parent's index) is renamed; the plan
 /// drops it instead, which PostgreSQL refuses.
 #[test]
-#[ignore = "known pg-delta bug: rename plan cycles or leaves the old name; see supabase/pg-toolbelt#615-#639"]
+#[ignore = "known pg-delta bug: plan drops an attached partition index, which PostgreSQL refuses; see supabase/pg-toolbelt#615-#639"]
 fn partition_index_rename() {
     converges(
         "CREATE TABLE t (id bigint, k date NOT NULL) PARTITION BY LIST (k); CREATE TABLE t_a PARTITION OF t FOR VALUES IN ('2000-01-01'); CREATE INDEX t_ix ON t (k);",
@@ -58,7 +58,7 @@ fn partition_index_rename() {
 /// A merged column (the child declares it too) cannot be renamed on the
 /// parent alone (bug 08 family).
 #[test]
-#[ignore = "known pg-delta bug: rename plan cycles or leaves the old name; see supabase/pg-toolbelt#615-#639"]
+#[ignore = "known pg-delta bug: renaming a merged inherited column on the parent alone fails; see supabase/pg-toolbelt#615-#639"]
 fn inherited_merged_column_rename() {
     converges("CREATE TABLE p (id bigint, c date); CREATE TABLE ch (c date) INHERITS (p);", "ALTER TABLE p RENAME COLUMN c TO c_r;");
 }
