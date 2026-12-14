@@ -34,6 +34,7 @@ describe("function references by signature", () => {
     ["comment on function app.f(text) is 'x';", setup[3], true],
     ["alter function app.f(int) owner to r;", setup[2], true],
     ["grant execute on function app.v(variadic int[]) to r;", setup[5], false],
+    ["grant execute on function app.v(int[]) to r;", setup[5], false],
     [
       "set search_path = app; grant execute on function app.u(t) to r;",
       setup[7],
