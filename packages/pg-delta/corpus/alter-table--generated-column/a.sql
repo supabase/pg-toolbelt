@@ -13,3 +13,25 @@ CREATE TABLE test_schema.users (
   first_name text NOT NULL,
   last_name text NOT NULL
 );
+
+CREATE TABLE test_schema.drops (
+  a integer,
+  c integer GENERATED ALWAYS AS (a + 1) STORED
+);
+
+CREATE TABLE test_schema.retypes (
+  a integer,
+  g text GENERATED ALWAYS AS (a::text) STORED
+);
+
+CREATE TABLE test_schema.recollates (
+  a text COLLATE "C",
+  g text GENERATED ALWAYS AS (a) STORED
+);
+
+CREATE FOREIGN DATA WRAPPER gen_fdw;
+CREATE SERVER gen_server FOREIGN DATA WRAPPER gen_fdw;
+CREATE FOREIGN TABLE test_schema.ft (
+  a integer,
+  g integer GENERATED ALWAYS AS (a + 1) STORED
+) SERVER gen_server;

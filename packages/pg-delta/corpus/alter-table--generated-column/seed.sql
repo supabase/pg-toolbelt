@@ -5,3 +5,4 @@
 -- fixed point. OMIT `computed`: GENERATED ALWAYS rejects explicit inserts.
 INSERT INTO test_schema.calculations (id, value_a, value_b) VALUES (1, 2, 2);
 INSERT INTO test_schema.users (id, first_name, last_name) VALUES (1, 'Jane', 'Doe');
+INSERT INTO test_schema.drops (a) VALUES (10);

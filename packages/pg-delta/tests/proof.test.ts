@@ -557,6 +557,34 @@ describe("plan: generated column kind change", () => {
       await Promise.all([source.drop(), desired.drop()]);
     }
   }, 60_000);
+
+  // the parent's DROP EXPRESSION would reach the child's own expression,
+  // which reads x, so the parent's column is replaced (PG 17+)
+  test("STORED to plain converges when an INHERITS child's own expression reads a column it drops", async () => {
+    const cluster = await sharedCluster();
+    if ((await cluster.pgMajor()) < 17) return;
+    const source = await cluster.createDb("proof_plain_override_src");
+    const desired = await cluster.createDb("proof_plain_override_dst");
+    try {
+      await source.pool.query(`CREATE SCHEMA app;
+        CREATE TABLE app.a_parent (g integer GENERATED ALWAYS AS (1) STORED);
+        CREATE TABLE app.z_child (x integer) INHERITS (app.a_parent);
+        ALTER TABLE app.z_child ALTER COLUMN g SET EXPRESSION AS (x + 1);`);
+      await desired.pool.query(`CREATE SCHEMA app;
+        CREATE TABLE app.a_parent (g integer);
+        CREATE TABLE app.z_child () INHERITS (app.a_parent);`);
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const verdict = await provePlan(
+        plan(s.factBase, d.factBase),
+        source.pool,
+        d.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
 });
 
 describe("proof: auto-seed data preservation", () => {
