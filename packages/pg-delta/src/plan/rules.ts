@@ -56,11 +56,15 @@ export interface ActionSpec {
   releases?: StableId[];
   /** ids whose create/alter in this plan should run first when that closes
    *  no cycle, the plan runs in one transaction and new columns keep their
-   *  declared order. Cosmetic order only: never an evaluator input, and
-   *  dropped instead of failing the plan. On an alter it also lifts the edges
+   *  declared order. Cosmetic order by default (see `afterRequired`): never
+   *  an evaluator input, and dropped instead of failing the plan. On an alter it also lifts the edges
    *  that would run this alter before those ids' create/alter, so declare
    *  only ids whose statements never need this alter's effect */
   after?: StableId[];
+  /** `after` is required, not cosmetic, for ids altered in place: always
+   *  added, so a cycle fails the plan. Ids this plan creates, drops or
+   *  replaces are left out of `after` */
+  afterRequired?: boolean;
   dataLoss?: "none" | "destructive";
   rewriteRisk?: boolean;
   /** lock-class override for this specific DDL form (defaults come from
@@ -118,11 +122,13 @@ export type AttributeRule =
        *  against the SOURCE-side and DESIRED-side fact and OR-ed (the alter
        *  executes on the source database, so either endpoint's state may
        *  invalidate it); the fact is then dropped + recreated (its `alter`
-       *  never runs). */
+       *  never runs). `attrs` names every attribute that changes on the
+       *  fact in this plan. */
       replaceWhen?: (
         from: PayloadValue,
         to: PayloadValue,
         fact: Fact,
+        attrs: ReadonlySet<string>,
       ) => boolean;
     }
   | "replace";

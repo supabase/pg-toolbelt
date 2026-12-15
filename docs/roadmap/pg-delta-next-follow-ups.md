@@ -2508,11 +2508,30 @@ reads. Left as it is on main:
   change does the same on main. A fix re-emits `REPLICA IDENTITY USING INDEX`
   after a designated index is recreated, on the shared rebuild path.
 
-## CLI-3336 / PR #693 review triage — stored generated column to plain
+## CLI-3336 / PR #750 (issue #693) review triage — stored generated column to plain
 
-#693 changes a STORED generated column that becomes plain in place with
-`DROP EXPRESSION`, which keeps its values. Left as a replace, or as on main:
+#750 changes a STORED generated column that becomes plain in place with
+`DROP EXPRESSION`, which keeps its values. A same-plan enum value-set rebuild
+of its type, and a new table inheriting it from any ancestor, run after that
+`DROP EXPRESSION` on a required edge (`ActionSpec.afterRequired`): unlike a
+plain `after` edge, a commit boundary or a new table's column order does not
+drop it, and a cycle fails the plan. A column the plan replaces has no
+`DROP EXPRESSION`, so neither the rebuild nor the new table waits for it and
+it keeps main's order. Left as a replace, as on main:
 
+- **A column that is also retyped is replaced.** `g text GENERATED ALWAYS AS
+  (a::text) STORED` → `g integer` drops and re-adds `g`, so its values are
+  lost. In place, the retype and a new default follow the old expression's
+  dependencies: a default on an enum created in the same plan runs before
+  `CREATE TYPE`, and an int → enum retype hops through `text` when the old
+  expression read an enum, bypassing a user-defined cast. Keeping values needs
+  the default ordered after the retype, and the hop decided from the column's
+  declared source type.
+- **A column with an explicit collation is replaced.** `g text COLLATE s.co
+  GENERATED ALWAYS AS (a) STORED` → `g text COLLATE s.co` drops and re-adds
+  `g`. In place, a same-plan redefinition of `s.co` drops it while the column
+  still uses it; a plain column with a redefined collation fails the same way
+  on main.
 - **An expression change stays a replace on PG 17+.** `g int GENERATED ALWAYS
   AS (a + 1) STORED` → `(a + 2)` plans `DROP COLUMN` + `ADD COLUMN`.
   `SET EXPRESSION` is PG 17+ only, and rule callbacks get no server major.
@@ -2533,19 +2552,23 @@ reads. Left as it is on main:
   the ancestor's `DROP EXPRESSION`, and the child expression's `pg_depend`
   inputs in that action's releases (a column the child does not declare is no
   fact today).
-- **An enum value-set rebuild with generated → plain fails.** `CREATE TYPE
-  s.mood AS ENUM ('a','b','c'); s.t (x int, m s.mood GENERATED ALWAYS AS
-  ('a'::s.mood) STORED)` → `ENUM ('a','b'); m s.mood`: `cannot specify USING
-  when altering type of generated column`. The rebuild's retype runs before
-  `DROP EXPRESSION`; ordering it after the column moves `DROP TYPE` first.
-  Main replaces the column; two migrations work around it.
-- **A new default on a type created in the same plan runs first.** `s.t (x
-  int, g text GENERATED ALWAYS AS ('one'::text) STORED)` → `CREATE TYPE s.mood
-  AS ENUM ('one'); g s.mood DEFAULT 'one'::s.mood`: `type "s.mood" does not
-  exist`. A plain `g text` source fails the same way on main; the new
-  default needs an edge to the column's retype.
 - **Retyping an input while its reader becomes plain replaces the reader.**
   `s.t (a int, v int GENERATED ALWAYS AS (a * 2) STORED)` → `(a bigint, v
-  int)` plans `DROP COLUMN v`, `ADD COLUMN v integer`, then the retype (#738
-  `rebuildsDependents`); `DROP EXPRESSION` before the retype would keep `v`. A
-  seeded corpus case of this still passes the data proof.
+  int)` plans `DROP COLUMN v`, `ADD COLUMN v integer`, then the retype of `a`
+  (#738 `rebuildsDependents`), so `v` loses its values. `DROP EXPRESSION`
+  before the retype would keep them. No corpus scenario covers this shape.
+
+Fail at apply where main's replace applied (and lost the values), because a
+plain column of the same type fails the same way on main:
+
+- **A view on a column whose enum is rebuilt.** `s.mood ('a','b','c')`,
+  `s.t (x int, g s.mood GENERATED ALWAYS AS ('a'::s.mood) STORED)`, `CREATE
+  VIEW s.v AS SELECT g::text AS g FROM s.t` → `s.mood ('a','b')`, `g s.mood`,
+  same view: `cannot alter type of a column used by a view or rule`. The
+  enum rebuild does not drop and recreate the column's dependent views.
+- **An enum replaced by a same-named domain.** `s."switch" AS ENUM
+  ('a','b')`, `s.t (x int, g s."switch" GENERATED ALWAYS AS
+  ('a'::s."switch") STORED)` → `CREATE DOMAIN s."switch" AS text`, `g
+  s."switch"`: `DROP TYPE` runs while the column still uses it (`cannot drop
+  type s.switch because other objects depend on it`). The column's type text
+  does not change, so nothing replaces it.

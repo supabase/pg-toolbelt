@@ -403,6 +403,19 @@ export const typeRules: Record<string, KindRules> = {
             });
           }
           specs.push({ sql: `DROP TYPE ${rel(id.schema, tmp)}` });
+          // A STORED column that becomes plain rejects the retype's USING
+          // until its DROP EXPRESSION has run.
+          const becomePlain = dependentColumns.filter(
+            (col) =>
+              sourceView.get(col)?.payload["generatedExpr"] != null &&
+              view.get(col)?.payload["generatedExpr"] == null,
+          );
+          if (becomePlain.length > 0) {
+            for (const spec of specs) {
+              spec.after = becomePlain;
+              spec.afterRequired = true;
+            }
+          }
           return specs;
         },
         rebuildsDependents: (from, to) =>

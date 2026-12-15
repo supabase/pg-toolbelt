@@ -67,6 +67,7 @@ export function expandReplacements(
   for (const [key, sets] of setsByFact) {
     const fact = desired.get(sets[0]!.id) as Fact;
     const rules = rulesForId(fact.id);
+    const attrs = new Set(sets.map((s) => s.attr));
     for (const s of sets) {
       const attrRule = rules.attributes[s.attr];
       if (attrRule === undefined) {
@@ -88,10 +89,11 @@ export function expandReplacements(
       // the replace set — never emit an illegal alter. Both run, with no
       // short-circuit: a rule may refuse (throw) on either side's state.
       const sourceFact = source.get(s.id);
-      const onDesired = attrRule.replaceWhen?.(s.from, s.to, fact) === true;
+      const onDesired =
+        attrRule.replaceWhen?.(s.from, s.to, fact, attrs) === true;
       const onSource =
         sourceFact !== undefined &&
-        attrRule.replaceWhen?.(s.from, s.to, sourceFact) === true;
+        attrRule.replaceWhen?.(s.from, s.to, sourceFact, attrs) === true;
       if (onDesired || onSource) {
         replaceIds.add(key);
         continue;
