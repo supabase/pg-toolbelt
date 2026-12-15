@@ -243,6 +243,7 @@
     "statement-fallback-shadow-load",
     "subscriptions-composite-cycles-filename",
     "supabase-adp-for-system-role",
+    "supabase-plan-filter-parameter-acl",
     "supabase-platform-parameter-acl",
     "suppress-fdw-server-acl",
     "suppress-unknown-statement-class-custom",
