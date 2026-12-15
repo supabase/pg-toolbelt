@@ -211,7 +211,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres_version: ["14", "15", "16", "17", "18"]
+        postgres_version: ["14", "15", "16", "17", "18", "19"]
         shard:
           - "0/10"
           - "1/10"
@@ -253,7 +253,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres_version: ["14", "15", "16", "17", "18"]
+        postgres_version: ["14", "15", "16", "17", "18", "19"]
         shard: ["0/4", "1/4", "2/4", "3/4"]
     steps:
       - name: Checkout
@@ -282,7 +282,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres_version: ["14", "15", "16", "17", "18"]
+        postgres_version: ["14", "15", "16", "17", "18", "19"]
         group: ["0", "1", "2", "3", "4"]
     steps:
       - name: Checkout

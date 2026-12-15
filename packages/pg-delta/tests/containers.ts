@@ -538,6 +538,8 @@ const ALPINE_TAG_FOR_PG_MAJOR: Record<number, string> = {
   16: "3.23",
   17: "3.23",
   18: "3.23",
+  // 3.23 has no postgresql19-dev; 3.25 ships postgresql19-dev 19.0
+  19: "3.25",
 };
 
 /** The dummy_seclabel image build reaches three networks (the Docker registry

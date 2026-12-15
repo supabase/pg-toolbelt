@@ -296,7 +296,7 @@ bun scripts/benchmark.ts                                 # timing numbers
 The **corpus** (`corpus/`, 331 scenarios) is the primary correctness gate: every
 scenario is proven in both directions, with compact and uncompacted plan
 artifacts built and applied independently — so compaction is enforced as
-cosmetic rather than load-bearing. CI runs it across PostgreSQL 14–18.
+cosmetic rather than load-bearing. CI runs it across PostgreSQL 14–19.
 
 Compaction is on by default (`--no-compact` opts out) and folds column clauses
 into `CREATE TABLE`, elides redundant drops and default-ACL churn, and folds
