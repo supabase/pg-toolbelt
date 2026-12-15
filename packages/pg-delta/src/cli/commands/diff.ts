@@ -7,7 +7,7 @@ import { encodeId } from "../../core/stable-id.ts";
 import { resolveView } from "../../policy/policy.ts";
 import { exitIfBlocking, printDiagnostics } from "../diagnostics.ts";
 import { makePool } from "../pool.ts";
-import { parseFlags, UsageError } from "../flags.ts";
+import { parseCatalogFlags, UsageError } from "../flags.ts";
 import { PROFILE_IDS, resolveCliProfile } from "../profile.ts";
 import type { Delta } from "../../core/diff.ts";
 
@@ -40,7 +40,7 @@ function subjectId(d: Delta): string {
 export async function cmdDiff(args: string[]): Promise<void> {
   let parsed;
   try {
-    parsed = parseFlags(args, {
+    parsed = parseCatalogFlags(args, {
       source: { type: "value", required: true },
       desired: { type: "value", required: true },
       profile: { type: "value" },
@@ -50,7 +50,7 @@ export async function cmdDiff(args: string[]): Promise<void> {
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
-        `${err.message}\nUsage: pgdelta diff --source <pg-url> --desired <pg-url> [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets]`,
+        `${err.message}\nUsage: pgdelta diff --source <pg-url> --desired <pg-url> [--profile ${PROFILE_IDS}] [--extract-concurrency <n>] [--strict-coverage] [--unsafe-show-secrets]`,
       );
     }
     throw err;
@@ -69,6 +69,7 @@ export async function cmdDiff(args: string[]): Promise<void> {
     // profile-declared baseline's platform objects are subtracted and not shown
     // as ordinary differences (raw when --profile is omitted).
     const ctx = await resolveCliProfile(src.pool, flags["profile"], {
+      ...parsed.extraction,
       redactSecrets,
     });
     process.stderr.write("Extracting source...\n");

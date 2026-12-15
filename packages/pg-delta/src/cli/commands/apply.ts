@@ -12,7 +12,7 @@ import { splitPlan } from "../../plan/baseline-commit.ts";
 import { makePool } from "../pool.ts";
 import {
   CliExit,
-  parseFlags,
+  parseCatalogFlags,
   parseLockSplitFlags,
   UsageError,
 } from "../flags.ts";
@@ -27,7 +27,7 @@ import { assertDataLossAllowed } from "../data-loss-safety.ts";
 export async function cmdApply(args: string[]): Promise<void> {
   let parsed;
   try {
-    parsed = parseFlags(args, {
+    parsed = parseCatalogFlags(args, {
       plan: { type: "value", required: true },
       target: { type: "value", required: true },
       profile: { type: "value" },
@@ -40,7 +40,7 @@ export async function cmdApply(args: string[]): Promise<void> {
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
-        `${err.message}\nUsage: pgdelta apply --plan <plan.json> --target <pg-url> [--profile ${PROFILE_IDS}] [--force] [--allow-data-loss] [--max-locks <n>] [--split-to-fit] [--batch-transactional]`,
+        `${err.message}\nUsage: pgdelta apply --plan <plan.json> --target <pg-url> [--profile ${PROFILE_IDS}] [--extract-concurrency <n>] [--force] [--allow-data-loss] [--max-locks <n>] [--split-to-fit] [--batch-transactional]`,
       );
     }
     throw err;
@@ -93,7 +93,10 @@ export async function cmdApply(args: string[]): Promise<void> {
     // Passed into profile resolution so a profile-declared baseline captured in
     // the other mode is rejected.
     const redactSecrets = thePlan.redactSecrets ?? true;
-    const ctx = await resolveCliProfile(tgt.pool, profileId, { redactSecrets });
+    const ctx = await resolveCliProfile(tgt.pool, profileId, {
+      ...parsed.extraction,
+      redactSecrets,
+    });
     // The baseline the profile resolves MUST match the one the plan was produced
     // with, or apply reconstructs a different managed view and the fingerprint
     // gate fails opaquely. Fail loud with a precise message instead (Codex #323

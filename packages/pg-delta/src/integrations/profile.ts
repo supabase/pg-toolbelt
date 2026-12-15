@@ -71,6 +71,9 @@ export interface IntegrationProfile {
 }
 
 export interface ResolveProfileOptions {
+  /** Default catalog streams for all extractions through this profile,
+   * including shadow loads and re-extraction. A per-call setting wins. */
+  extractConcurrency?: number;
   /** Restrict the managed view to operations the resolved connection can
    *  execute (FDW ACLs, PG16+ CREATEROLE self-ADMIN memberships).
    *  Omitted/`true`: probe and restrict. `false`: unrestricted view — for
@@ -257,11 +260,19 @@ export async function resolveProfile(
   // separately (planOptions.baselineMeta + ResolvedProfile.baseline).
   const baseline = loaded?.factBase;
 
+  const extractionDefaults =
+    options.extractConcurrency === undefined
+      ? {}
+      : { concurrency: options.extractConcurrency };
   const profileExtract = async (
     p: Pool,
     extractOptions: ExtractOptions = {},
   ): Promise<ExtractResult> => {
-    const result = await extract(p, { ...extractOptions, handlers });
+    const result = await extract(p, {
+      ...extractionDefaults,
+      ...extractOptions,
+      handlers,
+    });
     if (
       profile.id !== "supabase" &&
       !policyOrAncestorHasId(policy, "supabase")

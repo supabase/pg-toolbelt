@@ -189,6 +189,7 @@ import {
 } from "../shadow.ts";
 import {
   CliExit,
+  parseCatalogFlags,
   parseFlags,
   parseLockSplitFlags,
   restrictToApplierFromFlags,
@@ -413,7 +414,7 @@ export function writeExportFiles(
 export async function cmdSchemaExport(args: string[]): Promise<void> {
   let parsed;
   try {
-    parsed = parseFlags(args, {
+    parsed = parseCatalogFlags(args, {
       source: { type: "value", required: true },
       "out-dir": { type: "value", required: true },
       layout: { type: "value" },
@@ -435,7 +436,7 @@ export async function cmdSchemaExport(args: string[]): Promise<void> {
     if (err instanceof UsageError) {
       throw new UsageError(
         `${err.message}\nUsage: pgdelta schema export --source <pg-url> --out-dir <dir> ` +
-          `[--layout by-object|ordered|grouped] [--path-style flat|nested] [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets] [--scope database|cluster] [--prune-unmanaged]\n` +
+          `[--layout by-object|ordered|grouped] [--path-style flat|nested] [--profile ${PROFILE_IDS}] [--extract-concurrency <n>] [--strict-coverage] [--unsafe-show-secrets] [--scope database|cluster] [--prune-unmanaged]\n` +
           `  [--path-style flat|nested] (flat, the default: <schema>/tables/t.sql + _cluster/roles.sql; nested: the historical schemas/<schema>/… + cluster/…)\n` +
           `  [--default-owner <role|none>] (which owner stays implicit; default: profile default or the database owner; "none" emits every OWNER TO)\n` +
           `  [--prune-unmanaged] (delete .sql files in --out-dir this export does not own; refuse otherwise)\n` +
@@ -570,6 +571,7 @@ export async function cmdSchemaExport(args: string[]): Promise<void> {
     const profile = profileById(flags["profile"]);
     process.stderr.write("Extracting...\n");
     const result = await buildSchemaExport(src.pool, {
+      resolveOptions: parsed.extraction,
       profile,
       scope: exportScope,
       redactSecrets,
@@ -722,7 +724,7 @@ function hasShadowStatementDiagnostic(
 export async function cmdSchemaApply(args: string[]): Promise<void> {
   let parsed;
   try {
-    parsed = parseFlags(args, {
+    parsed = parseCatalogFlags(args, {
       dir: { type: "value", required: true },
       shadow: { type: "value" },
       target: { type: "value", required: true },
@@ -757,7 +759,7 @@ export async function cmdSchemaApply(args: string[]): Promise<void> {
       throw new UsageError(
         `${err.message}\nUsage: pgdelta schema apply --dir <dir> --target <pg-url> [--shadow <pg-url>] ` +
           `[--renames auto|prompt|off] [--force] [--accept-rename <from>=<to>] ... ` +
-          `[--profile ${PROFILE_IDS}] [--restrict-to-applier] [--no-restrict-to-applier] [--strict-coverage] [--strict-function-bodies] [--strict-data-statements] [--no-reorder] [--unsafe-show-secrets] [--isolated-shadow] [--scope database|cluster] [--skip-cluster-ddl] [--keep-shadow] [--allow-data-loss] ` +
+          `[--profile ${PROFILE_IDS}] [--extract-concurrency <n>] [--restrict-to-applier] [--no-restrict-to-applier] [--strict-coverage] [--strict-function-bodies] [--strict-data-statements] [--no-reorder] [--unsafe-show-secrets] [--isolated-shadow] [--scope database|cluster] [--skip-cluster-ddl] [--keep-shadow] [--allow-data-loss] ` +
           `[--trusted-local-host <hostname>]... [--allow-remote-shadow] [--allow-same-database-identity] [--max-locks <n>] [--split-to-fit] [--batch-transactional]\n` +
           `  [--dry-run] (print the portable apply script to stdout; apply nothing; see pgdelta --help for execution requirements) [--verbose] (stream per-statement progress to stderr) [--out-plan <plan.json>] (write the plan artifact)\n` +
           `  --shadow omitted: a co-located shadow database is created on the target's cluster (database scope only) and dropped after.`,
@@ -1045,8 +1047,10 @@ export async function cmdSchemaApply(args: string[]): Promise<void> {
       seedAssumedSchemas: coLocated !== undefined,
       renames,
       ...(acceptRenames.length > 0 ? { acceptRenames } : {}),
-      resolveOptions:
-        restrictToApplier !== undefined ? { restrictToApplier } : {},
+      resolveOptions: {
+        ...parsed.extraction,
+        ...(restrictToApplier !== undefined ? { restrictToApplier } : {}),
+      },
       strictFunctionBodies: flags["strict-function-bodies"] === true,
       strictDataStatements: flags["strict-data-statements"] === true,
       reorder: !flags["no-reorder"],

@@ -91,6 +91,10 @@ Commands:
   schema lint    --dir <dir>
 
 Notes:
+  --extract-concurrency <n> (plan, diff, drift, snapshot, apply, prove,
+    schema export, schema apply): positive integer, default 1 (serial).
+    Each stream uses one connection, capped at 5 per pool. Plan and diff
+    can use two pools at once. Falls back to serial if snapshot sharing fails.
   --profile: raw | supabase, OR a path to a custom profile .json file
     (a value containing "/" or ending in ".json" is loaded from disk). The
     file is { "id": ..., "handlers": ["pg_partman", "pg_cron", "pgmq", "supabase_vault"],
@@ -235,6 +239,8 @@ Subcommands:
   schema lint    --dir <dir>
                  Statically check the SQL files (pg-topo) for shadow-load
                  cycles and other issues, without touching a database.
+
+  Both export and apply accept --extract-concurrency <n> (default 1, max 5 per pool).
 
 Run 'pgdelta --help' for the full command reference and shared flags.
 `.trimStart();

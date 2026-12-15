@@ -25,9 +25,12 @@ describe("--extract-concurrency", () => {
   ] as const) {
     test(`${command.name} rejects invalid stream counts`, async () => {
       for (const value of ["0", "-1", "1.5", "NaN"]) {
-        await expect(
-          command([...args, "--extract-concurrency", value]),
-        ).rejects.toMatchObject({
+        const error = await command([
+          ...args,
+          "--extract-concurrency",
+          value,
+        ]).catch((err: unknown) => err);
+        expect(error).toMatchObject({
           exitCode: 2,
           message: expect.stringContaining(
             "--extract-concurrency must be a positive integer",
