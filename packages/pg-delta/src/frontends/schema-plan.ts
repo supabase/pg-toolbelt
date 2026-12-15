@@ -292,6 +292,9 @@ export interface PlanSchemaFilesOptions {
   renames?: RenameMode;
   acceptRenames?: Array<{ from: StableId; to: StableId }>;
   resolveOptions?: Omit<ResolveProfileOptions, "redactSecrets">;
+  /** Make the post-load routine body validation fatal for user routines: an
+   *  invalid body (`invalid_routine_body`) or one that could not be validated
+   *  (`routine_body_not_validated`) fails the load instead of warning. */
   strictFunctionBodies?: boolean;
   /** Exempt managed tables that already held rows before the shadow load from the
    *  DML observation. Left undefined the loader picks its own default (true for an
