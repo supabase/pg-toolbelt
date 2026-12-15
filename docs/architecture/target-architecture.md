@@ -259,9 +259,12 @@ re-implemented inside an imperative diff.
     re-checking would admit a typo'd routine body into the desired state —
     and the proof loop would vacuously agree, since it applies the same
     invalid body. After loading, the loader re-validates routine bodies
-    with checks on — the same final pass the current declarative engine
-    performs
-    (`round-apply.ts:445-448`).
+    with checks on by calling each sql/plpgsql routine's language
+    validator on the stored routine (no DDL replay, so neither ownership
+    nor CREATE privilege is needed; a routine the loading role cannot
+    execute is reported as not validated rather than invalid). Routines of
+    assumed schemas that were not seeded are skipped: the policy is
+    expected to scope-exclude them, which makes their facts reference-only.
   - **Shared objects need cluster isolation.** Roles and memberships are
     cluster-level: in a same-cluster scratch database, `CREATE ROLE` leaks
     out of the shadow and can collide with existing roles. When declarative
