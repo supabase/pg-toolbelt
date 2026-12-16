@@ -585,6 +585,65 @@ describe("plan: generated column kind change", () => {
       await Promise.all([source.drop(), desired.drop()]);
     }
   }, 60_000);
+
+  // The proof only counts moods' rows, since g's type is rebuilt, so the
+  // kept value is checked here. v reads g, so the retype in the rebuild
+  // drops and recreates it.
+  test("STORED to plain keeps its values when its enum is rebuilt under a view", async () => {
+    const cluster = await sharedCluster();
+    const source = await cluster.createDb("proof_plain_enum_src");
+    const desired = await cluster.createDb("proof_plain_enum_dst");
+    try {
+      const ddl = (values: string, generated: string) => `CREATE SCHEMA app;
+        CREATE TYPE app.mood AS ENUM (${values});
+        CREATE TABLE app.moods (x integer, g app.mood${generated});
+        CREATE VIEW app.v AS SELECT g::text AS g FROM app.moods;`;
+      await source.pool.query(
+        `${ddl("'a', 'b', 'c'", " GENERATED ALWAYS AS ('a'::app.mood) STORED")}
+        INSERT INTO app.moods (x) VALUES (1);`,
+      );
+      await desired.pool.query(ddl("'a', 'b'", ""));
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const verdict = await provePlan(
+        plan(s.factBase, d.factBase),
+        source.pool,
+        d.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+      const { rows } = await source.pool.query("SELECT g FROM app.v");
+      expect(rows).toEqual([{ g: "a" }]);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
+
+  // Not a corpus scenario: the reverse drops g while p1 is still keyed on it,
+  // as on main.
+  test("STORED to plain converges with a new sub-partition keyed on the column", async () => {
+    const cluster = await sharedCluster();
+    const source = await cluster.createDb("proof_plain_subpart_src");
+    const desired = await cluster.createDb("proof_plain_subpart_dst");
+    try {
+      await source.pool.query(`CREATE SCHEMA app;
+        CREATE TABLE app.p (a integer, g integer GENERATED ALWAYS AS (a + 1) STORED)
+          PARTITION BY RANGE (a);`);
+      await desired.pool.query(`CREATE SCHEMA app;
+        CREATE TABLE app.p (a integer, g integer) PARTITION BY RANGE (a);
+        CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (100)
+          PARTITION BY RANGE (g);`);
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const verdict = await provePlan(
+        plan(s.factBase, d.factBase),
+        source.pool,
+        d.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
 });
 
 describe("proof: auto-seed data preservation", () => {

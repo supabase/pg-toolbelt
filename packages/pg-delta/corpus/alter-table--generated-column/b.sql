@@ -1,7 +1,8 @@
 -- calculations changes its generated expression (multiply instead of add);
 -- users gains generated full_name. These become plain via DROP EXPRESSION,
 -- keeping their values: drops.c, recollates.g (its input column recollated),
--- moods.g (its enum shrinks in the same plan), e_parent1.g and e_parent2.g
+-- moods.g (its enum shrinks in the same plan, moods_v is rebuilt around the
+-- retype), e_parent1.g and e_parent2.g
 -- (new e_child inherits both, new e_grandchild both through e_mid1/e_mid2),
 -- the partitioned parts.g and the foreign ft.g. separate's ADD VALUE commits
 -- the plan in more than one transaction.
@@ -54,6 +55,7 @@ CREATE TABLE test_schema.moods (
   x integer,
   g test_schema.mood
 );
+CREATE VIEW test_schema.moods_v AS SELECT g::text AS g FROM test_schema.moods;
 CREATE TABLE test_schema.to_mood (
   x integer,
   g test_schema.mood DEFAULT 'a'::test_schema.mood

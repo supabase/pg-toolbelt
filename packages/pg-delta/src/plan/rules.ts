@@ -217,6 +217,10 @@ export interface KindRules {
   /** a surviving dependent of a destroyed fact of this kind is force-
    *  rebuilt (drop + recreate from the desired state) */
   rebuildable?: boolean;
+  /** an in-place alter of this kind can retype the columns that depend on
+   *  it (an enum value-set rebuild's ALTER COLUMN … TYPE), so what blocks a
+   *  column retype is rebuilt around that alter */
+  retypesColumns?: boolean;
   /** PostgreSQL names an unnamed fact of this kind after its parent
    *  (`t_pkey`, `t_a_check`) and keeps that name when the parent is renamed;
    *  false for one it renames only through another (an inherited constraint) */

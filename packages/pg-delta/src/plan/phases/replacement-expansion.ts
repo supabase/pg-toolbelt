@@ -12,7 +12,7 @@ import type { Delta } from "../../core/diff.ts";
 import type { Fact, FactBase } from "../../core/fact.ts";
 import { encodeId, encodeIdMemo, type StableId } from "../../core/stable-id.ts";
 import { stronglyConnectedComponents } from "../graph.ts";
-import { cascadesToChildren, isRebuildable } from "../rule-flags.ts";
+import { cascadesToChildren, isRebuildable, ruleFlag } from "../rule-flags.ts";
 import type { ReplaceRootChange, RulesForId } from "../rules.ts";
 
 export interface ReplacementExpansionInput {
@@ -188,6 +188,9 @@ export function expandReplacements(
     // and survives in `desired` is replaced, and itself becomes a full-destroy
     // target so its own subtree rebuilds.
     const worklist = [...targets];
+    // columns seeded by a retype relay (below), whose table may still turn
+    // out to be destroyed
+    const relayed = new Set<string>();
     while (worklist.length > 0) {
       const toKey = worklist.pop() as string;
       // Scan childrenOf as well as incoming `depends`. Views/policies often
@@ -198,7 +201,9 @@ export function expandReplacements(
       if (toFact !== undefined && fullDestroy.has(toKey)) {
         for (const child of source.childrenOf(toFact.id)) {
           const childKey = encodeId(child.id);
-          if (targets.has(childKey)) continue;
+          // a relayed column of a destroyed table rebuilds every kind
+          if (targets.has(childKey) && !relayed.delete(childKey)) continue;
+          rebuildSeeds.delete(childKey);
           targets.add(childKey);
           worklist.push(childKey);
         }
@@ -248,8 +253,35 @@ export function expandReplacements(
           allowed
             ? !allowed.has(dependent.id.kind)
             : !isRebuildable(dependent.id.kind)
-        )
+        ) {
+          // a column the seed's alter retypes in place (still of that type
+          // afterwards) rebuilds the rebuildable kinds its own retype does
+          if (
+            allowed === null &&
+            !targets.has(fromKey) &&
+            ruleFlag(edge.to.kind, "retypesColumns") === true &&
+            projectedDesired
+              .outgoingEdges(edge.from)
+              .some((e) => encodeIdMemo(e.to) === toKey)
+          ) {
+            const kinds = Object.values(rulesForId(dependent.id).attributes)
+              .flatMap((rule) => {
+                const list =
+                  typeof rule === "object"
+                    ? rule.rebuildsDependents?.(null, null)
+                    : undefined;
+                return Array.isArray(list) ? list : [];
+              })
+              .filter(isRebuildable);
+            if (kinds.length > 0) {
+              rebuildSeeds.set(fromKey, new Set(kinds));
+              relayed.add(fromKey);
+              targets.add(fromKey);
+              worklist.push(fromKey);
+            }
+          }
           continue;
+        }
         replaceIds.add(fromKey);
         fullDestroy.add(fromKey);
         targets.add(fromKey);

@@ -2517,7 +2517,9 @@ of its type, and a new table inheriting it from any ancestor, run after that
 plain `after` edge, a commit boundary or a new table's column order does not
 drop it, and a cycle fails the plan. A column the plan replaces has no
 `DROP EXPRESSION`, so neither the rebuild nor the new table waits for it and
-it keeps main's order. Left as a replace, as on main:
+it keeps main's order. The rebuild also drops and recreates the views,
+materialized views, rules, policies and triggers on a column it retypes
+(#619). Left as a replace, as on main:
 
 - **A column that is also retyped is replaced.** `g text GENERATED ALWAYS AS
   (a::text) STORED` → `g integer` drops and re-adds `g`, so its values are
@@ -2558,14 +2560,19 @@ it keeps main's order. Left as a replace, as on main:
   (#738 `rebuildsDependents`), so `v` loses its values. `DROP EXPRESSION`
   before the retype would keep them. No corpus scenario covers this shape.
 
-Fail at apply where main's replace applied (and lost the values), because a
-plain column of the same type fails the same way on main:
+Fail at apply, because a plain column fails the same way on main:
 
-- **A view on a column whose enum is rebuilt.** `s.mood ('a','b','c')`,
-  `s.t (x int, g s.mood GENERATED ALWAYS AS ('a'::s.mood) STORED)`, `CREATE
-  VIEW s.v AS SELECT g::text AS g FROM s.t` → `s.mood ('a','b')`, `g s.mood`,
-  same view: `cannot alter type of a column used by a view or rule`. The
-  enum rebuild does not drop and recreate the column's dependent views.
+- **A generated reader of a column whose enum is rebuilt.** `s.t (g s.mood,
+  h bool GENERATED ALWAYS AS (g IS NULL) STORED)` with `s.mood` shrinking:
+  `cannot alter type of a column used by a generated column`, on main too.
+  The rebuild leaves `h` alone: replacing it around the retype would empty it
+  when it becomes plain in the same plan, and reset a child's own expression.
+- **`NOT NULL DEFAULT` over stored NULLs.** `g int GENERATED ALWAYS AS (a +
+  1) STORED` with a NULL `a` row → `g int NOT NULL DEFAULT 0`: the NULL
+  stays, so `SET NOT NULL` fails. Main applies by re-adding `g` as `0` on
+  every row, which its own data proof rejects. Keeping the non-NULL values
+  needs an explicit `UPDATE … SET g = DEFAULT WHERE g IS NULL` before `SET
+  NOT NULL`, a data write the planner does not emit today.
 - **An enum replaced by a same-named domain.** `s."switch" AS ENUM
   ('a','b')`, `s.t (x int, g s."switch" GENERATED ALWAYS AS
   ('a'::s."switch") STORED)` → `CREATE DOMAIN s."switch" AS text`, `g

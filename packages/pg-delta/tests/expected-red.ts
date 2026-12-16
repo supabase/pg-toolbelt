@@ -92,11 +92,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "identity-operations--add-identity-needs-not-null-and-type:forward",
     { failure: "must be declared NOT NULL before identity can be added" },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/619 - the enum rebuild retypes the column while a policy still references it.
-  [
-    "type-ops--enum-remove-label-policy:forward",
-    { failure: "cannot alter type of a column used in a policy definition" },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/620 - the retype always casts directly, even where no cast exists.
   [
     "alter-column-type--no-cast:forward",

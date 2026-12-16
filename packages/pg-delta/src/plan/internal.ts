@@ -599,6 +599,36 @@ export function buildActionGraph(
     }
   });
 
+  // a column an alter retypes (the enum value-set rebuild's ALTER COLUMN …
+  // TYPE) sheds its dependents before, and gets them back after
+  actions.forEach((action, index) => {
+    if (
+      action.verb !== "alter" ||
+      ruleFlag(action.subject.kind, "retypesColumns") !== true
+    )
+      return;
+    const subjectKey = encodeId(action.subject);
+    for (const id of action.consumes) {
+      const key = encodeId(id);
+      // a column this plan recreates can come back with its dependents in
+      // one statement, which cannot be split around the cast
+      if (
+        key === subjectKey ||
+        producerOf.has(key) ||
+        !source.outgoingEdges(id).some((e) => encodeId(e.to) === subjectKey)
+      )
+        continue;
+      for (const e of source.incomingEdgesByEncoded(key)) {
+        const destroyer = destroyerOf.get(encodeId(e.from));
+        if (destroyer !== undefined) edges.push([destroyer, index]);
+      }
+      for (const e of desired.incomingEdgesByEncoded(key)) {
+        const producer = producerOf.get(encodeId(e.from));
+        if (producer !== undefined) edges.push([index, producer]);
+      }
+    }
+  });
+
   for (const [index, keys] of followed) {
     const out = requiredAfter.has(index) ? edges : softEdges;
     for (const key of keys) {

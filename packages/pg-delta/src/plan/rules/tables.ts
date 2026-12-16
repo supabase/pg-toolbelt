@@ -50,6 +50,35 @@ export const tableRules: Record<string, KindRules> = {
       const after: StableId[] = [];
       const alsoProduces: StableId[] = [];
       const materializedIndexFixups: ActionSpec[] = [];
+      // an ancestor's STORED column that becomes plain: inherit it after
+      // its DROP EXPRESSION, before which two parents' expressions conflict
+      // and a partition key rejects it
+      const plainAfter = (
+        parents: { schema: string; name: string }[],
+      ): void => {
+        const queue = [...parents];
+        const visited = new Set<string>();
+        for (let t = queue.pop(); t !== undefined; t = queue.pop()) {
+          const tid: StableId = { kind: "table", ...t };
+          const key = encodeId(tid);
+          if (visited.has(key)) continue;
+          visited.add(key);
+          const tf = view.get(tid);
+          if (tf !== undefined && p(tf, "parentTable") != null)
+            queue.push(
+              p(tf, "parentTable") as typeof t,
+              ...((p(tf, "inheritsAlso") ?? []) as typeof parents),
+            );
+          for (const c of view.childrenOf(tid)) {
+            if (
+              c.id.kind === "column" &&
+              p(c, "generatedExpr") == null &&
+              sourceView?.get(c.id)?.payload["generatedExpr"] != null
+            )
+              after.push(c.id);
+          }
+        }
+      };
       if (bound != null && parentT != null) {
         // a partition: columns are inherited, the bound carries the shape
         createSql = `CREATE ${unlogged}TABLE ${relName} PARTITION OF ${rel(parentT.schema, parentT.name)} ${str(bound)}`;
@@ -63,6 +92,7 @@ export const tableRules: Record<string, KindRules> = {
           name: parentT.name,
         };
         consumes.push(parentId);
+        plainAfter([parentT]);
         // `CREATE INDEX … ON ONLY` / `ADD PRIMARY KEY` do not recurse onto
         // partitions that already exist. PARTITION OF after those facts inherit
         // them (and attaches child indexes). Consume so attach cannot run first.
@@ -156,31 +186,7 @@ export const tableRules: Record<string, KindRules> = {
           for (const t of parents) {
             consumes.push({ kind: "table", schema: t.schema, name: t.name });
           }
-          // an ancestor's STORED column that becomes plain: inherit it after
-          // its DROP EXPRESSION, before which two parents' expressions
-          // conflict
-          const queue = [...parents];
-          const visited = new Set<string>();
-          for (let t = queue.pop(); t !== undefined; t = queue.pop()) {
-            const tid: StableId = { kind: "table", ...t };
-            const key = encodeId(tid);
-            if (visited.has(key)) continue;
-            visited.add(key);
-            const tf = view.get(tid);
-            if (tf !== undefined && p(tf, "parentTable") != null)
-              queue.push(
-                p(tf, "parentTable") as typeof t,
-                ...((p(tf, "inheritsAlso") ?? []) as typeof parents),
-              );
-            for (const c of view.childrenOf(tid)) {
-              if (
-                c.id.kind === "column" &&
-                p(c, "generatedExpr") == null &&
-                sourceView?.get(c.id)?.payload["generatedExpr"] != null
-              )
-                after.push(c.id);
-            }
-          }
+          plainAfter(parents);
         }
         if (partKey != null) createSql += ` PARTITION BY ${str(partKey)}`;
       }

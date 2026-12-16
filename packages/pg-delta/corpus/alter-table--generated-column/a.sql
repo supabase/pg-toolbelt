@@ -42,6 +42,7 @@ CREATE TABLE test_schema.moods (
   x integer,
   g test_schema.mood GENERATED ALWAYS AS ('a'::test_schema.mood) STORED
 );
+CREATE VIEW test_schema.moods_v AS SELECT g::text AS g FROM test_schema.moods;
 CREATE TABLE test_schema.to_mood (
   x integer,
   g text GENERATED ALWAYS AS ('a'::text) STORED
