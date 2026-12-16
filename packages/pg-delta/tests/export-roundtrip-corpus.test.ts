@@ -131,6 +131,27 @@ const KNOWN_GAPS = new Map<string, KnownGap>([
       failure: 'column "a" of relation "c" already exists',
     },
   ],
+  // The ordered layout keeps the child's redeclared column in its CREATE TABLE.
+  ...(["a", "b"] as const).map(
+    (side) =>
+      [
+        `collation-ops--locale-change-redeclared-inherited-column/${side}`,
+        {
+          ref: REDECLARED,
+          failure: 'column "c" of relation "child" already exists',
+          layouts: ["by-object", "grouped"],
+        },
+      ] as const,
+  ),
+  // https://github.com/supabase/pg-toolbelt/issues/701 - a typed table (CREATE TABLE ... OF type) is exported as
+  // a plain table.
+  ...(["a", "b"] as const).map(
+    (side) =>
+      [
+        `type-ops--composite-add-attribute-typed-table/${side}`,
+        { ref: "https://github.com/supabase/pg-toolbelt/issues/701" },
+      ] as const,
+  ),
   // #638: the partition's index name is not exported, so a custom name is lost.
   [
     "partitioned-table-operations--partition-index-rename/b",

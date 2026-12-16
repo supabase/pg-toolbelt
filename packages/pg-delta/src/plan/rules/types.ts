@@ -21,33 +21,9 @@ export const typeRules: Record<string, KindRules> = {
       const id = fact.id as { schema: string; name: string };
       return `ALTER DOMAIN ${rel(id.schema, id.name)}`;
     }),
-    create: (fact, view, _params, sourceView) => {
+    create: (fact, view) => {
       const id = fact.id as { schema: string; name: string };
       const relName = rel(id.schema, id.name);
-      // GUARD (baseType/collation replace): both attributes are "replace", so
-      // any change drops and recreates the domain. A table column is NOT a
-      // rebuildable kind, so if a SURVIVING user column depends on this domain
-      // PostgreSQL rejects the DROP at apply ("cannot drop type … other
-      // objects depend on it"). Fail loud at plan time — mirrors the in-use
-      // range-type guard above (§ type rule) and the in-use composite ALTER
-      // ATTRIBUTE guard below. Only a REPLACE (the domain is present in the
-      // source) can hit this; a fresh create brings its columns with it.
-      if (sourceView?.get(fact.id) !== undefined) {
-        const inUse = compositeUserColumns(view, fact.id).filter(
-          (colId) => sourceView.get(colId) !== undefined,
-        );
-        if (inUse.length > 0) {
-          const cols = inUse
-            .map((c) => {
-              const col = c as { schema: string; table: string; name: string };
-              return `${rel(col.schema, col.table)}.${qid(col.name)}`;
-            })
-            .join(", ");
-          throw new Error(
-            `domain ${relName}: cannot replace an in-use domain — column(s) ${cols} depend on it, and PostgreSQL forbids dropping a type while a column uses it. Replacing an in-use domain is not supported yet; drop the using column(s), or recreate the domain, first.`,
-          );
-        }
-      }
       let sql = `CREATE DOMAIN ${relName} AS ${str(p(fact, "baseType"))}`;
       const collation = p(fact, "collation");
       if (collation != null) sql += ` COLLATE ${str(collation)}`;
@@ -117,7 +93,7 @@ export const typeRules: Record<string, KindRules> = {
       const id = fact.id as { schema: string; name: string };
       return `ALTER TYPE ${rel(id.schema, id.name)}`;
     }),
-    create: (fact, view, _params, sourceView) => {
+    create: (fact, view) => {
       const id = fact.id as { schema: string; name: string };
       const relName = rel(id.schema, id.name);
       const variant = str(p(fact, "variant"));
@@ -148,35 +124,6 @@ export const typeRules: Record<string, KindRules> = {
         for (const a of attrFacts) alsoProduces.push(a.id);
         sql = `CREATE TYPE ${relName} AS (${attrs.join(", ")})`;
       } else {
-        // GUARD (range variant): every range attribute is "replace", so any
-        // change drops and recreates the type. A table column is NOT a
-        // rebuildable kind, so if a SURVIVING user column depends on this range
-        // type PostgreSQL rejects the DROP at apply ("cannot drop type … other
-        // objects depend on it"). Fail loud at plan time — mirrors the in-use
-        // composite ALTER ATTRIBUTE guard below. Only a REPLACE (the type is
-        // present in the source) can hit this; a fresh create brings its
-        // columns with it. Full in-place range column migration is tracked
-        // separately.
-        if (sourceView?.get(fact.id) !== undefined) {
-          const inUse = compositeUserColumns(view, fact.id).filter(
-            (colId) => sourceView.get(colId) !== undefined,
-          );
-          if (inUse.length > 0) {
-            const cols = inUse
-              .map((c) => {
-                const col = c as {
-                  schema: string;
-                  table: string;
-                  name: string;
-                };
-                return `${rel(col.schema, col.table)}.${qid(col.name)}`;
-              })
-              .join(", ");
-            throw new Error(
-              `range type ${relName}: cannot replace an in-use range type — column(s) ${cols} depend on it, and PostgreSQL forbids dropping a type while a column uses it. Replacing an in-use range type is not supported yet; drop the using column(s), or recreate the type, first.`,
-            );
-          }
-        }
         const parts = [`SUBTYPE = ${str(p(fact, "subtype"))}`];
         const opclass = p(fact, "subtypeOpclass");
         if (opclass != null) parts.push(`SUBTYPE_OPCLASS = ${str(opclass)}`);
@@ -206,7 +153,7 @@ export const typeRules: Record<string, KindRules> = {
     },
     attributes: {
       values: {
-        alter: (fact, from, to, view, sourceView) => {
+        alter: (fact, from, to, view, sourceView, staysInPlace) => {
           const id = fact.id as { schema: string; name: string };
           const relName = rel(id.schema, id.name);
           const oldValues = (from as string[] | null) ?? [];
@@ -240,53 +187,9 @@ export const typeRules: Record<string, KindRules> = {
           }
           // removal/reorder: rename aside, create the desired value set, walk
           // every column of this type through a text cast, drop the old type.
-          // rebuildsDependents has already forced views/defaults/routines
-          // that reference the type out of the way.
+          // rules/dependent-reactions has already rebuilt the views, defaults
+          // and routines over the type, and refused any other dependent.
           const enumKey = encodeId(fact.id);
-          // GUARD (non-column dependents): the rebuild migrates only COLUMN
-          // dependents. A DOMAIN over the enum, a COMPOSITE type with an
-          // attribute of the enum, or a RANGE over the enum is NOT a rebuildable
-          // kind, so a SURVIVING one stays bound to the renamed old type and the
-          // final DROP TYPE fails at apply ("cannot drop type … other objects
-          // depend on it"). Fail loud at plan time — mirrors the in-use domain /
-          // range / composite ALTER ATTRIBUTE guards. Only dependents present on
-          // BOTH sides (view = desired, sourceView = target DB) can hit this;
-          // one this plan drops or creates is not a blocker. Full migration of
-          // non-column dependents is tracked separately.
-          const seenDependents = new Set<string>();
-          const nonColumnDependents = view.edges
-            .filter(
-              (e) =>
-                encodeId(e.to) === enumKey &&
-                (e.from.kind === "domain" || e.from.kind === "type") &&
-                encodeId(e.from) !== enumKey &&
-                view.get(e.from) !== undefined &&
-                sourceView.get(e.from) !== undefined,
-            )
-            .map((e) => e.from)
-            .filter((depId) => {
-              const key = encodeId(depId);
-              if (seenDependents.has(key)) return false;
-              seenDependents.add(key);
-              return true;
-            })
-            .sort((a, b) => (encodeId(a) < encodeId(b) ? -1 : 1));
-          if (nonColumnDependents.length > 0) {
-            const deps = nonColumnDependents
-              .map((depId) => {
-                const d = depId as {
-                  kind: string;
-                  schema: string;
-                  name: string;
-                };
-                const keyword = d.kind === "domain" ? "DOMAIN" : "TYPE";
-                return `${keyword} ${rel(d.schema, d.name)}`;
-              })
-              .join(", ");
-            throw new Error(
-              `enum ${relName}: cannot remove or reorder values while non-column object(s) depend on it — ${deps}. The rebuild drops the old enum, which those objects still reference, and PostgreSQL forbids dropping a type in use. Migrating a DOMAIN / COMPOSITE / RANGE that uses an enum across a value-set change is not supported yet; drop the dependent object(s), or recreate them, first.`,
-            );
-          }
           // A deterministic temp name for the old enum, RENAMEd aside before the
           // new value set is created. It must collide with NO occupant of the
           // type namespace (pg_type) visible in the fact base — not only managed
@@ -356,8 +259,9 @@ export const typeRules: Record<string, KindRules> = {
                 view.get(e.from) !== undefined &&
                 // a column that exists only in the DESIRED state is being
                 // created by this same plan (already with the new type) —
-                // there is nothing to migrate
-                sourceView.get(e.from) !== undefined,
+                // there is nothing to migrate; the same for one it rebuilds
+                sourceView.get(e.from) !== undefined &&
+                staysInPlace?.(e.from) !== false,
             )
             .map(
               (e) =>
@@ -405,11 +309,13 @@ export const typeRules: Record<string, KindRules> = {
           specs.push({ sql: `DROP TYPE ${rel(id.schema, tmp)}` });
           return specs;
         },
-        rebuildsDependents: (from, to) =>
-          !isSubsequence(
+        dependentTransition: (from, to) =>
+          isSubsequence(
             (from as string[] | null) ?? [],
             (to as string[] | null) ?? [],
-          ),
+          )
+            ? undefined
+            : "recreatedInPlace",
       },
       subtype: "replace",
       subtypeOpclass: "replace",

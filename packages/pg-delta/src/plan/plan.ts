@@ -96,7 +96,11 @@ export type ActionChange =
   | { kind: "rename"; from: StableId }
   /** no delta: revokes what PostgreSQL granted by default when the grant's
    *  target was created. The subject is a grant the desired state lacks. */
-  | { kind: "defaultPrivileges" };
+  | { kind: "defaultPrivileges" }
+  /** no delta of its own: moves the subject off `on`, which this plan
+   *  re-creates, and back onto it (a column across its collation's DROP +
+   *  CREATE). The subject is in both states, unchanged. */
+  | { kind: "dependency"; on: StableId };
 
 interface ActionBase {
   sql: string;
@@ -778,15 +782,16 @@ export function plan(
   // Classify set-deltas (alter vs replace), expand the forced dependent
   // rebuild, and compute drop-root suppression/redirect (./phases/
   // replacement-expansion.ts). Produces the replaceIds set + dropRootOf map.
-  const { replaceIds, dropRootOf } = expandReplacements({
-    removed,
-    added,
-    setsByFact,
-    source,
-    desired,
-    projectedDesired,
-    rulesForId,
-  });
+  const { replaceIds, dropRootOf, migrations, recreatedInPlace } =
+    expandReplacements({
+      removed,
+      added,
+      setsByFact,
+      source,
+      desired,
+      projectedDesired,
+      rulesForId,
+    });
 
   // ── phase 3: emit actions (./phases/action-emitter.ts) ────────────────
   // Rename actions, creates (parents first), default-privilege hygiene, drops,
@@ -811,6 +816,8 @@ export function plan(
     setsByFact,
     replaceIds,
     dropRootOf,
+    migrations,
+    recreatedInPlace,
     acceptedRenames,
     deltas,
     params,
@@ -831,6 +838,7 @@ export function plan(
   // (./phases/action-graph.ts → ./internal.ts building blocks). Reads only the
   // emitted actions + producer/destroyer indexes + the two RESOLVED fact bases.
   const finalized = finalizeActions({
+    recreatedInPlace,
     actions,
     producerOf,
     destroyerOf,

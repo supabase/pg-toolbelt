@@ -15,7 +15,6 @@ export const viewRules: Record<string, KindRules> = {
     weight: 12,
     cascadesToChildren: true,
     namesRelation: () => true,
-    rebuildable: true,
     defaclObjtype: "r",
     rename: renameRule((fact) => {
       const id = fact.id as { schema: string; name: string };
@@ -56,7 +55,6 @@ export const viewRules: Record<string, KindRules> = {
     weight: 13,
     cascadesToChildren: true,
     namesRelation: () => true,
-    rebuildable: true,
     defaclObjtype: "r",
     rename: renameRule((fact) => {
       const id = fact.id as { schema: string; name: string };
@@ -99,7 +97,6 @@ export const viewRules: Record<string, KindRules> = {
   rule: {
     weight: 15,
     cascadesToChildren: true,
-    rebuildable: true,
     create: (fact) => {
       const id = fact.id as { schema: string; table: string; name: string };
       // A fresh CREATE RULE always lands ENABLED (origin). When the desired rule

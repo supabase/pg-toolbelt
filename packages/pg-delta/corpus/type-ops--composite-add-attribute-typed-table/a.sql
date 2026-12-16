@@ -1,0 +1,2 @@
+CREATE TYPE ct AS (a int);
+CREATE TABLE t OF ct;

@@ -30,7 +30,6 @@ const routineKeyword = (fact: Fact): "FUNCTION" | "PROCEDURE" =>
 const routineRule: KindRules = {
   weight: 8,
   cascadesToChildren: true,
-  rebuildable: true,
   defaclObjtype: "f",
   rename: (fact, to) => ({
     sql: `ALTER ROUTINE ${routineSig(fact.id as { schema: string; name: string; args: string[] })} RENAME TO ${qid((to as { name: string }).name)}`,

@@ -9,6 +9,7 @@ import type { PayloadValue } from "../core/hash.ts";
 import type { StableId } from "../core/stable-id.ts";
 import type { LockClass } from "./locks.ts";
 import { constraintRules } from "./rules/constraints.ts";
+import type { DependencyTransition } from "./rules/dependent-reactions.ts";
 import { foreignRules } from "./rules/foreign.ts";
 import { indexRules } from "./rules/indexes.ts";
 import { metadataRules } from "./rules/metadata.ts";
@@ -97,20 +98,17 @@ export type AttributeRule =
         to: PayloadValue,
         view: FactView,
         sourceView: FactView,
+        /** whether the plan keeps a fact as it is, neither dropping nor
+         *  replacing it (see `drop`) */
+        staysInPlace?: (id: StableId) => boolean,
       ) => ActionSpec | ActionSpec[];
-      /** When this transition force-rebuilds surviving dependents (drop +
-       *  recreate around the alter):
-       *   - `true`  → every rebuildable dependent (enum value-set migration:
-       *     views/defaults/routines must be out of the way)
-       *   - `string[]` → only dependents of these kinds (ALTER COLUMN TYPE is
-       *     blocked by views/rules/policies but NOT indexes/constraints,
-       *     which PostgreSQL rebuilds itself — force-dropping a PK with
-       *     dependent FKs would cascade harmfully)
-       *   - `false`/absent → none */
-      rebuildsDependents?: (
+      /** How this in-place alter changes the fact for its surviving
+       *  dependents; `rules/dependent-reactions` decides what each dependent
+       *  does about it. Absent/undefined → dependents are unaffected. */
+      dependentTransition?: (
         from: PayloadValue,
         to: PayloadValue,
-      ) => boolean | readonly string[];
+      ) => Exclude<DependencyTransition, "replaced"> | undefined;
       /** When a specific transition has no in-place ALTER grammar, route the
        *  WHOLE fact to replace (drop + recreate) instead of emitting `alter` —
        *  e.g. unsetting a foreign server VERSION, or SET SCHEMA on a
@@ -208,9 +206,14 @@ export interface KindRules {
   /** a DROP of this kind cascades to its children in PostgreSQL, so child
    *  drops fold into it (table, view, type, …). schema/role do NOT cascade. */
   cascadesToChildren?: boolean;
-  /** a surviving dependent of a destroyed fact of this kind is force-
-   *  rebuilt (drop + recreate from the desired state) */
-  rebuildable?: boolean;
+  /** A surviving fact of this kind whose dependency `rules/dependent-reactions`
+   *  answers `migrate` (rendered by the dependent): `before` statements move it
+   *  off `dependency` ahead of the dependency's DROP, `after` statements move
+   *  it back once the dependency is re-created. `fact` is the desired side. */
+  migrateAcross?: (
+    fact: Fact,
+    dependency: Fact,
+  ) => { before: ActionSpec[]; after: ActionSpec[] };
   /** PostgreSQL names an unnamed fact of this kind after its parent
    *  (`t_pkey`, `t_a_check`) and keeps that name when the parent is renamed;
    *  false for one it renames only through another (an inherited constraint) */

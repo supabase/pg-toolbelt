@@ -290,6 +290,8 @@ export interface FinalizeInput {
   /** id-keyed rule resolver (schema kinds + `extensionIntent`), used by the
    *  tie-break so intent actions sort on their declared late weight. */
   rulesForId: RulesForId;
+  /** encoded ids an in-place alter re-creates (ReplacementExpansion) */
+  recreatedInPlace: ReadonlySet<string>;
 }
 
 export interface FinalizeOutput {
@@ -322,6 +324,7 @@ export function finalizeActions(input: FinalizeInput): FinalizeOutput {
     compact,
     foldConstraints,
     rulesForId,
+    recreatedInPlace,
   } = input;
 
   // ── graph edges + deterministic order ─────────────────────────────────
@@ -469,10 +472,12 @@ export function finalizeActions(input: FinalizeInput): FinalizeOutput {
                 ),
                 desired,
                 capability,
+                recreatedInPlace,
               ),
               desired,
               capability,
               assumedDefaultGrants,
+              recreatedInPlace,
             ),
             desired,
             capability,

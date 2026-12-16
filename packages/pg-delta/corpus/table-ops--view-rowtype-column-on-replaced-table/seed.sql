@@ -1,0 +1,1 @@
+INSERT INTO snap VALUES ('2024-06-01', '2024-06-01', ROW(1)::item);
