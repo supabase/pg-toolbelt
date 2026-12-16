@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { analyzeAndSortFromFiles } from "../src/from-files";
 import { createTempFixtureHarness } from "./support/temp-fixture";
@@ -79,5 +80,15 @@ describe("analyzeAndSortFromFiles", () => {
     );
     expect(cycleDiag).toBeDefined();
     expect(cycleDiag?.statementId?.filePath).not.toMatch(/^<input:\d+>$/);
+  });
+});
+
+test("exports ./package.json so tools can read the installed version", () => {
+  const pkgPath = path.resolve(import.meta.dir, "../package.json");
+  const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+    exports: Record<string, unknown>;
+  };
+  expect(pkg.exports["./package.json"]).toEqual({
+    default: "./package.json",
   });
 });

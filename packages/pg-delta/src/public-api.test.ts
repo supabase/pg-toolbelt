@@ -132,6 +132,16 @@ describe("public API surface", () => {
     expect(entry?.types).toBe("./dist/integrations/index.d.ts");
   });
 
+  test("exports ./package.json so tools can read the installed version", () => {
+    const pkgPath = fileURLToPath(new URL("../package.json", import.meta.url));
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      exports: Record<string, unknown>;
+    };
+    expect(pkg.exports["./package.json"]).toEqual({
+      default: "./package.json",
+    });
+  });
+
   test("root and frontends re-export schema-first CLI helpers", () => {
     expect(typeof root.pruneStaleSqlFiles).toBe("function");
     expect(typeof root.renderApplyScript).toBe("function");
