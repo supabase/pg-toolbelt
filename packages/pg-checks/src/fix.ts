@@ -180,5 +180,31 @@ export function fixesFor(
           `A policy on ${object} reads user_metadata, which users can edit. Base it on app_metadata or on a table you control.`,
         ),
       ];
+    case "anon_dynamic_sql_function_executable":
+    case "authenticated_dynamic_sql_function_executable": {
+      // Identity arguments as the catalog prints them, valid in REVOKE as is.
+      const args =
+        typeof metadata["arguments"] === "string"
+          ? metadata["arguments"]
+          : "<arguments>";
+      const role =
+        rule === "anon_dynamic_sql_function_executable"
+          ? "anon"
+          : "authenticated";
+      const fn = `${object}(${args})`;
+      return [
+        // Functions are executable by PUBLIC by default, so revoking from the
+        // role alone would leave it callable.
+        statement(
+          "Revoke API access",
+          `revoke execute on function ${fn} from public, ${role};`,
+          `${role} can no longer call ${fn} through /rest/v1/rpc. Grant EXECUTE back only to the roles that need it; grants through other roles ${role} inherits from are not covered.`,
+        ),
+        guidance(
+          "Run fixed SQL",
+          `Replace ${fn} with functions that run fixed statements, passing caller values as EXECUTE … USING parameters or through format() with %I or %L.`,
+        ),
+      ];
+    }
   }
 }

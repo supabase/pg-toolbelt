@@ -1,10 +1,12 @@
 /**
  * Vendors a released `splinter.sql` into `src/vendor/`.
  *
- *   bun scripts/sync-splinter.ts [--tag 2026.09.1] [--repo <splinter checkout>]
- *   bun scripts/sync-splinter.ts --tag 2026.09.1 --remote
+ *   bun scripts/sync-splinter.ts [--tag <tag>] [--repo <splinter checkout>]
+ *   bun scripts/sync-splinter.ts --tag <tag> --remote
  *   bun scripts/sync-splinter.ts --tag latest --remote   # newest GitHub release
  *
+ * `--tag` defaults to the vendored release (`SPLINTER_VERSION`), so a bare run
+ * re-vendors it after a change to `RULES` instead of switching releases.
  * Local mode reads `git show <tag>:splinter.sql` from a splinter checkout
  * (`--repo`, else `SPLINTER_REPO`, else ~/Documents/Programming/Supa/splinter).
  * `--remote` fetches raw.githubusercontent.com/supabase/splinter/<tag>/splinter.sql.
@@ -19,6 +21,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { RULES } from "../src/policy.ts";
+import { SPLINTER_VERSION } from "../src/vendor/splinter.ts";
 import {
   type LintSource,
   renderVendoredModule,
@@ -28,7 +31,7 @@ import {
 
 const { values } = parseArgs({
   options: {
-    tag: { type: "string", default: "2026.09.1" },
+    tag: { type: "string", default: SPLINTER_VERSION },
     repo: { type: "string" },
     remote: { type: "boolean", default: false },
   },
