@@ -418,6 +418,14 @@ upgrade.
   Supabase handling (`src/integrations/**`, `src/policy/**`, or the relevant
   extraction/diff logic) instead of hand-editing the generated SQL fixture.
 
+### Splinter sync PRs (pg-checks)
+
+When reviewing a `chore(pg-checks): vendor splinter <version>` PR, or adding a
+splinter rule to pg-checks' `RULES`, follow
+`.github/agents/review-splinter-sync.md`: what each vendored file
+is, how to list the rules a release added or changed, what to run, and the
+benchmark a new rule needs before it ships at `warn`.
+
 ### Test Coverage Expectations
 
 All code changes must be covered by tests:

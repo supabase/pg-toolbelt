@@ -57,7 +57,7 @@ const result = parseInTransactionWarnRead(responseRows, policy); // { findings }
   `[db.migrations.checks.exclude]`; duplicates removed). Unknown rules, severities and malformed
   exclusions are all reported in one `PolicyError`.
 - Every lint select unions only the selected rules' splinter SQL (D27): about
-  3.4 KB for one rule, 27 KB for all nine, instead of the 75 KB file.
+  3.5 KB for one rule, 26 KB for all nine, instead of the 93 KB file.
 - Check block: `set_config('sbc.statement_timeout', …)`, `SET LOCAL statement_timeout`,
   one `DO` block, restore. The `DO` saves and restores `search_path` (`''` for
   splinter) and `pgrst.db_schemas` (the exposed schemas) itself. A finding at
@@ -92,7 +92,8 @@ const result = parseInTransactionWarnRead(responseRows, policy); // { findings }
 
 ## Vendored splinter
 
-`src/vendor/splinter.sql` is splinter `2026.09.1`, byte for byte.
+`src/vendor/splinter.sql` is the splinter release named by `SPLINTER_VERSION` in
+`src/vendor/splinter.ts`, byte for byte.
 The daily `Sync splinter` workflow (`.github/workflows/sync-splinter.yml`)
 vendors the latest splinter release with `bun run sync-splinter --remote --tag latest`,
 runs the package tests, and opens one PR per new release.
@@ -108,7 +109,7 @@ file, a checked rule is missing or not `SECURITY`, a checked rule reads a
 check's `$sbc` dollar-quote tags.
 
 ```bash
-bun run sync-splinter                      # git show 2026.09.1:splinter.sql from ~/Documents/Programming/Supa/splinter
+bun run sync-splinter                      # re-vendor SPLINTER_VERSION (after a RULES change) from ~/Documents/Programming/Supa/splinter
 bun run sync-splinter --tag 2026.10.0 --repo ../splinter
 bun run sync-splinter --tag 2026.10.0 --remote   # raw.githubusercontent.com + GitHub contents API
 ```
