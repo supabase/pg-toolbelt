@@ -249,11 +249,13 @@ Common flags, explained:
 
 - **`--extract-concurrency <n>`** — run catalog queries in parallel against a
   shared snapshot. For example, add `--extract-concurrency 4` to `snapshot`
-  to reduce round trips on a high-latency connection. The default is serial
+  to cut elapsed time on a high-latency connection. The default is serial
   (`1`). Each stream uses a connection, up to the CLI pool limit of five.
-  Budget for both pools when comparing databases: `plan` and `diff` with
-  four streams can use eight connections. Extraction falls back to serial
-  if the database cannot share a snapshot.
+  `plan` and `diff` can extract both databases at once. `schema apply` can
+  also overlap target and shadow extraction when they use different clusters.
+  With five streams, budget for up to ten extraction connections across the
+  two pools. Extraction falls back to serial if the database cannot share
+  a snapshot.
 - **`--profile raw\|supabase\|<path>`** — selects an *integration profile*
   (default `raw`). `supabase` knows about Supabase-managed
   roles/schemas/extensions and excludes them from the diff; a path (containing

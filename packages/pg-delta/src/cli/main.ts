@@ -93,8 +93,10 @@ Commands:
 Notes:
   --extract-concurrency <n> (plan, diff, drift, snapshot, apply, prove,
     schema export, schema apply): positive integer, default 1 (serial).
-    Each stream uses one connection, capped at 5 per pool. Plan and diff
-    can use two pools at once. Falls back to serial if snapshot sharing fails.
+    Each stream uses one connection, capped at 5 per pool. Plan, diff and
+    schema apply (with a shadow on another cluster) can use two pools at
+    once, up to 10 extraction connections. Falls back to serial if snapshot
+    sharing fails.
   --profile: raw | supabase, OR a path to a custom profile .json file
     (a value containing "/" or ending in ".json" is loaded from disk). The
     file is { "id": ..., "handlers": ["pg_partman", "pg_cron", "pgmq", "supabase_vault"],
