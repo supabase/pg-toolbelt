@@ -2,7 +2,8 @@
 import type { Fact } from "../../core/fact.ts";
 import { SUBSCRIPTION_CONNINFO_PLACEHOLDER } from "../../extract/sensitive-options.ts";
 import { lit, qid, rel } from "../render.ts";
-import type { StableId } from "../../core/stable-id.ts";
+import type { PayloadValue } from "../../core/hash.ts";
+import { encodeId, type StableId } from "../../core/stable-id.ts";
 import type { ActionSpec, FactView, KindRules } from "../rules.ts";
 import { p, str } from "./helpers.ts";
 
@@ -10,9 +11,9 @@ export const publicationRules: Record<string, KindRules> = {
   publication: {
     weight: 18,
     cascadesToChildren: true,
-    create: (fact, view) => {
+    create: (fact, view, _params, sourceView) => {
       const name = qid((fact.id as { name: string }).name);
-      const objects = publicationObjects(fact, view);
+      const objects = publicationObjects(fact, view, sourceView);
       let sql = `CREATE PUBLICATION ${name}`;
       // FOR ALL TABLES has no member facts; otherwise inline the member
       // facts (delta-set) so their standalone ADD actions are skipped
@@ -66,7 +67,7 @@ export const publicationRules: Record<string, KindRules> = {
     // DROP TABLE silently removes pg_publication_rel. A surviving publication
     // must re-ADD membership after a table replace.
     rebuildable: true,
-    create: (fact) => {
+    create: (fact, view, _params, sourceView) => {
       const id = fact.id as {
         publication: string;
         schema: string;
@@ -74,19 +75,19 @@ export const publicationRules: Record<string, KindRules> = {
       };
       return [
         {
-          sql: `ALTER PUBLICATION ${qid(id.publication)} ADD ${publicationRelClause(fact)}`,
+          sql: `ALTER PUBLICATION ${qid(id.publication)} ADD TABLE ${publicationRelMember(fact, [view, sourceView])}`,
           consumes: [{ kind: "table", schema: id.schema, name: id.table }],
         },
       ];
     },
-    drop: (fact) => {
+    drop: (fact, view) => {
       const id = fact.id as {
         publication: string;
         schema: string;
         table: string;
       };
       return {
-        sql: `ALTER PUBLICATION ${qid(id.publication)} DROP TABLE ${rel(id.schema, id.table)}`,
+        sql: `ALTER PUBLICATION ${qid(id.publication)} DROP TABLE ${onlyIfInherited(id, [view])}${rel(id.schema, id.table)}`,
       };
     },
     attributes: {
@@ -285,11 +286,14 @@ function subscriptionStringSet(opt: string): KindRules["attributes"][string] {
   };
 }
 
-/** The `rel [(cols)] [WHERE (…)]` member for a publicationRel fact, without the
+/** The `[ONLY] rel [(cols)] [WHERE (…)]` member for a publicationRel fact, without the
  *  leading `TABLE` keyword (so it can be grouped under a single `TABLE`). */
-function publicationRelMember(fact: Fact): string {
+function publicationRelMember(
+  fact: Fact,
+  views: readonly (FactView | undefined)[],
+): string {
   const id = fact.id as { schema: string; table: string };
-  let member = rel(id.schema, id.table);
+  let member = `${onlyIfInherited(id, views)}${rel(id.schema, id.table)}`;
   const cols = p(fact, "columns") as string[] | null;
   if (cols != null && cols.length > 0) {
     member += ` (${cols.map((c) => qid(c)).join(", ")})`;
@@ -299,10 +303,36 @@ function publicationRelMember(fact: Fact): string {
   return member;
 }
 
-/** The `TABLE rel [(cols)] [WHERE (…)]` clause for a publicationRel fact, used
- *  by the standalone `ALTER PUBLICATION … ADD TABLE` path. */
-function publicationRelClause(fact: Fact): string {
-  return `TABLE ${publicationRelMember(fact)}`;
+/** `ONLY ` when the table has plain inheritance children in any of the views.
+ *  Without it, ADD / DROP TABLE also adds or removes every child, which are
+ *  publication members of their own. Partitions are not affected: a
+ *  partitioned table never recurses into them. */
+function onlyIfInherited(
+  table: { schema: string; table: string },
+  views: readonly (FactView | undefined)[],
+): string {
+  const tableId: StableId = {
+    kind: "table",
+    schema: table.schema,
+    name: table.table,
+  };
+  const key = encodeId(tableId);
+  const inherited = views.some((view) =>
+    view?.incomingEdges(tableId).some((edge) => {
+      const child = view.get(edge.from);
+      if (child?.id.kind !== "table" || p(child, "partitionBound") != null) {
+        return false;
+      }
+      const parents = [
+        p(child, "parentTable"),
+        ...((p(child, "inheritsAlso") as PayloadValue[] | undefined) ?? []),
+      ] as Array<{ schema: string; name: string } | null>;
+      return parents.some(
+        (t) => t != null && encodeId({ kind: "table", ...t }) === key,
+      );
+    }),
+  );
+  return inherited ? "ONLY " : "";
 }
 
 /** Inlined FOR-clause object list for a fresh publication, gathered from its
@@ -311,6 +341,7 @@ function publicationRelClause(fact: Fact): string {
 function publicationObjects(
   fact: Fact,
   view: FactView,
+  sourceView: FactView | undefined,
 ): { clauses: string[]; consumes: StableId[]; produced: StableId[] } {
   // Group all table relations under a single `TABLE` keyword and all schemas
   // under a single `TABLES IN SCHEMA`. Repeating the keyword per item
@@ -324,7 +355,7 @@ function publicationObjects(
   for (const child of view.childrenOf(fact.id)) {
     if (child.id.kind === "publicationRel") {
       const cid = child.id as { schema: string; table: string };
-      tableMembers.push(publicationRelMember(child));
+      tableMembers.push(publicationRelMember(child, [view, sourceView]));
       consumes.push({ kind: "table", schema: cid.schema, name: cid.table });
       produced.push(child.id);
     } else if (child.id.kind === "publicationSchema") {

@@ -45,12 +45,6 @@ const LAYOUTS: NonNullable<ExportOptions["layout"]>[] = [
 const HASH_MISMATCH = "rootHash differs after reload";
 const FOLLOW_UPS =
   "docs/roadmap/pg-delta-next-follow-ups.md#pr-550--export-round-trip-gate-known-gaps";
-const REDECLARED =
-  "docs/roadmap/pg-delta-next-follow-ups.md#redeclared-inherited-columns";
-// The exported child is CREATE TABLE ... INHERITS plus ADD COLUMN for the name
-// it also inherits, which the shadow load cannot apply.
-const REDECLARED_ADD = 'column "x" of relation "z_child" already exists';
-const ISSUE_622 = "https://github.com/supabase/pg-toolbelt/issues/622";
 const ISSUE_638 = "https://github.com/supabase/pg-toolbelt/issues/638";
 const ISSUE_641 = "https://github.com/supabase/pg-toolbelt/issues/641";
 const ISSUE_630 = "https://github.com/supabase/pg-toolbelt/issues/630";
@@ -76,60 +70,6 @@ const KNOWN_GAPS = new Map<string, KnownGap>([
   [
     "partitioned-table-operations--subpartition-index-own-options/b",
     { ref: FOLLOW_UPS },
-  ],
-  [
-    "table-ops--inherits-redeclared-column/a",
-    { ref: REDECLARED, failure: REDECLARED_ADD },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-parent-default/a",
-    { ref: REDECLARED, failure: REDECLARED_ADD },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-multi-parent/a",
-    {
-      ref: REDECLARED,
-      failure: 'column "x" inherits conflicting default values',
-    },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-add-with-parent/b",
-    { ref: REDECLARED, failure: REDECLARED_ADD },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-drop-with-parent/a",
-    {
-      ref: REDECLARED,
-      failure: 'column "x" of relation "a_child" already exists',
-    },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-on-existing-child/b",
-    { ref: REDECLARED, failure: REDECLARED_ADD },
-  ],
-  // #622: both sides redeclare the inherited column, so the export is the same
-  // CREATE TABLE ... INHERITS plus ADD COLUMN.
-  [
-    "table-ops--inherits-redeclared-column-retype/a",
-    { ref: ISSUE_622, failure: REDECLARED_ADD },
-  ],
-  [
-    "table-ops--inherits-redeclared-column-retype/b",
-    { ref: ISSUE_622, failure: REDECLARED_ADD },
-  ],
-  [
-    "table-ops--inherits-parent-drop-not-null/a",
-    {
-      ref: ISSUE_622,
-      failure: 'column "a" of relation "c" already exists',
-    },
-  ],
-  [
-    "table-ops--inherits-parent-drop-not-null/b",
-    {
-      ref: ISSUE_622,
-      failure: 'column "a" of relation "c" already exists',
-    },
   ],
   // #638: the partition's index name is not exported, so a custom name is lost.
   [
