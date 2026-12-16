@@ -18,7 +18,7 @@ import { roleRules } from "./rules/roles.ts";
 import { routineRules } from "./rules/routines.ts";
 import { schemaRules } from "./rules/schemas.ts";
 import { sequenceRules } from "./rules/sequences.ts";
-import { tableRules } from "./rules/tables.ts";
+import { type ColumnStep, tableRules } from "./rules/tables.ts";
 import { triggerRules } from "./rules/triggers.ts";
 import { typeRules } from "./rules/types.ts";
 import { viewRules } from "./rules/views.ts";
@@ -61,6 +61,9 @@ export interface ActionSpec {
    *  that would run this alter before those ids' create/alter, so declare
    *  only ids whose statements never need this alter's effect */
   after?: StableId[];
+  /** this statement's place among the in-place changes to `column`
+   *  (COLUMN_STEP_RANK); the graph runs every lower-ranked step first */
+  columnStep?: { column: StableId; step: ColumnStep };
   dataLoss?: "none" | "destructive";
   rewriteRisk?: boolean;
   /** lock-class override for this specific DDL form (defaults come from

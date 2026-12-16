@@ -237,6 +237,59 @@ function chainColumnCreatesByPosition(
   }
 }
 
+/**
+ * Run each column's in-place changes in COLUMN_STEP_RANK order: an edge from
+ * every action of a lower rank to every action of a higher one on the same
+ * column.
+ * A pair an existing edge already orders the other way keeps that order (the
+ * edge would close a cycle), as alter-after-dependency edges do.
+ */
+function orderColumnSteps(
+  edges: Array<[number, number]>,
+  columnSteps: ReadonlyMap<number, { column: string; rank: number }>,
+): void {
+  const byColumn = new Map<string, Array<[index: number, rank: number]>>();
+  for (const [index, { column, rank }] of columnSteps) {
+    const list = byColumn.get(column) ?? [];
+    list.push([index, rank]);
+    byColumn.set(column, list);
+  }
+  const successorsOf = new Map<number, number[]>();
+  const link = (before: number, after: number): void => {
+    const list = successorsOf.get(before) ?? [];
+    list.push(after);
+    successorsOf.set(before, list);
+  };
+  let linked = false;
+  const reaches = (from: number, target: number): boolean => {
+    const seen = new Set<number>([from]);
+    const stack = [from];
+    while (stack.length > 0) {
+      for (const s of successorsOf.get(stack.pop() as number) ?? []) {
+        if (s === target) return true;
+        if (seen.has(s)) continue;
+        seen.add(s);
+        stack.push(s);
+      }
+    }
+    return false;
+  };
+  for (const steps of byColumn.values()) {
+    for (const [before, beforeRank] of steps) {
+      for (const [after, afterRank] of steps) {
+        if (beforeRank >= afterRank) continue;
+        if (!linked) {
+          for (const [u, v] of edges) link(u, v);
+          linked = true;
+        }
+        if (reaches(after, before)) continue;
+        edges.push([before, after]);
+        link(before, after);
+      }
+    }
+  }
+}
+
 export interface FinalizeInput {
   actions: Action[];
   producerOf: ReadonlyMap<string, number>;
@@ -250,6 +303,8 @@ export interface FinalizeInput {
   implicitDestroys: ReadonlyMap<number, ReadonlySet<string>>;
   /** action index → encoded `ActionSpec.after` ids (cycle-guarded soft order). */
   softAfter: ReadonlyMap<number, ReadonlySet<string>>;
+  /** action index → its `ActionSpec.columnStep` (encoded column, step rank). */
+  columnSteps: ReadonlyMap<number, { column: string; rank: number }>;
   /** per-action compaction metadata captured during emission (never persisted). */
   foldHints: ReadonlyArray<FoldHint | undefined>;
   acceptsFolds: readonly boolean[];
@@ -311,6 +366,7 @@ export function finalizeActions(input: FinalizeInput): FinalizeOutput {
     desired,
     implicitDestroys,
     softAfter,
+    columnSteps,
     foldHints,
     acceptsFolds,
     assumedRoleNames,
@@ -358,6 +414,7 @@ export function finalizeActions(input: FinalizeInput): FinalizeOutput {
     softEdges,
     liftedEdges,
   );
+  orderColumnSteps(edges, columnSteps);
   const columnsByTable = columnCreatesByTable(actions, desired);
   chainColumnCreatesByPosition(
     actions,

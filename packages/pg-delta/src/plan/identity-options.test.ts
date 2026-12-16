@@ -132,11 +132,9 @@ describe("identity column sequence options", () => {
 
 /** A column type change is sandwiched DROP DEFAULT → TYPE … USING → SET DEFAULT,
  *  but PostgreSQL rejects DROP DEFAULT on an identity or generated column, and
- *  rejects the USING cast on a generated one. Identity add/drop deltas order
- *  BEFORE the type action (the differ emits attributes on one fact
- *  alphabetically, `identity` < `type`, and the topo tie-break is emission
- *  index), so the DROP DEFAULT gate must read the DESIRED-side identity — that
- *  is the column's state by the time the type action runs.
+ *  rejects the USING cast on a generated one. DROP IDENTITY runs before the
+ *  type action and ADD IDENTITY after it, so the DROP DEFAULT gate skips a
+ *  column that ends up identity: it either stays one or has no default.
  *
  *  Changing an identity column's type also moves its implicit sequence's
  *  bounds. Those ride relative to the TYPE statement by direction: AFTER when
@@ -222,9 +220,7 @@ describe("identity / generated columns through a type change", () => {
     expect(typeAt).toBe(dropAt + 1);
   });
 
-  // The DROP DEFAULT gate reads the DESIRED-side identity: identity add/drop
-  // deltas order BEFORE the type action, so the desired identity state is the
-  // column's actual state when DROP DEFAULT runs. All four quadrants:
+  // The DROP DEFAULT gate reads the DESIRED-side identity. All four quadrants:
 
   test("gate quadrant identity→identity: no DROP DEFAULT", () => {
     const sql = plan(
@@ -242,24 +238,26 @@ describe("identity / generated columns through a type change", () => {
     expect(sql.some((s) => s.includes("DROP DEFAULT"))).toBe(true);
   });
 
-  test("gate quadrant plain→identity: no DROP DEFAULT (ADD IDENTITY already ran)", () => {
-    // A plain column gains identity AND changes type in one plan. `identity` <
-    // `type`, so `ADD … AS IDENTITY` executes first; a DROP DEFAULT gated on the
-    // SOURCE side would then hit an identity column and PostgreSQL rejects it
-    // ("column \"id\" of relation \"t\" is an identity column").
+  test("gate quadrant plain→identity: TYPE, then ADD IDENTITY, and no DROP DEFAULT", () => {
+    // A plain column gains identity AND changes type in one plan. ADD IDENTITY
+    // needs the final integer type, so it follows the TYPE; the column has no
+    // default to drop.
     const sql = plan(
       base([bareCol("integer", {})]),
       base([colFact({ maxValue: "9223372036854775807" }, "bigint")]),
     ).actions.map((a) => a.sql);
-    expect(
-      sql.some((s) => s.includes("ADD GENERATED ALWAYS AS IDENTITY")),
-    ).toBe(true);
+    const typeAt = sql.findIndex((s) => s.includes("TYPE bigint"));
+    const addAt = sql.findIndex((s) =>
+      s.includes("ADD GENERATED ALWAYS AS IDENTITY"),
+    );
+    expect(typeAt).toBeGreaterThanOrEqual(0);
+    expect(addAt).toBeGreaterThan(typeAt);
     expect(sql.some((s) => s.includes("DROP DEFAULT"))).toBe(false);
   });
 
   test("gate quadrant identity→plain: DROP DEFAULT is emitted (harmless no-op)", () => {
-    // DROP IDENTITY runs first (identity < type), so by the time the type action
-    // executes the column is plain and DROP DEFAULT is a valid no-op.
+    // DROP IDENTITY runs first, so by the time the type action executes the
+    // column is plain and DROP DEFAULT is a valid no-op.
     const sql = plan(
       base([colFact({})]),
       base([bareCol("bigint", {})]),
