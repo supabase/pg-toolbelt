@@ -118,6 +118,20 @@ const COLUMNS_SQL = `
            a.attnum AS position,
            c.relkind AS table_kind,
            format_type(a.atttypid, a.atttypmod) AS type,
+           COALESCE(
+             (SELECT format('%I.%I', e.extname, COALESCE(te.typname, t.typname))
+                     || CASE WHEN te.oid IS NULL THEN '' ELSE '[]' END
+              FROM pg_depend d
+              JOIN pg_extension e ON e.oid = d.refobjid
+              WHERE d.classid = 'pg_type'::regclass
+                AND d.objid = COALESCE(te.oid, t.oid)
+                AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+                AND e.extnamespace = COALESCE(te.typnamespace, t.typnamespace)),
+             -- built in: created by initdb, below FirstNormalObjectId
+             CASE WHEN t.typnamespace = 'pg_catalog'::regnamespace
+                    AND t.oid < 16384
+               THEN t.typname END) AS type_name,
+           a.atttypmod AS typmod,
            a.attnotnull AS not_null,
            NULLIF(a.attidentity, '') AS identity,
            (SELECT json_build_object('schema', sn.nspname, 'name', sc.relname)
@@ -168,6 +182,27 @@ const COLUMNS_SQL = `
                AND d.refobjid = pt.relid AND d.refobjsubid = 0
                AND d.deptype = 'i')
            ELSE false END AS partition_key,
+           -- A partition or INHERITS child may carry its own generation
+           -- expression on a column it does not declare. That column is not
+           -- local, so it is no fact: replacing the parent's column resets it.
+           CASE WHEN a.attgenerated <> '' THEN EXISTS (
+             WITH RECURSIVE kids AS (
+               SELECT i.inhrelid, pa.attnum
+               FROM pg_inherits i
+               JOIN pg_attribute pa ON pa.attrelid = i.inhrelid
+                 AND pa.attname = a.attname AND NOT pa.attislocal
+               WHERE i.inhparent = c.oid
+               UNION
+               SELECT i.inhrelid, pa.attnum
+               FROM kids k
+               JOIN pg_inherits i ON i.inhparent = k.inhrelid
+               JOIN pg_attribute pa ON pa.attrelid = i.inhrelid
+                 AND pa.attname = a.attname AND NOT pa.attislocal)
+             SELECT 1
+             FROM kids k
+             JOIN pg_attrdef pad ON pad.adrelid = k.inhrelid AND pad.adnum = k.attnum
+             WHERE pg_get_expr(pad.adbin, pad.adrelid) <> pg_get_expr(ad.adbin, ad.adrelid))
+           ELSE false END AS generated_override,
            CASE WHEN a.attcollation <> t.typcollation THEN (
              SELECT quote_ident(cn.nspname) || '.' || quote_ident(co.collname)
              FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace
@@ -184,6 +219,8 @@ const COLUMNS_SQL = `
     JOIN pg_class c ON c.oid = a.attrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_type t ON t.oid = a.atttypid
+    -- the element, when t is that element's array type
+    LEFT JOIN pg_type te ON te.oid = t.typelem AND te.typarray = t.oid
     LEFT JOIN pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
     WHERE c.relkind IN ('r', 'p', 'f') AND a.attnum > 0 AND NOT a.attisdropped
       AND a.attislocal
@@ -233,6 +270,20 @@ export const columnsFamily: CatalogFamily = {
             // already hashes the partition key. The `_` prefix keeps this copy
             // out of the hash and diff.
             _partitionKey: Boolean(row["partition_key"]),
+            // Planner-only (plan/rules/tables.ts); absent otherwise, and the
+            // `_` prefix keeps it out of the hash and diff.
+            ...(row["generated_override"] === true
+              ? { _generatedOverride: true }
+              : {}),
+            // Planner-only (plan/rules/tables.ts); absent unless the type is
+            // built in or sits in its extension's schema (an array goes by
+            // its element). The `_` prefix keeps both out of the hash and diff.
+            ...(row["type_name"] == null
+              ? {}
+              : {
+                  _typeName: row["type_name"] as string,
+                  _typmod: Number(row["typmod"]),
+                }),
             type: String(row["type"]),
             notNull: Boolean(row["not_null"]),
             identity:
@@ -262,6 +313,8 @@ export const columnsFamily: CatalogFamily = {
               generated && row["default_expr"] != null
                 ? (row["default_expr"] as string)
                 : null,
+            // PG 18 VIRTUAL (attgenerated 'v'); absent otherwise, so hashes hold.
+            ...(row["generated"] === "v" ? { generatedVirtual: true } : {}),
           },
         },
         row,

@@ -40,6 +40,85 @@ describe("diagnostics", () => {
     );
   });
 
+  test("a function that calls itself does not report the call as unresolved", async () => {
+    const unresolved = async (sql: string) =>
+      (await analyzeAndSort([sql])).diagnostics.filter(
+        (d) => d.code === "UNRESOLVED_DEPENDENCY",
+      );
+
+    expect(
+      await unresolved(
+        "create function public.rp(a int) returns int language plpgsql as $$ begin if a <= 0 then return 0; end if; return public.rp(a - 1); end $$;",
+      ),
+    ).toEqual([]);
+    expect(
+      await unresolved(
+        "create function public.rs(a int) returns int language sql as $$ select case when a <= 0 then 0 else public.rs(a - 1) end $$;",
+      ),
+    ).toEqual([]);
+  });
+
+  test("reports a self-call with extra arguments as unresolved", async () => {
+    const result = await analyzeAndSort([
+      "create function public.rm(a int) returns int language sql as $$ select public.rm(a, 1) $$;",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["function:public:rm:(unknown,int4)"]);
+  });
+
+  test("reports a view that reads itself as unresolved", async () => {
+    const result = await analyzeAndSort([
+      "create view public.v as select * from public.v;",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["table:public:v:"]);
+  });
+
+  test("reports a missing support function named like the aggregate or range type that needs it", async () => {
+    const result = await analyzeAndSort([
+      "create aggregate public.agg(int) (sfunc = public.agg, stype = int);",
+      "create type public.span as range (subtype = numeric, canonical = public.span);",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["function:public:agg:", "function:public:span:"]);
+  });
+
+  test("reports a table read that only the function's own annotated view matches", async () => {
+    const result = await analyzeAndSort([
+      "-- pg-topo:provides view:public.x\ncreate function public.f() returns int language sql as $$ select count(*)::int from public.x $$;",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["table:public:x:"]);
+  });
+
+  test("reports a requirement a function annotates on itself that only a longer overload matches", async () => {
+    const result = await analyzeAndSort([
+      "-- pg-topo:requires function:public.f(int4)\ncreate function public.f(a int, b int) returns int language sql as $$ select 0 $$;",
+    ]);
+
+    expect(
+      result.diagnostics
+        .filter((d) => d.code === "UNRESOLVED_DEPENDENCY")
+        .map((d) => d.details?.requiredObjectKey),
+    ).toEqual(["function:public:f:(int4)"]);
+  });
+
   test("reports unresolved publication for ALTER SUBSCRIPTION ADD PUBLICATION", async () => {
     const result = await analyzeAndSort([
       "alter subscription sub_orders add publication pub_events;",
@@ -300,5 +379,386 @@ describe("diagnostics", () => {
     );
 
     expect(unresolved.length).toBe(0);
+  });
+
+  test("repeated identical create if not exists statements are one object", async () => {
+    for (const [statement, consumer] of [
+      ["create schema if not exists app;", "create table app.t (id int);"],
+      [
+        "create extension if not exists hstore with schema public;",
+        "comment on extension hstore is 'kv';",
+      ],
+    ]) {
+      const result = await analyzeAndSort([
+        statement,
+        `-- another file\n${statement}`,
+        consumer,
+      ]);
+      expect(result.diagnostics).toEqual([]);
+    }
+  });
+
+  test("a plain create or a differing if not exists create still reports duplicates", async () => {
+    for (const statements of [
+      ["create schema app;", "create schema app;"],
+      ["create schema app;", "create schema if not exists app;"],
+      [
+        "create table if not exists t (a int);",
+        "create table if not exists t (b int);",
+      ],
+      [
+        "create schema if not exists app;",
+        "-- pg-topo:phase post_data\ncreate schema if not exists app;",
+      ],
+    ]) {
+      const result = await analyzeAndSort(statements);
+      expect(
+        result.diagnostics.filter(
+          (diagnostic) => diagnostic.code === "DUPLICATE_PRODUCER",
+        ),
+      ).toHaveLength(2);
+    }
+  });
+
+  test("a copy that matches itself by compatibility behaves like a single statement", async () => {
+    const copy =
+      "-- pg-topo:requires table:t\ncreate table if not exists app.t (id int);";
+    const other = "create table public.t (id int);";
+    const result = await analyzeAndSort([
+      "create schema app;",
+      copy,
+      copy,
+      other,
+    ]);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.ordered.map((node) => node.sql).slice(1)).toEqual([
+      other,
+      copy,
+      copy,
+    ]);
+    const selfOnly = await analyzeAndSort([
+      "-- pg-topo:requires table:t\ncreate table if not exists public.t (id int);",
+      "-- pg-topo:requires table:t\ncreate table if not exists public.t (id int);",
+    ]);
+    expect(selfOnly.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
+      "UNRESOLVED_DEPENDENCY",
+      "UNRESOLVED_DEPENDENCY",
+    ]);
+  });
+
+  test("copies providing a routine are one object, and a conflicting declaration is still reported", async () => {
+    const copy = (signature: string) =>
+      `-- pg-topo:provides function:public.f(${signature})\ncreate extension if not exists hstore;`;
+    const declaration =
+      "create function public.f(variadic a text[]) returns text language sql as $$ select 'x' $$;";
+    for (const [statements, duplicates] of [
+      [
+        [
+          copy("variadic pg_catalog.text[]"),
+          copy("variadic pg_catalog.text[]"),
+        ],
+        0,
+      ],
+      [[copy("pg_catalog.text[]"), copy("pg_catalog.text[]"), declaration], 3],
+    ] as const) {
+      const result = await analyzeAndSort([...statements]);
+      expect(
+        result.diagnostics.filter(
+          (diagnostic) => diagnostic.code === "DUPLICATE_PRODUCER",
+        ),
+      ).toHaveLength(duplicates);
+    }
+  });
+
+  test("a copy with its own requires annotation stays apart, without a false cycle", async () => {
+    const result = await analyzeAndSort([
+      "create schema if not exists app;",
+      "-- pg-topo:requires table:app.t\ncreate schema if not exists app;",
+      "create table app.t (id int);",
+    ]);
+    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
+      "DUPLICATE_PRODUCER",
+      "DUPLICATE_PRODUCER",
+      "DUPLICATE_PRODUCER",
+    ]);
+  });
+
+  test("a repeated self-referencing create is one object, ordered before its consumers", async () => {
+    const createTable =
+      "create table if not exists t (id int primary key, parent int references t (id));";
+    const consumer = "create table c (t_id int references t (id));";
+    const result = await analyzeAndSort([consumer, createTable, createTable]);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.ordered.map((node) => node.sql)).toEqual([
+      createTable,
+      createTable,
+      consumer,
+    ]);
+  });
+
+  test("repeated copies add edges linear in copies and consumers", async () => {
+    for (const [copy, consumer] of [
+      ["create schema if not exists app;", "create table app.t (id int);"],
+      [
+        "create table if not exists public.t (id int);",
+        "-- pg-topo:requires table:t\ncreate view public.v as select 1;",
+      ],
+    ]) {
+      const result = await analyzeAndSort(
+        [0, 1, 2].map(
+          (index) => `${copy}\n${consumer.replace(/\b([tv]) /, `$1${index} `)}`,
+        ),
+      );
+      expect(result.diagnostics).toEqual([]);
+      expect(result.graph.edges).toHaveLength(5);
+      expect(result.ordered.map((node) => node.sql).slice(0, 3)).toEqual(
+        Array(3).fill(copy),
+      );
+    }
+  });
+
+  test("overloads that differ by an array or output parameter do not collide", async () => {
+    for (const sql of [
+      [
+        "create function public.f(k text, id uuid) returns int language sql as $$ select 1 $$;",
+        "create function public.f(k text, ids uuid[]) returns int language sql as $$ select 1 $$;",
+      ],
+      [
+        "create function public.f(a int) returns int language sql as $$ select 1 $$;",
+        "create function public.f(a int[][]) returns int language sql as $$ select 1 $$;",
+      ],
+      [
+        "create aggregate public.f(int) (sfunc = int4pl, stype = int);",
+        "create aggregate public.f(int[][]) (sfunc = array_cat, stype = int[]);",
+      ],
+      [
+        "create function public.f(id uuid) returns int language sql as $$ select 1 $$;",
+        "create function public.f(variadic ids uuid[]) returns int language sql as $$ select 1 $$;",
+      ],
+      [
+        "create function public.f(k uuid, id uuid) returns int language sql as $$ select 1 $$;",
+        "create function public.f(k uuid) returns table (id uuid) language sql as $$ select null::uuid $$;",
+      ],
+      [
+        "create function public.f(a int, b int) returns int language sql as $$ select 1 $$;",
+        "create function public.f(a int, out b int[]) language sql as $$ select null::int[] $$;",
+      ],
+      [
+        "create procedure public.p(a int, b int) language sql as $$ select 1 $$;",
+        "create procedure public.p(a int, out b int[]) language sql as $$ select null::int[] $$;",
+      ],
+      [
+        "-- pg-topo:provides function:public.f(pg_catalog.uuid[])\ncreate function public.f(variadic ids uuid[]) returns int language sql as $$ select 1 $$;",
+      ],
+    ]) {
+      const result = await analyzeAndSort(sql);
+      expect({
+        sql,
+        duplicates: result.diagnostics.filter(
+          (diagnostic) => diagnostic.code === "DUPLICATE_PRODUCER",
+        ),
+      }).toEqual({ sql, duplicates: [] });
+    }
+  });
+
+  test("a plain and a variadic declaration of one array signature are the same routine", async () => {
+    const result = await analyzeAndSort([
+      "create function public.f(a uuid[]) returns int language sql as $$ select 1 $$;",
+      "create or replace function public.f(variadic a uuid[]) returns int language sql as $$ select 2 $$;",
+    ]);
+    expect(
+      result.diagnostics.filter(
+        (diagnostic) => diagnostic.code === "DUPLICATE_PRODUCER",
+      ),
+    ).toHaveLength(2);
+  });
+
+  test("a call orders after every routine Postgres could resolve it to", async () => {
+    const fn = (signature: string, body = "select 1") =>
+      `create function public.${signature} language sql as $$ ${body} $$;`;
+    const readsView = "select count(*)::int from public.v";
+    // Each case lists the consumer first, then the edges that must reach it.
+    for (const [sql, edges] of [
+      [
+        [
+          "create view public.v as select public.f('k', array[]::uuid[]) as x;",
+          fn("f(k text, ids uuid[]) returns int"),
+          fn("f(k text, id uuid) returns int"),
+        ],
+        ["1 -> 0"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(null::int[]) as x;",
+          fn("f(a int[][]) returns int"),
+        ],
+        ["1 -> 0"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(null::uuid, null::uuid) as x;",
+          fn("f(variadic ids uuid[]) returns int"),
+        ],
+        ["1 -> 0"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(variadic array[]::uuid[]) as x;",
+          fn("f(variadic ids uuid[]) returns int"),
+        ],
+        ["1 -> 0"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(variadic array[]::uuid[]) as x;",
+          fn("f(a uuid[]) returns int"),
+          fn("f(a uuid) returns int", readsView),
+        ],
+        ["1 -> 0", "0 -> 2"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(1) as x;",
+          fn(
+            "f(a int, b int default 0, variadic c int[] default '{}') returns int",
+          ),
+        ],
+        ["1 -> 0"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(variadic '{a}'::text[]) as x;",
+          fn("f(variadic b text[]) returns int"),
+          fn("f(a text) returns int", readsView),
+        ],
+        ["1 -> 0", "0 -> 2"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(null::text[]) as x;",
+          fn("f(a text[], b int default 1) returns int"),
+          fn("f(variadic a text[]) returns int", readsView),
+        ],
+        ["1 -> 0", "0 -> 2"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(null::text) as x;",
+          fn("f(a text, b text) returns int"),
+          fn("f(variadic a text[]) returns int"),
+        ],
+        ["1 -> 0", "2 -> 0"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(1) as x;",
+          fn("f(out a int[], b int)"),
+        ],
+        ["1 -> 0"],
+      ],
+      [
+        [
+          "create view public.v as select public.f(null::int[]) as x;",
+          fn("f(out a int[], b int[])", "select b"),
+        ],
+        ["1 -> 0"],
+      ],
+      [
+        [
+          "create view public.v as select public.r('{1}'::int[], '{2}'::int[]) as x;",
+          "create type public.r as range (subtype = int4[]);",
+        ],
+        ["1 -> 0"],
+      ],
+      [
+        [
+          "comment on procedure public.p(int, int) is 'x';",
+          "create procedure public.p(a int, out b int) language sql as $$ select 1 $$;",
+        ],
+        ["1 -> 0"],
+      ],
+    ] as const) {
+      const result = await analyzeAndSort([...sql]);
+      expect({
+        sql,
+        diagnostics: result.diagnostics,
+        edges: result.graph.edges.map(
+          (edge) =>
+            `${edge.from.filePath.replace(/\D/g, "")} -> ${edge.to.filePath.replace(/\D/g, "")}`,
+        ),
+      }).toEqual({ sql, diagnostics: [], edges: [...edges] });
+    }
+  });
+
+  test("a column %type in a function signature depends on its relation", async () => {
+    const inputIndex = (id: { filePath: string }) =>
+      id.filePath.replace(/\D/g, "");
+    const cases = [
+      {
+        sql: [
+          "create table public.roles (id uuid primary key);",
+          'create function public.role_name(r "public"."roles"."id"%type) returns text language sql as $$ select r::text $$;',
+        ],
+        edges: ["0 -> 1"],
+        order: "0,1",
+      },
+      {
+        sql: [
+          "create schema app;",
+          "create table app.roles (id uuid primary key);",
+          "create function app.role_ids() returns setof app.roles.id%type language sql as $$ select null::uuid $$;",
+        ],
+        edges: ["0 -> 1", "0 -> 2", "1 -> 2"],
+        order: "0,1,2",
+      },
+      {
+        sql: [
+          "create function public.f(r public.v.id%type) returns text language sql as $$ select r::text $$;",
+          "create view public.v as select id from public.t;",
+          "create table public.t (id uuid);",
+        ],
+        edges: ["2 -> 1", "1 -> 0"],
+        order: "2,1,0",
+      },
+    ];
+    const actual = [];
+    for (const { sql } of cases) {
+      const result = await analyzeAndSort(sql);
+      actual.push({
+        sql,
+        diagnostics: result.diagnostics,
+        edges: result.graph.edges.map(
+          (edge) => `${inputIndex(edge.from)} -> ${inputIndex(edge.to)}`,
+        ),
+        order: result.ordered.map((node) => inputIndex(node.id)).join(","),
+      });
+    }
+    expect(actual).toEqual(cases.map((c) => ({ ...c, diagnostics: [] })));
+  });
+
+  test("an external variadic provider matches like a declared one", async () => {
+    const result = await analyzeAndSort(
+      [
+        "-- pg-topo:requires function:public.g(uuid[])\ncreate view public.v as select public.h(1) as x;",
+      ],
+      {
+        externalProviders: [
+          {
+            kind: "function",
+            schema: "public",
+            name: "g",
+            signature: "(variadic pg_catalog.uuid[])",
+          },
+          {
+            kind: "function",
+            schema: "public",
+            name: "h",
+            signature:
+              "(pg_catalog.int4,pg_catalog.int4,variadic pg_catalog.int4[])",
+          },
+        ],
+      },
+    );
+    expect(result.diagnostics).toEqual([]);
   });
 });

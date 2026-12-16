@@ -23,7 +23,17 @@ const PG_MAJOR = Number(
   )?.[1] ?? "17",
 );
 
-const PLATFORM_ROLES = ["supabase_admin", "supabase_realtime_admin"] as const;
+const PLATFORM_ROLES = [
+  "authenticator",
+  "supabase_admin",
+  "supabase_realtime_admin",
+] as const;
+
+// supabase/postgres 17.12.0.008+ (supabase/postgres#2786).
+const PLAN_FILTER_GUCS = [
+  "plan_filter.filter_select_only",
+  "plan_filter.statement_cost_limit",
+] as const;
 
 function parameterAcl(diagnostics: readonly Diagnostic[]) {
   return diagnostics.find(
@@ -49,6 +59,15 @@ async function grantPlatformParameterAcls(pool: Pool): Promise<void> {
   await pool.query(
     `GRANT SET ON PARAMETER log_min_messages TO supabase_realtime_admin`,
   );
+  for (const guc of PLAN_FILTER_GUCS) {
+    await pool.query(`GRANT SET ON PARAMETER ${guc} TO authenticator`);
+    await pool.query(
+      `GRANT SET, ALTER SYSTEM ON PARAMETER ${guc} TO supabase_admin`,
+    );
+    await pool.query(
+      `REVOKE SET, ALTER SYSTEM ON PARAMETER ${guc} FROM CURRENT_USER`,
+    );
+  }
   // GRANT as the test superuser also records that role on paracl. A real
   // platform catalog is owned by supabase_admin, whose triples are already
   // allowlisted — strip the fixture grantor so the row matches production.
@@ -64,6 +83,15 @@ async function revokePlatformParameterAcls(pool: Pool): Promise<void> {
   await pool.query(
     `REVOKE SET ON PARAMETER log_min_messages FROM supabase_realtime_admin`,
   );
+  for (const guc of PLAN_FILTER_GUCS) {
+    await pool.query(`REVOKE SET ON PARAMETER ${guc} FROM authenticator`);
+    await pool.query(
+      `REVOKE SET, ALTER SYSTEM ON PARAMETER ${guc} FROM supabase_admin`,
+    );
+    await pool.query(
+      `GRANT SET, ALTER SYSTEM ON PARAMETER ${guc} TO CURRENT_USER`,
+    );
+  }
   // The fixture stripped the owner entry, so the revokes above leave
   // paracl = {} and the row survives. Postgres deletes the row only once the
   // ACL is back to its default, which is that owner entry.
@@ -91,11 +119,9 @@ describe.skipIf(PG_MAJOR < 15)(
         expect(rawAcl?.subject).toBeUndefined();
         expect(rawAcl?.context).toMatchObject({
           kind: "parameter ACL",
-          count: 1,
+          count: 3,
+          samples: ["log_min_messages", ...PLAN_FILTER_GUCS],
         });
-        expect(
-          (rawAcl?.context?.["samples"] as string[] | undefined) ?? [],
-        ).toContain("log_min_messages");
         expect(
           classifyPlanHazards({ actions: [] }, raw.diagnostics).coverage,
         ).toEqual(["unmodeled_kind"]);
@@ -214,6 +240,35 @@ describe.skipIf(PG_MAJOR < 15)(
           .catch(() => {});
         await revokePlatformParameterAcls(db.pool).catch(() => {});
         await db.pool.query(`DROP ROLE ${userRole}`).catch(() => {});
+        for (const name of created) {
+          await db.pool.query(`DROP ROLE "${name}"`).catch(() => {});
+        }
+        await db.drop();
+      }
+    }, 120_000);
+
+    test("a grant option on a platform grant is still reported", async () => {
+      const db = await createTestDb("grant_opt");
+      const created: string[] = [];
+      try {
+        for (const name of PLATFORM_ROLES) {
+          if (await ensureRole(db.pool, name)) created.push(name);
+        }
+        await grantPlatformParameterAcls(db.pool);
+        await db.pool.query(
+          `GRANT SET ON PARAMETER plan_filter.statement_cost_limit TO authenticator WITH GRANT OPTION`,
+        );
+
+        const supabase = await resolveProfile(db.pool, supabaseProfile, {
+          skipBaseline: true,
+        });
+        const result = await supabase.extract(db.pool);
+        expect(parameterAcl(result.diagnostics)?.context).toMatchObject({
+          count: 1,
+          samples: ["plan_filter.statement_cost_limit"],
+        });
+      } finally {
+        await revokePlatformParameterAcls(db.pool).catch(() => {});
         for (const name of created) {
           await db.pool.query(`DROP ROLE "${name}"`).catch(() => {});
         }

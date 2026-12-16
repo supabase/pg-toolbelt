@@ -181,13 +181,14 @@ export function expandReplacements(
       // extension version rejects SET SCHEMA even when the desired version is
       // relocatable), while the desired-side read stays as the conservative
       // end-state check. Replace always converges, so OR-ing can only widen
-      // the replace set — never emit an illegal alter.
+      // the replace set — never emit an illegal alter. Both run, with no
+      // short-circuit: a rule may refuse (throw) on either side's state.
       const sourceFact = source.get(s.id);
-      if (
-        attrRule.replaceWhen?.(s.from, s.to, fact) ||
-        (sourceFact !== undefined &&
-          attrRule.replaceWhen?.(s.from, s.to, sourceFact))
-      ) {
+      const onDesired = attrRule.replaceWhen?.(s.from, s.to, fact) === true;
+      const onSource =
+        sourceFact !== undefined &&
+        attrRule.replaceWhen?.(s.from, s.to, sourceFact) === true;
+      if (onDesired || onSource) {
         replaceIds.add(key);
         continue;
       }
@@ -332,7 +333,13 @@ export function expandReplacements(
       }
       for (const edge of source.incomingEdgesByEncoded(toKey)) {
         const fromKey = encodeId(edge.from);
-        if (targets.has(fromKey)) continue;
+        // A seed not yet destroyed still rebuilds when it depends on another
+        // target (a generated column retyped with the column it reads).
+        if (
+          targets.has(fromKey) &&
+          (fullDestroy.has(fromKey) || !rebuildSeeds.has(fromKey))
+        )
+          continue;
         const dependent = source.get(edge.from);
         if (!dependent || !desired.has(edge.from)) continue;
         // An extension MEMBER whose owning extension this plan DESTROYS (drop
@@ -359,7 +366,18 @@ export function expandReplacements(
           worklist.push(fromKey);
           continue;
         }
-        if (!isRebuildable(dependent.id.kind)) continue;
+        // reached only via a kind-restricted seed: honor the allowed kinds. A
+        // kind the seed names rebuilds even when it is not rebuildable on its
+        // own (a generated column reading a retyped column).
+        const allowed = fullDestroy.has(toKey)
+          ? undefined
+          : rebuildSeeds.get(toKey);
+        if (
+          allowed
+            ? !allowed.has(dependent.id.kind)
+            : !isRebuildable(dependent.id.kind)
+        )
+          continue;
         if (
           removed.has(toKey) &&
           releasesRoutine(dependent, edge.to, input) &&
@@ -369,11 +387,6 @@ export function expandReplacements(
           routines.push(edge.to);
           released.set(fromKey, routines);
           continue;
-        }
-        // reached only via a kind-restricted seed: honor the allowed kinds
-        if (!fullDestroy.has(toKey)) {
-          const allowed = rebuildSeeds.get(toKey);
-          if (allowed && !allowed.has(dependent.id.kind)) continue;
         }
         rebuild(fromKey);
       }

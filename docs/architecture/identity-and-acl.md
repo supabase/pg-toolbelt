@@ -171,6 +171,7 @@ established by hashed state. The current inventory is:
 | `_position` | Preserves declared column/composite-attribute creation order without making order-only drift semantic. |
 | `_serverMajor` | Selects only subscription mutations supported by the captured PostgreSQL version. |
 | `_configGucs` | Keeps assumed-schema seeding from replaying routines that require unsafe configuration. |
+| `_typeName`, `_typmod` | A column type's `pg_catalog` name (`<extension>.<name>` for a type in its extension's schema, `<extension>.<element>[]` for its array) and `atttypmod`; let the column type rule tell a widening retype from one that can lose data. |
 
 The rule for adding one is strict: changing an underscore field alone must not
 represent desired-state drift, because generic diff will never see it. Use an

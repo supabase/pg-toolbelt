@@ -55,6 +55,58 @@ create schema app;
     expect(invalidAnnotations[0]?.statementId?.statementIndex).toBe(0);
   });
 
+  describe("statement boundaries", () => {
+    test("keeps the comments above a statement in its text", async () => {
+      const content = "create schema a;\n-- keep me\ncreate table a.t(id int);";
+      const result = await parseSqlContent(content, "comments.sql");
+      expect(result.statements[1]?.sql).toBe(
+        "-- keep me\ncreate table a.t(id int);",
+      );
+    });
+
+    test("reads an annotation after a leading empty statement", async () => {
+      const result = await parseSqlContent(
+        "; -- pg-topo:phase bootstrap\ncreate schema app;",
+        "leading.sql",
+      );
+      expect(result.statements[0]?.annotations.phase).toBe("bootstrap");
+    });
+
+    test("reads an annotation after a double semicolon", async () => {
+      const result = await parseSqlContent(
+        "create schema a;;\n-- pg-topo:phase bootstrap\ncreate schema b;",
+        "double.sql",
+      );
+      expect(result.statements[1]?.annotations.phase).toBe("bootstrap");
+      expect(result.statements[1]?.sql.startsWith(";")).toBe(false);
+    });
+
+    test("ends a line comment on a bare carriage return", async () => {
+      const result = await parseSqlContent(
+        "create schema a; -- note; x\r; create table a.t(id int);",
+        "cr.sql",
+      );
+      expect(result.statements[1]?.sql).toBe("create table a.t(id int);");
+    });
+
+    test("ignores semicolons inside nested block comments", async () => {
+      const result = await parseSqlContent(
+        "create schema a;\n/* outer /* ; */ still ; */\ncreate table a.t(id int);",
+        "nested.sql",
+      );
+      expect(result.statements[1]?.sql).toBe(
+        "/* outer /* ; */ still ; */\ncreate table a.t(id int);",
+      );
+    });
+
+    test("sourceOffset points at the keyword, not a trailing comment", async () => {
+      const content = "create schema a; -- trailing\ncreate table a.t(id int);";
+      const result = await parseSqlContent(content, "trailing.sql");
+      const offset = result.statements[1]?.id.sourceOffset ?? -1;
+      expect(content.slice(offset).startsWith("create table a.t")).toBe(true);
+    });
+  });
+
   // Regression for supabase/pg-toolbelt#369: stmt_location/stmt_len are UTF-8
   // byte offsets, but statements were sliced with UTF-16 string indices. Any
   // non-ASCII content misaligned the slice, silently swapping the authored

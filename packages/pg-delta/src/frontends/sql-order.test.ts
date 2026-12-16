@@ -533,4 +533,31 @@ describe("kind pre-order (file-kind / statement-kind escalate)", () => {
       "alter publication p add table public.t;",
     ]);
   });
+  test("splitAndReorderFile keeps the comment above each statement", async () => {
+    const mixed = file(
+      "mixed.sql",
+      "-- publish t\nALTER PUBLICATION p ADD TABLE public.t;\n-- the table\nCREATE TABLE public.t (id int);",
+    );
+    const analyzed = await analyzeForShadow([mixed]);
+    const split = splitAndReorderFile(mixed, analyzed);
+    expect(split.map((f) => f.sql)).toEqual([
+      "-- the table\nCREATE TABLE public.t (id int);",
+      "-- publish t\nALTER PUBLICATION p ADD TABLE public.t;",
+    ]);
+  });
+
+  test("attachReorderPredecessors matches by keyword line under a comment", async () => {
+    const mixed = file(
+      "mixed.sql",
+      "-- publish t\nALTER PUBLICATION p ADD TABLE public.t;\n-- the table\nCREATE TABLE public.t (id int);",
+    );
+    const analyzed = await analyzeForShadow([mixed]);
+    const [enriched] = attachReorderPredecessors(
+      [{ file: "mixed.sql", line: 2 }],
+      analyzed,
+      new Map([[mixed.name, mixed.sql]]),
+    );
+    expect(enriched?.after?.line).toBe(4);
+    expect(enriched?.after?.excerpt?.toLowerCase()).toContain("create table");
+  });
 });

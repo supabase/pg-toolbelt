@@ -64,6 +64,7 @@ describe("provePlan — destruction metadata preflight", () => {
       actions: [
         {
           sql: `ALTER TABLE app.t DROP COLUMN secret`,
+          subject: column,
           verb: "drop",
           produces: [],
           consumes: [],
@@ -119,6 +120,7 @@ describe("provePlan — destruction metadata preflight", () => {
       actions: [
         {
           sql: "DROP SCHEMA app CASCADE",
+          subject: { kind: "schema", name: "app" },
           verb: "drop",
           produces: [],
           consumes: [],
@@ -219,6 +221,28 @@ describe("detectViolations — content + coverage (review #3)", () => {
     );
     expect(v.dataViolations).toEqual([]);
     expect(v.rewriteViolations).toEqual([]);
+  });
+
+  test("under a SCHEMA change, the content cast back to the old schema decides", () => {
+    const key = relKey("public", "t");
+    const stat = (schemaSig: string, content: string) =>
+      m([["public", "t", { rows: 2, relfilenode: "1", schemaSig, content }]]);
+    const check = (same: boolean) =>
+      detectViolations(
+        stat(SIG, "a"),
+        stat(`${SIG},note:25`, "b"),
+        ctx({ castBack: new Map([[key, same]]) }),
+      );
+    expect(check(true).dataViolations).toEqual([]);
+    expect(check(true).coverage.perTable[0]?.contentMode).toBe("fingerprint");
+    expect(check(false).dataViolations).toEqual([
+      {
+        table: { schema: "public", name: "t" },
+        before: 2,
+        after: 2,
+        contentChanged: true,
+      },
+    ]);
   });
 
   test("coverage classifies content modes honestly", () => {

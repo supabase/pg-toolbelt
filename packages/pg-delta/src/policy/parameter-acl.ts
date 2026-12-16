@@ -17,6 +17,13 @@ const PLATFORM_PARAMETER_ACLS = new Set([
   "log_min_messages\u0000supabase_admin\u0000ALTER SYSTEM",
   "log_min_messages\u0000supabase_admin\u0000SET",
   "log_min_messages\u0000supabase_realtime_admin\u0000SET",
+  // supabase/postgres 17.12.0.008+ (supabase/postgres#2786)
+  "plan_filter.filter_select_only\u0000authenticator\u0000SET",
+  "plan_filter.filter_select_only\u0000supabase_admin\u0000ALTER SYSTEM",
+  "plan_filter.filter_select_only\u0000supabase_admin\u0000SET",
+  "plan_filter.statement_cost_limit\u0000authenticator\u0000SET",
+  "plan_filter.statement_cost_limit\u0000supabase_admin\u0000ALTER SYSTEM",
+  "plan_filter.statement_cost_limit\u0000supabase_admin\u0000SET",
 ]);
 
 function grantKey(grant: ParameterAclGrant): string {
@@ -67,7 +74,9 @@ async function fetchParameterAclGrants(
     const { rows } = await pool.query<ParameterAclGrant>(
       `SELECT DISTINCT pa.parname AS name,
               COALESCE(grantee.rolname, 'PUBLIC') AS grantee,
-              acl.privilege_type AS privilege
+              acl.privilege_type
+                || CASE WHEN acl.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END
+                AS privilege
          FROM pg_catalog.pg_parameter_acl pa
          CROSS JOIN LATERAL pg_catalog.aclexplode(pa.paracl) acl
          LEFT JOIN pg_catalog.pg_roles grantee ON grantee.oid = acl.grantee

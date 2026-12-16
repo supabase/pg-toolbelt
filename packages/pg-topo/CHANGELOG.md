@@ -1,5 +1,22 @@
 # @supabase/pg-topo
 
+## 1.0.0-alpha.10
+
+### Patch Changes
+
+- fb838c9: Move to the PostgreSQL 18 parser line (`plpgsql-parser` 18.x). This drops about 21 MB of unused Babel and protobufjs from installs. `@pgsql/traverse` is no longer a direct dependency. Statement text still carries the comments above each statement, and `-- pg-topo:` annotations after `;;` or a leading `;` now apply. `sourceOffset` points at the statement's first keyword instead of a comment above it. PL/pgSQL bodies are compiled with their own function header, so set-returning functions (`RETURN QUERY` / `RETURN NEXT`) now get body dependencies. `validateSqlSyntax` now accepts PostgreSQL 18 syntax. The 18.x AST walker also visits casts and rule actions, so a view or SQL body casting to a domain or a view's row type, and a rule writing to a table, now order after what they reference (CLI-3270, CLI-3271).
+- 2591f8a: Treat a `create … if not exists` statement repeated across files (for example `create schema if not exists app;` at the top of each file) as one object instead of reporting `DUPLICATE_PRODUCER`. Statements that use the object are ordered after every copy. A plain `create` next to an `if not exists` one, or two `if not exists` statements that differ, still report the duplicate.
+- 98b4abf: A function that calls itself no longer gets an `UNRESOLVED_DEPENDENCY` when it is the only definition matching the call.
+
+## 1.0.0-alpha.9
+
+### Patch Changes
+
+- 4125f82: Update `pg-topo:requires` annotations and `externalProviders` signatures for array parameters to use the array type, for example `function:public.f(bigint[])` or `function:public.f(variadic text[])`: the element type no longer matches. Array and `variadic` parameters now get their own signature, so overloads like `f(text, uuid)` and `f(text, uuid[])` are no longer reported as `DUPLICATE_PRODUCER`, and calls order after the overload they reach. A function's `out` parameters no longer count toward its signature.
+- 08d7a62: A column `%type` in a function's argument or return type now depends on its table or view instead of reporting an unresolved type.
+- f0e1dad: `GRANT` / `REVOKE … ON ALL … IN SCHEMA <name>` now depends on schema `<name>` and lists it in `privilege.schemas` with `privilege.allInSchema: true`. It no longer warns about a missing `public.<name>`.
+- 748417b: When `CYCLE_DETECTED` is reported, object `GRANT` and `REVOKE` statements in the `privileges` phase that nothing depends on now move after the cyclic statements, in source order, unless an object grant or revoke that cannot move comes after them on the same family of objects (tables and sequences, routines, or types and domains; any other kind counts as every family). Acyclic input keeps its order, diagnostics and graph. pg-topo drops a dependency inferred only from an executable PL/pgSQL body expression when it would close a cycle. A cyclic strongly connected component keeps the dependencies pg-topo already selected, and its cycle is reported, when a statement that runs code at load depends on it, directly or transitively: a populated `CREATE TABLE AS` or materialized view, a `SELECT`, `UPDATE` or `DO`, or a routine or type that a `CREATE INDEX`, a `CREATE TABLE` with a stored generated column or an EXCLUDE constraint, or an `ALTER TABLE` that adds a column, changes a column type or generation expression, or adds a CHECK or EXCLUDE constraint requires, outside its own component. `DO` body calls and index expressions count only through `-- pg-topo:requires` annotations.
+
 ## 1.0.0-alpha.8
 
 ### Patch Changes

@@ -1351,9 +1351,9 @@ export async function cmdSchemaLint(args: string[]): Promise<void> {
 
   // Pure static analysis — no shadow/target database. Surfaces pg-topo
   // diagnostics (cycles, unknown statements, duplicate producers, …) for
-  // proactive authoring; deliberately kept OUT of the apply path so apply stays
-  // Postgres-truth. Throws ReorderUnavailableError (with an install hint) when
-  // @supabase/pg-topo is absent.
+  // proactive authoring; apply only echoes duplicate producers as non-blocking
+  // warnings, so it stays Postgres-truth. Throws ReorderUnavailableError (with
+  // an install hint) when @supabase/pg-topo is absent.
   let analyzed;
   try {
     analyzed = await analyzeForShadow(files);

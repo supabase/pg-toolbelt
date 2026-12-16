@@ -23,7 +23,7 @@ import {
 } from "../../policy/policy.ts";
 import { extensionMemberClosure } from "../../policy/view.ts";
 import { lockClassFor } from "../locks.ts";
-import type { Action } from "../plan.ts";
+import type { Action, ActionChange } from "../plan.ts";
 import { qid } from "../render.ts";
 import { childNameRenames, nameChange, subtreeIds } from "../renames.ts";
 import { cascadesToChildren, ruleFlag } from "../rule-flags.ts";
@@ -88,7 +88,6 @@ export interface ActionEmitterOutput {
   destroyerOf: Map<string, number>;
   foldHints: Array<FoldHint | undefined>;
   acceptsFolds: boolean[];
-  renameActionIndices: Set<number>;
   /** action index → encoded ids in its `destroys` that are side-effect wipes
    *  (rule-declared `implicitlyDestroys`), for the graph: reproduce edge only,
    *  no teardown edges. Transient, never persisted. */
@@ -97,7 +96,16 @@ export interface ActionEmitterOutput {
    *  definition still firing on data changes (`firesUntilAltered`).
    *  Transient, never persisted. */
   firingAlters: Map<number, string>;
+  /** action index → encoded `ActionSpec.after` ids. Transient, never persisted. */
+  softAfter: Map<number, Set<string>>;
 }
+
+/** `ALTER DEFAULT PRIVILEGES … REVOKE ALL` for one default-privilege entry. */
+const wipeSpecsOf = (id: StableId) =>
+  defaultPrivilegeCreateActions({
+    id,
+    payload: { privileges: [], grantable: [] },
+  });
 
 /**
  * Emit the atomic action list from the change set + replacement expansion.
@@ -136,16 +144,20 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
   // side-effect wipes per action (see ActionEmitterOutput.implicitDestroys)
   const implicitDestroys = new Map<number, Set<string>>();
   const firingAlters = new Map<number, string>();
+  const softAfter = new Map<number, Set<string>>();
 
-  const pushAction = (
-    verb: Action["verb"],
+  // The only place an Action is built. An alter must say what it changes and
+  // a create or drop must not: the conditional type checks that per call site.
+  const pushAction = <V extends Action["verb"]>(
+    verb: V,
     spec: ActionSpec,
     opts: {
+      subject: StableId;
       produces?: StableId[];
       consumes?: StableId[];
       destroys?: StableId[];
       wipes?: StableId[];
-    },
+    } & (V extends "alter" ? { change: ActionChange } : { change?: undefined }),
   ): number => {
     const index = actions.length;
     const produces = [...(opts.produces ?? []), ...(spec.alsoProduces ?? [])];
@@ -158,22 +170,26 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       implicitDestroys.set(index, new Set(wipes.map(encodeId)));
       destroys.push(...wipes);
     }
-    const subjectKind = (produces[0] ?? destroys[0] ?? consumes[0])?.kind;
+    if (spec.after !== undefined && spec.after.length > 0) {
+      softAfter.set(index, new Set(spec.after.map(encodeId)));
+    }
     actions.push({
       sql: spec.sql,
       verb,
+      subject: opts.subject,
+      ...(opts.change !== undefined ? { change: opts.change } : {}),
       produces,
       consumes,
       destroys,
       releases: spec.releases ?? [],
       transactionality: spec.transactionality ?? "transactional",
-      lockClass:
-        spec.lockClass ??
-        (subjectKind === undefined ? "none" : lockClassFor(subjectKind, verb)),
+      lockClass: spec.lockClass ?? lockClassFor(opts.subject.kind, verb),
       newSegmentBefore: false,
       dataLoss: spec.dataLoss ?? "none",
       rewriteRisk: spec.rewriteRisk ?? false,
-    });
+      // `opts` already ties `change` to the verb; TypeScript cannot narrow
+      // the generic `V` to one union member here
+    } as Action);
     foldHints[index] = spec.compaction;
     acceptsFolds[index] = spec.acceptsColumnFolds ?? false;
     for (const id of produces) {
@@ -240,6 +256,10 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     rulesForId(fact.id).implicitlyDestroys?.(fact, projectedDesired, source) ??
     [];
 
+  // for drop rules: a fact the plan neither drops nor replaces
+  const staysInPlace = (id: StableId): boolean =>
+    projectedDesired.get(id) !== undefined && !replaceIds.has(encodeId(id));
+
   const emitCreate = (fact: Fact, base: FactBase): void => {
     let specs = rulesForId(fact.id).create(fact, base, paramsFor(fact), source);
     // Overlay dest may hold a SUPERSET of this ADP. GRANT is additive — wipe first.
@@ -247,17 +267,12 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       ((fact.payload["privileges"] as string[] | undefined) ?? []).length > 0 &&
       isOverlayDefaultPrivilege(overlayAdpWipes, fact.id)
     ) {
-      specs = [
-        ...defaultPrivilegeCreateActions({
-          id: fact.id,
-          payload: { privileges: [], grantable: [] },
-        }),
-        ...specs,
-      ];
+      specs = [...wipeSpecsOf(fact.id), ...specs];
     }
     const wiped = implicitlyDestroyed(fact);
     specs.forEach((spec, i) => {
       pushAction("create", spec, {
+        subject: fact.id,
         produces: i === 0 ? [fact.id] : [],
         consumes: [
           ...(i === 0 ? [] : [fact.id]),
@@ -269,12 +284,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
   };
 
   // renames: one action renames the whole subtree — produces every new id,
-  // destroys every old id; dependents order against those sets. Tracked so
-  // buildActionGraph can treat them as identity-only: a rename does NOT
-  // establish or tear down the owner edge (PostgreSQL preserves the owner across
-  // RENAME), so owner edges on the renamed subtree must not drive graph ordering
-  // through the rename (review P1 #2: rename/rename cycle).
-  const renameActionIndices = new Set<number>();
+  // destroys every old id; dependents order against those sets.
   const renameRuleOf = (id: StableId) => {
     const rename = rulesForId(id).rename;
     if (rename === undefined) {
@@ -296,13 +306,13 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     desiredSubtree,
   }: AcceptedRename) => {
     renamed.add(renamedOn(from, to, from.parent));
-    renameActionIndices.add(
-      pushAction("alter", renameRuleOf(from.id)(from, to.id), {
-        produces: desiredSubtree,
-        destroys: sourceSubtree,
-        consumes: to.parent !== undefined ? [to.parent] : [],
-      }),
-    );
+    pushAction("alter", renameRuleOf(from.id)(from, to.id), {
+      subject: to.id,
+      change: { kind: "rename", from: from.id },
+      produces: desiredSubtree,
+      destroys: sourceSubtree,
+      consumes: to.parent !== undefined ? [to.parent] : [],
+    });
   };
   const throughParent = new Set(
     acceptedRenames.filter(
@@ -324,12 +334,14 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       rawSource,
     )) {
       renamed.add(renamedOn(child.from, child.to, from.id));
-      renameActionIndices.add(
-        pushAction(
-          "alter",
-          renameRuleOf(child.from.id)(child.from, child.to.id),
-          { produces: subtreeIds(desired, child.to.id) },
-        ),
+      pushAction(
+        "alter",
+        renameRuleOf(child.from.id)(child.from, child.to.id),
+        {
+          subject: child.to.id,
+          change: { kind: "rename", from: child.from.id },
+          produces: subtreeIds(desired, child.to.id),
+        },
       );
     }
   }
@@ -429,12 +441,17 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       // drop AFTER the parent's re-create. Its ordering before the parent drop
       // comes from the child-teardown rule (source parent → parentDestroyer).
       const isRoot = encodeId(rootFact.id) === key;
-      pushAction("drop", rulesForId(rootFact.id).drop(rootFact, source), {
-        consumes:
-          isRoot && rootFact.parent !== undefined ? [rootFact.parent] : [],
-        destroys,
-        wipes: implicitlyDestroyed(rootFact),
-      });
+      pushAction(
+        "drop",
+        rulesForId(rootFact.id).drop(rootFact, source, staysInPlace),
+        {
+          subject: rootFact.id,
+          consumes:
+            isRoot && rootFact.parent !== undefined ? [rootFact.parent] : [],
+          destroys,
+          wipes: implicitlyDestroyed(rootFact),
+        },
+      );
     };
     // Attached child indexes fold into the parent-index replace via
     // dropRootRedirect. Skip this DROP (PG cascades it); still CREATE.
@@ -505,15 +522,18 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       grantee: tuple.grantee,
     };
     if (projectedDesired.has(id) || source.has(id)) continue;
-    if (producerOf.has(encodeId(id))) continue;
-    const fact: Fact = {
-      id,
-      payload: { privileges: [], grantable: [] },
-      ...(tuple.schema != null
-        ? { parent: { kind: "schema" as const, name: tuple.schema } }
-        : {}),
-    };
-    emitCreate(fact, projectedDesired);
+    // Neither state has this default privilege: the load destination grants
+    // it on its own. Revoking it creates nothing, so it is a cleanup alter,
+    // not a create.
+    const parent: StableId[] =
+      tuple.schema != null ? [{ kind: "schema", name: tuple.schema }] : [];
+    for (const spec of wipeSpecsOf(id)) {
+      pushAction("alter", spec, {
+        subject: id,
+        change: { kind: "defaultPrivileges" },
+        consumes: parent,
+      });
+    }
   }
 
   // creates — parents first, so a parent's delta-set inlining (e.g. a
@@ -595,6 +615,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       ? (ownerEdge.to as { kind: "role"; name: string }).name
       : undefined;
   };
+  let defaultPrivilegeFacts: Fact[] | undefined;
   // `target` receives the default grants; `after` is the created fact whose
   // CREATE materializes it (the object itself, or the column for the backing
   // sequence of an identity column).
@@ -622,6 +643,8 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
               : [{ kind: "role", name: grantee } as StableId],
         },
         {
+          subject: aclId,
+          change: { kind: "defaultPrivileges" },
           consumes: [after],
           // the wipe also revokes this grantee's desired column grants
           wipes: columnAclIdsFor(aclId, projectedDesired),
@@ -629,8 +652,11 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       );
     };
     if (typeof creatingRole === "string") {
-      for (const dp of projectedDesired.facts()) {
-        if (dp.id.kind !== "defaultPrivilege") continue;
+      // collect default-privilege facts once: facts() builds a new array
+      defaultPrivilegeFacts ??= projectedDesired
+        .facts()
+        .filter((f) => f.id.kind === "defaultPrivilege");
+      for (const dp of defaultPrivilegeFacts) {
         const dpid = dp.id as {
           role: string;
           schema: string | null;
@@ -737,7 +763,7 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     if (replaceIds.has(key)) continue; // replace handles its own drop
     // pass the resolved SOURCE view so a drop rule can read the fact's context
     // (e.g. DROP EXTENSION derives data-loss from its members' edges).
-    const spec = rulesForId(fact.id).drop(fact, source);
+    const spec = rulesForId(fact.id).drop(fact, source, staysInPlace);
     const seen = new Set<string>([key]);
     const destroyList: StableId[] = [fact.id];
     // `destroysByRoot` is removed-only. A replaced attached child is not in
@@ -753,8 +779,8 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       destroyList.push(id);
     }
     pushAction("drop", spec, {
+      subject: fact.id,
       consumes: fact.parent !== undefined ? [fact.parent] : [],
-      // the root fact leads: it is the action's subject (tie-break, locks)
       destroys: destroyList,
       wipes: implicitlyDestroyed(fact),
     });
@@ -790,7 +816,11 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
         sourceFact !== undefined &&
         attrRule.firesUntilAltered?.(sourceFact) === true;
       for (const spec of Array.isArray(specs) ? specs : [specs]) {
-        const index = pushAction("alter", spec, { consumes: [fact.id] });
+        const index = pushAction("alter", spec, {
+          subject: fact.id,
+          change: { kind: "attribute", name: s.attr },
+          consumes: [fact.id],
+        });
         if (swapsFiringDefinition) firingAlters.set(index, key);
         swapsFiringDefinition = false;
       }
@@ -884,7 +914,11 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
           consumes: [newRoleId],
           ...(oldRoleId !== undefined ? { releases: [oldRoleId] } : {}),
         },
-        { consumes: [objId] },
+        {
+          subject: objId,
+          change: { kind: "owner", to: roleName },
+          consumes: [objId],
+        },
       );
       ownerEmitted.add(objKey);
     }
@@ -921,7 +955,11 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
           sql: `${ownerAlterPrefix(fact)} OWNER TO ${qid(roleName)}`,
           consumes: [ownerEdge.to],
         },
-        { consumes: [fact.id] },
+        {
+          subject: fact.id,
+          change: { kind: "owner", to: roleName },
+          consumes: [fact.id],
+        },
       );
     }
   }
@@ -932,8 +970,8 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     destroyerOf,
     foldHints,
     acceptsFolds,
-    renameActionIndices,
     implicitDestroys,
     firingAlters,
+    softAfter,
   };
 }

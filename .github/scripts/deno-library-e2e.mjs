@@ -48,7 +48,17 @@ function packPackage(packageDir, packDestination) {
     throw new Error(`npm pack failed in ${packageDir}`);
   }
 
-  const [{ filename }] = JSON.parse(result.stdout.toString("utf8"));
+  // npm 11 returns an array and npm 12 keys entries by package name.
+  const [{ name, filename, files }] = Object.values(
+    JSON.parse(result.stdout.toString("utf8")),
+  );
+  if (name === "@supabase/pg-delta") {
+    const unitTest = files.find(
+      ({ path }) => path.startsWith("src/") && path.endsWith(".test.ts"),
+    );
+    if (unitTest)
+      throw new Error(`Packed ${name} contains unit test: ${unitTest.path}`);
+  }
   return join(packDestination, filename);
 }
 

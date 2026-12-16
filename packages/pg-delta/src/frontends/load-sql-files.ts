@@ -6,7 +6,8 @@
  *   cannot commit atomically, `statementFallback` (default on) keeps the
  *   prefix Postgres accepted and retries only the remaining statements.
  *   Pass `{ statementFallback: false }` for whole-file rollback + retry.
- * - body validation: routines re-validated with checks ON after loading
+ * - body validation: sql/plpgsql routines re-validated after loading by calling
+ *   their language validator with checks ON (no DDL replay)
  * - shared-object isolation: pg_roles + pg_auth_members snapshot before/after;
  *   leakage fails in "databaseScratch" mode (skipped in "isolatedCluster" mode)
  * - DML detection: any user table containing rows is reported, by observation
@@ -854,6 +855,217 @@ async function listPopulatedManagedTables(
   return populated;
 }
 
+/** One sql/plpgsql routine the post-load body validation looks at. */
+interface RoutineBodyRow {
+  oid: string;
+  nspname: string;
+  proname: string;
+  prokind: string;
+  identity_args: string[];
+  /** `pg_get_functiondef` text; only read for routines of seeded schemas. */
+  def: string | null;
+  proconfig: string[] | null;
+  /** Quoted, schema-qualified name of the language's validator function. */
+  validator: string;
+  /** The loading role may call the validator on this routine. */
+  validatable: boolean;
+  /** SECURITY DEFINER routine owned by a role the loader is not a member of:
+   *  the validator parses as the loader, so a lookup failure may only reflect
+   *  the loader's missing privileges (Postgres silently drops schemas it
+   *  cannot USE from a `SET search_path`). */
+  foreign_definer: boolean;
+}
+
+/** The outcome of validating one routine that did NOT simply pass. */
+interface RoutineBodyFinding {
+  row: RoutineBodyRow;
+  /** `invalid`: Postgres rejected the body. `not_validated`: the check could not run. */
+  kind: "invalid" | "not_validated";
+  message: string;
+  sqlstate?: string;
+  detail?: string;
+}
+
+const BODY_VALIDATION_CHUNK = 200;
+
+/** Rethrow anything that is not an ordinary server-side ERROR: a lost
+ *  connection (no SQLSTATE), a FATAL/PANIC (idle-in-transaction or transaction
+ *  timeouts), class 08 (connection exception) or class 57 (operator
+ *  intervention: shutdown, `query_canceled` from a `statement_timeout`) is a
+ *  load failure, never a routine diagnostic. */
+function rethrowIfConnectionFailure(error: unknown): void {
+  const e = error as { code?: unknown; severity?: unknown } | null;
+  const code = typeof e?.code === "string" ? e.code : undefined;
+  if (
+    code === undefined ||
+    typeof e?.severity !== "string" ||
+    e.severity === "FATAL" ||
+    e.severity === "PANIC" ||
+    code.startsWith("08") ||
+    code.startsWith("57")
+  ) {
+    throw error;
+  }
+}
+
+function errorFields(error: unknown): {
+  message: string;
+  sqlstate?: string;
+  detail?: string;
+} {
+  const e = error as { message?: unknown; code?: unknown; detail?: unknown };
+  return {
+    message: typeof e.message === "string" ? e.message : String(error),
+    ...(typeof e.code === "string" ? { sqlstate: e.code } : {}),
+    ...(typeof e.detail === "string" ? { detail: e.detail } : {}),
+  };
+}
+
+/**
+ * Run `run` with a routine's own `SET` clauses applied (Postgres applies them
+ * while it validates, `ProcedureCreate`). With no config it just runs; with one
+ * it wraps `run` in a transaction that is always rolled back, so nothing of the
+ * config outlives the call. A failing `set_config` is reported as
+ * `configError` instead of running `run`.
+ */
+async function runUnderConfig<T>(
+  client: Pick<PoolClient, "query">,
+  config: readonly string[],
+  run: () => Promise<T>,
+): Promise<{ value: T } | { configError: ReturnType<typeof errorFields> }> {
+  if (config.length === 0) return { value: await run() };
+  await client.query(`BEGIN`);
+  let failed = false;
+  try {
+    try {
+      await client.query(
+        `SELECT set_config(split_part(c, '=', 1), substr(c, strpos(c, '=') + 1), true)
+         FROM unnest($1::text[]) AS c`,
+        [config],
+      );
+    } catch (error) {
+      rethrowIfConnectionFailure(error);
+      return { configError: errorFields(error) };
+    }
+    return { value: await run() };
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    // The original error wins over a failed rollback.
+    await client.query(`ROLLBACK`).catch((error: unknown) => {
+      if (!failed) throw error;
+    });
+  }
+}
+
+/**
+ * Validate stored sql/plpgsql routines by calling the language's own validator
+ * (`pg_language.lanvalidator`) on each routine's OID, with the session's
+ * `check_function_bodies = on`. Unlike replaying `CREATE OR REPLACE`, this needs
+ * no ownership of the routine or CREATE on its schema, changes nothing, and
+ * fires no event trigger. It does need EXECUTE on the routine and USAGE on its
+ * language, which `validatable` records; routines without them are reported as
+ * not validated. Routines are grouped by validator and `proconfig` and each
+ * group is validated in chunks (one statement, one config transaction each); a
+ * failing chunk is retried routine by routine. A routine's own `SET` clauses
+ * (such as `SET search_path`) apply while it validates, see `runUnderConfig`.
+ */
+async function validateRoutineBodies(
+  client: Pick<PoolClient, "query">,
+  rows: readonly RoutineBodyRow[],
+): Promise<RoutineBodyFinding[]> {
+  const findings = new Map<RoutineBodyRow, RoutineBodyFinding>();
+  const qualified = (row: RoutineBodyRow): string =>
+    `${row.nspname}.${row.proname}`;
+  const groups = new Map<
+    string,
+    { validator: string; config: string[]; rows: RoutineBodyRow[] }
+  >();
+  for (const row of rows) {
+    if (!row.validatable) {
+      findings.set(row, {
+        row,
+        kind: "not_validated",
+        sqlstate: "42501",
+        message: `${qualified(row)}: not validated, the loading role lacks EXECUTE on the routine or USAGE on its language`,
+      });
+      continue;
+    }
+    const config = row.proconfig ?? [];
+    const key = `${row.validator}\u0000${JSON.stringify(config)}`;
+    const group = groups.get(key);
+    if (group === undefined) {
+      groups.set(key, { validator: row.validator, config, rows: [row] });
+    } else {
+      group.rows.push(row);
+    }
+  }
+  const configNotValidated = (
+    affected: readonly RoutineBodyRow[],
+    fields: ReturnType<typeof errorFields>,
+  ): void => {
+    for (const row of affected) {
+      findings.set(row, {
+        row,
+        kind: "not_validated",
+        ...fields,
+        message: `${qualified(row)}: not validated, could not apply its SET clause (${fields.message})`,
+      });
+    }
+  };
+  for (const { validator, config, rows: group } of groups.values()) {
+    const failedRows: RoutineBodyRow[] = [];
+    for (let i = 0; i < group.length; i += BODY_VALIDATION_CHUNK) {
+      const chunk = group.slice(i, i + BODY_VALIDATION_CHUNK);
+      const outcome = await runUnderConfig(client, config, async () => {
+        try {
+          await client.query(
+            `SELECT count(${validator}(o)) FROM unnest($1::oid[]) AS o`,
+            [chunk.map((row) => row.oid)],
+          );
+          return true;
+        } catch (error) {
+          rethrowIfConnectionFailure(error);
+          return false;
+        }
+      });
+      if ("configError" in outcome) {
+        configNotValidated(chunk, outcome.configError);
+      } else if (!outcome.value) {
+        failedRows.push(...chunk);
+      }
+    }
+    for (const row of failedRows) {
+      const outcome = await runUnderConfig(client, config, async () => {
+        try {
+          await client.query(`SELECT ${validator}($1::oid)`, [row.oid]);
+        } catch (error) {
+          rethrowIfConnectionFailure(error);
+          const fields = errorFields(error);
+          // Parse analysis checks the loading role's USAGE on the schemas a
+          // body references (e.g. a SECURITY DEFINER routine whose owner alone
+          // can use them): the check could not run, the body is not known bad.
+          // A foreign-owned SECURITY DEFINER routine may fail for the same
+          // reason with any sqlstate (a schema dropped from its search_path
+          // gives 42P01), so every failure of one is not validated.
+          const notValidated =
+            fields.sqlstate === "42501" || row.foreign_definer;
+          findings.set(row, {
+            row,
+            kind: notValidated ? "not_validated" : "invalid",
+            ...fields,
+            message: `${qualified(row)}: ${notValidated ? "not validated, " : ""}${fields.message}`,
+          });
+        }
+      });
+      if ("configError" in outcome)
+        configNotValidated([row], outcome.configError);
+    }
+  }
+  return rows.flatMap((row) => findings.get(row) ?? []);
+}
+
 export interface LoadSqlFilesOptions {
   maxRounds?: number;
   mode?: "databaseScratch" | "isolatedCluster";
@@ -879,17 +1091,27 @@ export interface LoadSqlFilesOptions {
    *  callers), leniency falls back to the coarser `seededSchemas` name check
    *  for backward compatibility; the CLI always passes this once it seeds. */
   seededRoutines?: ReadonlyMap<string, string>;
-  /** Escalate a USER routine's post-load body-validation failure back to a
-   *  fatal error (default `false`). By default a user routine whose body fails
-   *  the `check_function_bodies = on` re-lint is reported as a loud WARNING and
-   *  the load proceeds: Postgres already accepted it under check-off (which
-   *  pg-delta's own apply executor emits in every plan preamble), so refusing
-   *  to read it back would be pg-delta imposing stricter validation than
-   *  Postgres and would block round-tripping any schema that relies on
-   *  check-off. Set to `true` (CLI `--strict-function-bodies`) to restore the
-   *  fatal gate for CI. Only class-3 (user-schema) failures honour this flag —
-   *  a routine in a seeded schema that is NOT an unchanged seed always throws
-   *  (Codex #329), and an unchanged seeded routine always warns. */
+  /** Escalate a USER routine's post-load body-validation findings back to a
+   *  fatal error (default `false`). After loading, every sql/plpgsql routine is
+   *  checked by calling its language validator on the stored routine with
+   *  `check_function_bodies = on` (nothing is replayed or changed in the
+   *  shadow, and the loading role needs no ownership of or CREATE privilege for
+   *  the routine). By default a user routine whose body is invalid is reported
+   *  as a loud `invalid_routine_body` WARNING and the load proceeds: Postgres
+   *  already accepted it under check-off (which pg-delta's own apply executor
+   *  emits in every plan preamble), so refusing to read it back would be
+   *  pg-delta imposing stricter validation than Postgres and would block
+   *  round-tripping any schema that relies on check-off. A routine the check
+   *  could not run for (the loading role lacks EXECUTE on it or USAGE on its
+   *  language, or its own `SET` clause cannot be applied) is a
+   *  `routine_body_not_validated` warning. Set to `true` (CLI
+   *  `--strict-function-bodies`) to make both fatal for CI, so a check that
+   *  could not run never passes silently. Only user-schema routines honour this
+   *  flag: an invalid routine in a seeded schema that is NOT an unchanged seed
+   *  always throws (Codex #329), and an unchanged seeded routine always warns.
+   *  Routines of an assumed schema that was not seeded are not validated; this
+   *  relies on the caller's policy scope-excluding that schema (the Supabase
+   *  policy does), which makes its facts reference-only and never diffed. */
   strictFunctionBodies?: boolean;
   /** Tolerate rows that already existed in the shadow BEFORE this load
    *  (default: `true` in `"isolatedCluster"` mode, `false` otherwise). A
@@ -920,7 +1142,11 @@ export interface LoadSqlFilesOptions {
    *  (`Policy.assumedSchemas`). Never probed by the DML observation, in either
    *  the pre-load snapshot or the post-load check: their rows are platform
    *  state, and the connecting role may not be allowed to read them
-   *  (supabase/cli#6453). */
+   *  (supabase/cli#6453). Their routines are not body-validated either unless
+   *  the schema is also in `seededSchemas`; that skip assumes the policy
+   *  scope-excludes these schemas (as the Supabase policy does via
+   *  `SUPABASE_SYSTEM_SCHEMAS`), since `assumedSchemas` alone does not make
+   *  their facts reference-only. */
   assumedSchemas?: string[];
   /** After a file-atomic apply fails with a Postgres error, replay statements
    *  one at a time and retry only the remainder (default `true`). `false`
@@ -1163,7 +1389,6 @@ export async function loadSqlFiles(
   let failuresBeforeReorder: LoadFailure[] = [];
   let client: PoolClient = await connectWithErrorListener(shadow);
   let clientOpen = true;
-  let restoreTransactionTimeout = false;
   const releaseClient = async (discard = false): Promise<void> => {
     if (!clientOpen) return;
     clientOpen = false;
@@ -1172,9 +1397,6 @@ export async function loadSqlFiles(
     await client
       .query(`RESET check_function_bodies; RESET synchronous_commit`)
       .catch(() => {});
-    if (restoreTransactionTimeout) {
-      await client.query(`RESET transaction_timeout`).catch(() => {});
-    }
     if (discard) {
       client.release(new Error("discard poisoned shadow-load session"));
     } else {
@@ -1587,16 +1809,26 @@ export async function loadSqlFiles(
       }
     }
 
-    // body validation: re-run routine definitions with checks ON.
+    // body validation: call each routine's language validator with checks ON.
     // `check_function_bodies` only validates sql/plpgsql bodies — per the
     // Postgres docs, it "has no effect on ... functions written in languages
-    // other than SQL and PL/pgSQL, whose bodies are not checked". Re-running a
-    // non-sql/plpgsql routine (internal/c, or any other procedural language)
-    // therefore adds no coverage, and can actively break the load: e.g.
-    // `CREATE TYPE ... AS RANGE (...)` auto-creates `LANGUAGE internal`
-    // constructor/support functions, and re-running those as
-    // `CREATE OR REPLACE FUNCTION ... LANGUAGE internal` fails with
-    // "permission denied for language internal" for a non-superuser role.
+    // other than SQL and PL/pgSQL, whose bodies are not checked". Other
+    // languages (internal/c, any other procedural language) add no coverage and
+    // are skipped: e.g. `CREATE TYPE ... AS RANGE (...)` auto-creates
+    // `LANGUAGE internal` constructor/support functions the loading role may
+    // not even be allowed to touch.
+    // The validator is invoked on the STORED routine (see
+    // `validateRoutineBodies`), not by replaying its DDL: a replay needs CREATE
+    // on the schema and ownership of the routine, so a non-superuser loader
+    // would see "permission denied" for perfectly valid routines, and it would
+    // mutate the shadow and re-fire DDL event triggers.
+    // Schemas that are assumed (`assumedSchemas`) but NOT seeded hold platform
+    // routines the load neither created nor can change into anything that
+    // ships. They are not validated at all, relying on the caller's policy
+    // scope-excluding those schemas (the Supabase policy does, via
+    // `SUPABASE_SYSTEM_SCHEMAS`) so their facts are reference-only and never
+    // diffed; `assumedSchemas` alone does not guarantee that. Seeded schemas
+    // keep the three-way classification below.
     // `identity_args` reuses the EXACT `format_type(unnest(proargtypes))`
     // expression extraction uses (src/extract/routines.ts) so the encoded
     // `StableId` reconstructed per row matches the seed's `seededRoutines` keys
@@ -1606,8 +1838,10 @@ export async function loadSqlFiles(
     // schema-qualified) — so this query must run under the SAME path or a
     // user-type arg (`hstore` vs `public.hstore`) breaks the byte-for-byte key
     // match. Scope the canonical path to this query alone via a transaction:
-    // body re-validation below must keep the session's own path so bodies
-    // resolve as they would at apply time.
+    // body validation below must keep the session's own path so bodies
+    // resolve as they would at apply time. The same reasoning applies to
+    // `pg_get_functiondef`, which is only needed to compare a routine of a
+    // seeded schema against its seeded def.
     // No pgMajor is threaded through to this frontend from extraction, so this
     // is a dedicated round trip (unlike extract.ts, which already probes
     // version metadata for ExtractResult.pgVersion and reuses it here for
@@ -1636,132 +1870,150 @@ export async function loadSqlFiles(
         ? "SELECT set_config('jit', 'off', true) WHERE has_parameter_privilege(current_user, 'jit', 'SET')"
         : "SET LOCAL jit = off",
     );
-    const defs = await client.query(`
-      SELECT n.nspname AS nspname, p.proname AS proname, p.prokind AS prokind,
+    const unseededAssumedSchemas = assumedSchemas.filter(
+      (schema) => !seededSchemas.includes(schema),
+    );
+    const defs = await client.query(
+      `
+      SELECT p.oid::text AS oid, n.nspname AS nspname, p.proname AS proname,
+             p.prokind AS prokind,
              ARRAY(SELECT format_type(t.t, NULL)
                    FROM unnest(p.proargtypes) WITH ORDINALITY AS t(t, ord)
                    ORDER BY t.ord)::text[] AS identity_args,
-             pg_get_functiondef(p.oid) AS def,
-             pg_has_role(current_user, p.proowner, 'USAGE') AS replaceable
+             CASE WHEN n.nspname = ANY($2::text[])
+                  THEN pg_get_functiondef(p.oid) END AS def,
+             p.proconfig AS proconfig,
+             quote_ident(vn.nspname) || '.' || quote_ident(v.proname) AS validator,
+             has_function_privilege(current_user, p.oid, 'EXECUTE')
+               AND has_language_privilege(current_user, p.prolang, 'USAGE') AS validatable,
+             (p.prosecdef AND NOT pg_has_role(current_user, p.proowner, 'USAGE')) AS foreign_definer
       FROM pg_proc p
       JOIN pg_namespace n ON n.oid = p.pronamespace
       JOIN pg_language l ON l.oid = p.prolang
+      JOIN pg_proc v ON v.oid = l.lanvalidator
+      JOIN pg_namespace vn ON vn.oid = v.pronamespace
       WHERE p.prokind IN ('f', 'p')
         AND l.lanname IN ('sql', 'plpgsql')
         AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+        AND n.nspname <> ALL($1::text[])
         AND NOT EXISTS (
           SELECT 1 FROM pg_depend d
-          WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')`);
+          WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+      ORDER BY n.nspname, p.proname, p.oid`,
+      [unseededAssumedSchemas, seededSchemas],
+    );
     await client.query(`COMMIT`);
     await client.query(`SET check_function_bodies = on`);
-    if (pgMajor >= 17) {
-      // each chunk below is one transaction: lift a session transaction_timeout off it
-      await client.query(`SET transaction_timeout = 0`);
-      restoreTransactionTimeout = true;
-    }
     const bodyErrors: Diagnostic[] = [];
     const bodyWarnings: Diagnostic[] = [];
-    const rows = defs.rows as {
-      nspname: string;
-      proname: string;
-      prokind: string;
-      identity_args: string[];
-      def: string;
-      replaceable: boolean;
-    }[];
-    // One multi-statement query per chunk (one implicit transaction, so the
-    // chunk caps its locks); a failed chunk rolls back and its routines re-run
-    // one by one below for per-routine diagnostics.
-    const REVALIDATION_CHUNK = 200;
-    const unvalidated: typeof rows = [];
-    for (let i = 0; i < rows.length; i += REVALIDATION_CHUNK) {
-      const chunk = rows.slice(i, i + REVALIDATION_CHUNK);
-      // routines of a role we are not a member of cannot be replaced: run them alone
-      const batch = chunk.filter((row) => row.replaceable);
-      try {
-        await client.query(batch.map((row) => row.def).join(";\n"));
-        unvalidated.push(...chunk.filter((row) => !row.replaceable));
-      } catch {
-        unvalidated.push(...chunk);
-      }
+    let findings: RoutineBodyFinding[];
+    try {
+      findings = await validateRoutineBodies(
+        client,
+        defs.rows as RoutineBodyRow[],
+      );
+    } catch (error) {
+      // An error escaping validation (lost connection, FATAL, timeout) may
+      // leave a transaction open: never return that session to the pool.
+      await releaseClient(true);
+      throw error;
     }
-    for (const row of unvalidated) {
-      try {
-        await client.query(row.def);
-      } catch (error) {
-        const message = `${row.nspname}.${row.proname}: ${error instanceof Error ? error.message : String(error)}`;
-        // Three-way classification of a post-load body-validation failure:
-        //
-        // 1. SEEDED, UNCHANGED (identity + def byte-match a seed; or, when
-        //    `seededRoutines` is omitted by a direct library caller, any routine
-        //    whose schema NAME is seeded — the coarse legacy fallback): WARNING
-        //    with the distinct `invalid_seeded_routine_body` code. Seeded platform
-        //    routines are reference-only on both sides of the diff (they cancel,
-        //    so a wonky seeded body cannot corrupt the plan) and are not the
-        //    user's code to fail their apply on. Surfaced (not swallowed) because
-        //    such a failure has previously exposed a real engine bug in
-        //    platform-code reconstruction. NEVER escalated by strict mode.
-        //
-        // 2. SEEDED SCHEMA, NOT AN UNCHANGED SEED (a new overload, or a
-        //    CREATE OR REPLACE that changed the body): FATAL. Assumed-schema
-        //    facts are reference-only in the diff, so a declared change here would
-        //    be a silent no-op — failing loud is a coverage guarantee (Codex
-        //    #329). Ignores strict mode (always throws).
-        //
-        // 3. USER ROUTINE (schema NOT seeded): WARNING by default. Postgres
-        //    accepted it under check-off (which pg-delta's own apply executor
-        //    emits), so apply will faithfully materialise exactly what was
-        //    declared — refusing to read it back would be pg-delta imposing
-        //    stricter validation than Postgres. Escalated to FATAL only under
-        //    `strictFunctionBodies` (CLI `--strict-function-bodies`).
-        const inSeededSchema = seededSchemas.includes(row.nspname);
-        const isUnchangedSeed =
-          seededRoutines === undefined
-            ? inSeededSchema
-            : ((): boolean => {
-                const id: StableId = {
-                  kind: row.prokind === "p" ? "procedure" : "function",
-                  schema: row.nspname,
-                  name: row.proname,
-                  args: (row.identity_args as string[]).map(String),
-                };
-                const seededDef = seededRoutines.get(encodeId(id));
-                return seededDef !== undefined && seededDef === row.def;
-              })();
-        if (isUnchangedSeed) {
-          // class 1
-          bodyWarnings.push({
-            code: "invalid_seeded_routine_body",
-            severity: "warning",
-            message,
-          });
-        } else if (inSeededSchema) {
-          // class 2 — always fatal (Codex #329)
-          bodyErrors.push({
-            code: "invalid_routine_body",
-            severity: "error",
-            message,
-          });
-        } else if (strictFunctionBodies) {
-          // class 3 under strict opt-in — fatal
-          bodyErrors.push({
-            code: "invalid_routine_body",
-            severity: "error",
-            message,
-          });
-        } else {
-          // class 3 default — loud warning, load proceeds
-          bodyWarnings.push({
-            code: "invalid_routine_body",
-            severity: "warning",
-            message,
-          });
-        }
+    for (const finding of findings) {
+      const { row } = finding;
+      const subject: StableId = {
+        kind: row.prokind === "p" ? "procedure" : "function",
+        schema: row.nspname,
+        name: row.proname,
+        args: row.identity_args.map(String),
+      };
+      const context =
+        finding.sqlstate === undefined
+          ? undefined
+          : {
+              sqlstate: finding.sqlstate,
+              ...(finding.detail === undefined
+                ? {}
+                : { detail: finding.detail }),
+            };
+      const diagnostic = (
+        code: string,
+        severity: Diagnostic["severity"],
+      ): Diagnostic => ({
+        code,
+        severity,
+        subject,
+        message: finding.message,
+        ...(context === undefined ? {} : { context }),
+      });
+      // Three-way classification of a post-load body-validation failure:
+      //
+      // 1. SEEDED, UNCHANGED (identity + def byte-match a seed; or, when
+      //    `seededRoutines` is omitted by a direct library caller, any routine
+      //    whose schema NAME is seeded — the coarse legacy fallback): WARNING
+      //    with the distinct `invalid_seeded_routine_body` code. Seeded platform
+      //    routines are reference-only on both sides of the diff (they cancel,
+      //    so a wonky seeded body cannot corrupt the plan) and are not the
+      //    user's code to fail their apply on. Surfaced (not swallowed) because
+      //    such a failure has previously exposed a real engine bug in
+      //    platform-code reconstruction. NEVER escalated by strict mode.
+      //
+      // 2. SEEDED SCHEMA, NOT AN UNCHANGED SEED (a new overload, or a
+      //    CREATE OR REPLACE that changed the body): FATAL. Assumed-schema
+      //    facts are reference-only in the diff, so a declared change here would
+      //    be a silent no-op — failing loud is a coverage guarantee (Codex
+      //    #329). Ignores strict mode (always throws).
+      //
+      // 3. USER ROUTINE (schema NOT seeded): WARNING by default. Postgres
+      //    accepted it under check-off (which pg-delta's own apply executor
+      //    emits), so apply will faithfully materialise exactly what was
+      //    declared — refusing to read it back would be pg-delta imposing
+      //    stricter validation than Postgres. Escalated to FATAL only under
+      //    `strictFunctionBodies` (CLI `--strict-function-bodies`).
+      //
+      // A routine whose body could NOT be validated (the loading role cannot
+      // execute it, or its SET clause cannot be applied) is not known to be
+      // invalid: an unchanged seed is skipped silently; a new or changed
+      // routine in a seeded schema is FATAL like class 2 (an unvalidated gate
+      // there would be a silent no-op too, strict mode or not); a user routine
+      // is a `routine_body_not_validated` warning, escalated by strict mode so
+      // a gate that could not run never passes silently.
+      const inSeededSchema = seededSchemas.includes(row.nspname);
+      const isUnchangedSeed =
+        seededRoutines === undefined
+          ? inSeededSchema
+          : seededRoutines.get(encodeId(subject)) === row.def &&
+            row.def !== null;
+      if (finding.kind === "not_validated") {
+        if (isUnchangedSeed) continue;
+        const fatal = inSeededSchema || strictFunctionBodies;
+        (fatal ? bodyErrors : bodyWarnings).push(
+          diagnostic("routine_body_not_validated", fatal ? "error" : "warning"),
+        );
+      } else if (isUnchangedSeed) {
+        // class 1
+        bodyWarnings.push(diagnostic("invalid_seeded_routine_body", "warning"));
+      } else if (inSeededSchema || strictFunctionBodies) {
+        // class 2 — always fatal (Codex #329); class 3 under strict opt-in
+        bodyErrors.push(diagnostic("invalid_routine_body", "error"));
+      } else {
+        // class 3 default — loud warning, load proceeds
+        bodyWarnings.push(diagnostic("invalid_routine_body", "warning"));
       }
     }
     if (bodyErrors.length > 0) {
+      const invalid = bodyErrors.filter(
+        (d) => d.code === "invalid_routine_body",
+      );
+      const skipped = bodyErrors.length - invalid.length;
       throw new ShadowLoadError(
-        `${bodyErrors.length} routine bod${bodyErrors.length === 1 ? "y" : "ies"} failed validation`,
+        [
+          invalid.length > 0 &&
+            `${invalid.length} routine bod${invalid.length === 1 ? "y" : "ies"} failed validation`,
+          skipped > 0 &&
+            `${skipped} routine bod${skipped === 1 ? "y" : "ies"} could not be validated`,
+        ]
+          .filter(Boolean)
+          .join(", "),
         bodyErrors,
       );
     }

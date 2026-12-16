@@ -138,18 +138,36 @@ Each item includes:
 - `statementClass`
 - `phase`
 - extracted `provides` / `requires`
-- optional `privilege` (GRANT / REVOKE / ALTER DEFAULT PRIVILEGES AST facts; not graph edges). `isGrant` is true only when the parser sets `is_grant` — REVOKE omits the field. `ALTER_DEFAULT_PRIVILEGES` stays that class for both directions so toposort weights do not change. Prefer this payload over regex on `sql`.
+- optional `privilege` (GRANT / REVOKE / ALTER DEFAULT PRIVILEGES AST facts; not graph edges). `isGrant` is true only when the parser sets `is_grant` — REVOKE omits the field. On `grant` / `revoke`, `allInSchema: true` marks `ON ALL … IN SCHEMA` and `schemas` lists its schema names. `ALTER_DEFAULT_PRIVILEGES` stays that class for both directions so toposort weights do not change. Prefer this payload over regex on `sql`.
 - stable `id` (`filePath`, `statementIndex`)
 
 For the core `analyzeAndSort`, `filePath` uses synthetic source labels (e.g. `<input:0>`, `<input:1>`).  
 For `analyzeAndSortFromFiles`, `filePath` is the relative path to the source `.sql` file.
 
-`ordered` is a **total order**: it always contains every successfully parsed
-statement exactly once. It begins with the maximal acyclic prefix that can be
-topologically drained. The residual cycle components and any descendants they
-block follow in condensation-DAG order. Tie-breaks between ready components and
-the order within each cycle are deterministic; the order within a cycle is not
-a topological order. Cycles are still reported through `CYCLE_DETECTED` and
+`ordered` is a **total order**: it contains every successfully parsed statement
+exactly once. When the retained graph is acyclic, `ordered` is a topological
+order. pg-topo drops a dependency inferred only from an executable PL/pgSQL body
+expression when it would close a cycle, since Postgres resolves such an
+expression when the routine runs. PL/pgSQL declaration types such as `%ROWTYPE`
+are resolved at `CREATE` unless `check_function_bodies = off`; pg-topo does not
+extract them. A cyclic strongly connected component keeps the dependencies
+pg-topo already selected, and its cycle is reported, when a statement that runs
+code at load depends on it, directly or transitively: a populated `CREATE TABLE
+AS` or materialized view, a `SELECT`, `UPDATE` or `DO`, or a routine or type
+that a `CREATE INDEX`, a `CREATE TABLE` with a stored generated column or an
+EXCLUDE constraint, or an `ALTER TABLE` that adds a column, changes a column
+type or generation expression, or adds a CHECK or EXCLUDE constraint requires,
+outside its own component. pg-topo reads no routine or relation references from
+`DO` bodies or index expressions, so those count only through `--
+pg-topo:requires` annotations. With a cycle, the fallback drains the acyclic
+prefix and appends the residual cycle components and any descendants they block
+in condensation-DAG order. It then moves object `GRANT` / `REVOKE` statements in
+the `privileges` phase that nothing depends on to the end in source order,
+unless an object grant or revoke that cannot move comes after them on the same
+family of objects (tables and sequences, routines, or types and domains; any
+other kind counts as every family). Tie-breaks between ready components and the
+order within each cycle are deterministic; the order within a cycle is not a
+topological order. Cycles are still reported through `CYCLE_DETECTED` and
 `graph.cycleGroups`.
 
 ### `diagnostics`

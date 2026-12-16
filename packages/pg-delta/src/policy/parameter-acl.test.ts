@@ -17,6 +17,15 @@ const platformOnly = [
     grantee: "supabase_realtime_admin",
     privilege: "SET",
   },
+  // supabase/postgres 17.12.0.008+ (supabase/postgres#2786)
+  ...[
+    "plan_filter.filter_select_only",
+    "plan_filter.statement_cost_limit",
+  ].flatMap((name) => [
+    { name, grantee: "authenticator", privilege: "SET" },
+    { name, grantee: "supabase_admin", privilege: "ALTER SYSTEM" },
+    { name, grantee: "supabase_admin", privilege: "SET" },
+  ]),
 ] as const;
 
 const parameterAclDiagnostic: Diagnostic = {
@@ -48,6 +57,19 @@ describe("userOwnedParameterAclNames", () => {
         { name: "log_min_messages", grantee: "app", privilege: "SET" },
       ]),
     ).toEqual(["log_min_messages"]);
+  });
+
+  test("a user grant on a plan_filter GUC is kept", () => {
+    expect(
+      userOwnedParameterAclNames([
+        ...platformOnly,
+        {
+          name: "plan_filter.statement_cost_limit",
+          grantee: "app",
+          privilege: "SET",
+        },
+      ]),
+    ).toEqual(["plan_filter.statement_cost_limit"]);
   });
 });
 

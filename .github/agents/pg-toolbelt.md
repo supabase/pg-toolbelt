@@ -202,6 +202,7 @@ The `Lint Pull Request` CI check (see `.github/workflows/lint-pull-request.yml`)
 ## CI
 
 - GitHub Actions with `dorny/paths-filter` detects which packages changed (`.github/actions/detect-changes`). Only affected packages are tested.
+- Draft PRs skip CI. The `run-ci` label on a draft PR runs it all through `.github/workflows/run-ci.yml`: every `tests.yml` job with change detection ignored (full corpus and integration matrices), every declarative-e2e scenario on both backends, and the benchmark. Each push re-runs it while the label stays. Use it to run a spike's full corpus on sharded CI instead of locally. Those checks report as `Run CI / ...`, apart from the required ones; `perf-accepted` does not re-run their benchmark verdict.
 - pg-delta test jobs in `.github/workflows/tests.yml`:
   - `pg-delta-unit` — `bun test src/`.
   - `pg-delta-corpus` — the proof loop (`tests/engine.test.ts`), matrix of **PG 14–18 × 10 shards** (`PGDELTA_TEST_IMAGE` + `PGDELTA_NEXT_SHARD`), each shard running scenarios with in-job concurrency (`PGDELTA_NEXT_CONCURRENCY=4`, matched to the 4-vCPU public-repo runners).
@@ -417,6 +418,14 @@ upgrade.
   Supabase handling (`src/integrations/**`, `src/policy/**`, or the relevant
   extraction/diff logic) instead of hand-editing the generated SQL fixture.
 
+### Splinter sync PRs (pg-checks)
+
+When reviewing a `chore(pg-checks): vendor splinter <version>` PR, or adding a
+splinter rule to pg-checks' `RULES`, follow
+`.github/agents/review-splinter-sync.md`: what each vendored file
+is, how to list the rules a release added or changed, what to run, and the
+benchmark a new rule needs before it ships at `warn`.
+
 ### Test Coverage Expectations
 
 All code changes must be covered by tests:
@@ -462,8 +471,8 @@ corpus does not exercise (the #475 grouped-export grant regression, fixed in
   this checkout's pg-delta, so the scenario follows the same RED → GREEN cycle as
   the fix. A scenario for a bug this PR does not fix carries `knownIssue`; the
   suite fails once it passes, so the fix PR removes it.
-- Before calling such a change done, run the suite locally (Docker, git, pnpm,
-  and npm required):
+- Before calling such a change done, run the suite locally (Docker, git, and npm
+  required):
 
   ```bash
   cd packages/declarative-e2e

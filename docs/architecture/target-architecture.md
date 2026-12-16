@@ -259,9 +259,12 @@ re-implemented inside an imperative diff.
     re-checking would admit a typo'd routine body into the desired state —
     and the proof loop would vacuously agree, since it applies the same
     invalid body. After loading, the loader re-validates routine bodies
-    with checks on — the same final pass the current declarative engine
-    performs
-    (`round-apply.ts:445-448`).
+    with checks on by calling each sql/plpgsql routine's language
+    validator on the stored routine (no DDL replay, so neither ownership
+    nor CREATE privilege is needed; a routine the loading role cannot
+    execute is reported as not validated rather than invalid). Routines of
+    assumed schemas that were not seeded are skipped: the policy is
+    expected to scope-exclude them, which makes their facts reference-only.
   - **Shared objects need cluster isolation.** Roles and memberships are
     cluster-level: in a same-cluster scratch database, `CREATE ROLE` leaks
     out of the shadow and can collide with existing roles. When declarative
@@ -693,8 +696,8 @@ members are attached as a clearly-labeled, advisory static-analysis hint
 (`suspected cycle a → b → a`) on top of the PG error — the assist annotates a
 failure Postgres already produced, it never decides the load failed. A separate
 `schema lint` command surfaces the analyzer's diagnostics for proactive
-authoring, deliberately kept **out of the apply path** so apply stays
-Postgres-truth.
+authoring; apply only echoes duplicate producers as non-blocking warnings, so
+it stays Postgres-truth.
 
 **Consequences.** Correctness lives in the split plus the shadow's rounds; the
 assist can degrade to nothing (uninstalled, or `--no-reorder`) and the loader

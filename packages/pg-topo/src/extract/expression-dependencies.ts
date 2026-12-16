@@ -1,11 +1,8 @@
 import {
-  type Visitor as SqlAstVisitor,
-  walk as walkSqlAst,
-} from "@pgsql/traverse";
-import {
   parseSync as parsePlpgsqlScriptSync,
   parseSql as parseSqlScriptSync,
-  walk as walkPlpgsqlAst,
+  type UnifiedVisitor,
+  walk,
 } from "plpgsql-parser";
 import {
   createObjectRef,
@@ -16,6 +13,7 @@ import {
 import type { ObjectRef } from "../model/types.ts";
 import { asRecord } from "../utils/ast.ts";
 import {
+  arraySuffixFromTypeNameNode,
   extractNameParts,
   extractStringValue,
   objectFromNameParts,
@@ -136,7 +134,7 @@ const inferFunctionCallArgumentSignaturePart = (
   if (typeCastNode) {
     const typeRef = typeFromTypeNameNode(typeCastNode.typeName);
     if (typeRef) {
-      return signaturePartFromTypeRef(typeRef);
+      return `${signaturePartFromTypeRef(typeRef)}${arraySuffixFromTypeNameNode(typeCastNode.typeName)}`;
     }
   }
 
@@ -154,17 +152,31 @@ const inferFunctionCallSignature = (
   const args = Array.isArray(functionCallNode.args)
     ? functionCallNode.args
     : [];
-  const signatureParts = args.map((argNode) =>
-    inferFunctionCallArgumentSignaturePart(argNode),
-  );
+  const signatureParts = args.map((argNode, index) => {
+    const part = inferFunctionCallArgumentSignaturePart(argNode);
+    if (functionCallNode.func_variadic !== true || index !== args.length - 1) {
+      return part;
+    }
+    // `f(variadic arr)` hands the array to a variadic parameter or a plain
+    // array parameter of that type; mark it so the matcher accepts both.
+    return part.endsWith("[]") ? `variadic ${part}` : "unknown";
+  });
   return `(${signatureParts.join(",")})`;
 };
 
 const createSqlDependencyVisitor = (
   requires: ObjectRef[],
   options: ExpressionDependencyOptions,
-): SqlAstVisitor => ({
+): UnifiedVisitor => ({
   RangeVar: (path) => {
+    // The table a CREATE TABLE, CTAS or SELECT INTO creates is an output,
+    // not something the statement depends on.
+    if (
+      (path.parent?.tag === "CreateStmt" && path.key === "relation") ||
+      (path.parent?.tag === "IntoClause" && path.key === "rel")
+    ) {
+      return;
+    }
     const rangeVarRecord = asRecord(path.node);
     if (
       options.qualifiedOnly &&
@@ -250,7 +262,7 @@ const addExpressionDependenciesWithOptions = (
   options: ExpressionDependencyOptions,
 ): void => {
   try {
-    walkSqlAst(expressionNode, createSqlDependencyVisitor(requires, options));
+    walk(expressionNode, createSqlDependencyVisitor(requires, options));
   } catch {
     // Ignore traversal errors so extraction remains best-effort.
   }
@@ -344,20 +356,6 @@ const pickPlpgsqlDelimiter = (bodyBlock: string): string => {
   return "$pg_declare_body$";
 };
 
-const addHydratedPlpgsqlDependencies = (
-  hydratedPlpgsqlAst: unknown,
-  requires: ObjectRef[],
-): void => {
-  try {
-    walkPlpgsqlAst(hydratedPlpgsqlAst, () => {}, {
-      walkSqlExpressions: true,
-      sqlVisitor: createSqlDependencyVisitor(requires, { qualifiedOnly: true }),
-    });
-  } catch {
-    // Ignore traversal errors so extraction remains best-effort.
-  }
-};
-
 const addSqlRoutineBodyDependencies = (
   bodyBlock: string,
   requires: ObjectRef[],
@@ -374,13 +372,19 @@ const addSqlRoutineBodyDependencies = (
   }
 };
 
+/** Fallback for a PL/pgSQL body that did not compile with its own header (the
+ *  PG18 compiler answers "Not implemented" for a `%TYPE` parameter). The probe
+ *  has no parameters, so only its return kind must match what the body's
+ *  RETURN statements need: `setof record` for RETURN QUERY / RETURN NEXT,
+ *  `record` otherwise (it accepts both `RETURN x` and a bare `RETURN`). */
 const addPlpgsqlRoutineBodyDependencies = (
   bodyBlock: string,
+  returnsSet: boolean,
   requires: ObjectRef[],
 ): void => {
   const delimiter = pickPlpgsqlDelimiter(bodyBlock);
   const syntheticFunctionSql = [
-    "create function pg_temp.__pg_declare_probe__() returns void",
+    `create function pg_temp.__pg_declare_probe__() returns ${returnsSet ? "setof record" : "record"}`,
     "language plpgsql",
     `as ${delimiter}`,
     bodyBlock,
@@ -402,18 +406,27 @@ const addPlpgsqlRoutineBodyDependencies = (
     asRecord(parsedFunction)?.plpgsql,
   )?.hydrated;
   if (hydratedPlpgsqlAst) {
-    addHydratedPlpgsqlDependencies(hydratedPlpgsqlAst, requires);
+    addQualifiedExpressionDependencies(hydratedPlpgsqlAst, requires);
   }
 };
 
+// Postgres resolves a plpgsql body only when the routine runs, so its
+// references go to `plpgsqlRequires`; a sql body is checked at CREATE time.
 export const addRoutineBodyDependencies = (
   statementNode: Record<string, unknown>,
   requires: ObjectRef[],
+  plpgsqlRequires: ObjectRef[] = requires,
+  plpgsqlHydrated?: unknown,
 ): void => {
   const languageName = extractRoutineLanguage(statementNode);
   if (languageName !== "sql" && languageName !== "plpgsql") {
     return;
   }
+  if (languageName === "plpgsql" && plpgsqlHydrated) {
+    addQualifiedExpressionDependencies(plpgsqlHydrated, plpgsqlRequires);
+    return;
+  }
+  const returnsSet = asRecord(statementNode.returnType)?.setof === true;
 
   const bodyBlocks = extractRoutineBodySqlBlocks(statementNode);
   for (const bodyBlock of bodyBlocks) {
@@ -421,7 +434,11 @@ export const addRoutineBodyDependencies = (
       if (languageName === "sql") {
         addSqlRoutineBodyDependencies(bodyBlock, requires);
       } else {
-        addPlpgsqlRoutineBodyDependencies(bodyBlock, requires);
+        addPlpgsqlRoutineBodyDependencies(
+          bodyBlock,
+          returnsSet,
+          plpgsqlRequires,
+        );
       }
     } catch {
       // Keep extraction resilient for bodies that are not parseable as SQL snippets.

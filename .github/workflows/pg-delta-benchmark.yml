@@ -28,6 +28,13 @@ on:
   # pull_request only: a privileged trigger (workflow_dispatch, push) would run
   # benchmarked code with write access to the default branch's Actions cache.
   # A PR that leaves pg-delta's engine untouched is the A/A calibration run.
+  # workflow_call is safe: its only caller, run-ci.yml, runs on pull_request.
+  workflow_call:
+    inputs:
+      full:
+        description: Benchmark a draft PR (set by run-ci.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,7 +46,7 @@ concurrency:
 jobs:
   measure:
     if: >-
-      github.event.pull_request.draft == false &&
+      (github.event.pull_request.draft == false || inputs.full) &&
       !(github.event.pull_request.head.ref == 'changeset-release/main' &&
         github.event.pull_request.head.repo.full_name == github.repository)
     name: Measure

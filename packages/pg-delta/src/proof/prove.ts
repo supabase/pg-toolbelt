@@ -148,6 +148,9 @@ export interface TableCoverage {
   table: TableRef;
   /** how this table's data was checked:
    *  - "fingerprint": non-empty + untouched by the plan → full content compared
+   *    (also when every column is of a plain built-in type and the plan only
+   *    widened or added columns, declaring no loss on the table: rows are cast
+   *    back to their old shape first)
    *  - "count": non-empty but the plan alters it → only row count compared
    *    (a schema change legitimately changes content)
    *  - "none": empty before applying → nothing to check (seed it to get teeth) */
@@ -225,6 +228,9 @@ interface TableStat {
   content?: string;
   /** false for materialized views, which cannot accept synthetic rows */
   seedable?: boolean;
+  /** [name, format_type, atttypid:atttypmod] per column, in order, only when
+   *  every column is of a built-in type whose text no DDL changes */
+  columns?: Array<[name: string, type: string, sig: string]>;
 }
 
 const qte = (s: string): string => `"${s.replaceAll('"', '""')}"`;
@@ -236,6 +242,7 @@ async function tableStats(pool: Pool): Promise<Map<string, TableStat>> {
     name: string;
     relfilenode: string;
     schemasig: string | null;
+    columns: Array<[name: string, type: string, sig: string]> | null;
     relkind: string;
     relispopulated: boolean;
   }>(`
@@ -269,7 +276,30 @@ async function tableStats(pool: Pool): Promise<Map<string, TableStat>> {
                      ',' ORDER BY a.attnum)
               FROM pg_attribute a
              WHERE a.attrelid = c.oid AND a.attnum > 0
-               AND NOT a.attisdropped) AS schemasig
+               AND NOT a.attisdropped) AS schemasig,
+           -- a built-in type prints the same text after any DDL, except a
+           -- reg* or aclitem (they print object and role names) and a
+           -- generated column (it is recomputed). The fingerprint above is
+           -- the row's text only without a column named t and a cast from
+           -- the row type.
+           (SELECT CASE WHEN bool_and(
+                     t.oid < 16384 AND t.typtype IN ('b', 'r', 'm')
+                     AND t.typname NOT LIKE 'reg%' AND t.typname <> 'aclitem'
+                     AND a.attgenerated = '' AND a.attname <> 't'
+                     AND (e.oid IS NULL OR (e.oid < 16384
+                       AND e.typtype IN ('b', 'r', 'm')
+                       AND e.typname NOT LIKE 'reg%'
+                       AND e.typname <> 'aclitem')))
+                   AND NOT EXISTS (SELECT FROM pg_catalog.pg_cast WHERE castsource = c.reltype)
+                   THEN json_agg(json_build_array(a.attname,
+                          format_type(a.atttypid, a.atttypmod),
+                          a.atttypid::text || ':' || a.atttypmod::text)
+                          ORDER BY a.attnum) END
+              FROM pg_attribute a
+              JOIN pg_type t ON t.oid = a.atttypid
+              LEFT JOIN pg_type e ON e.oid = NULLIF(t.typelem, 0)
+             WHERE a.attrelid = c.oid AND a.attnum > 0
+               AND NOT a.attisdropped) AS columns
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.relkind IN ('r', 'm')
       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
@@ -295,6 +325,7 @@ async function tableStats(pool: Pool): Promise<Map<string, TableStat>> {
       relfilenode: r.relfilenode,
       schemaSig: r.schemasig ?? "",
       seedable: r.relkind === "r",
+      ...(r.columns ? { columns: r.columns } : {}),
     });
   });
 
@@ -547,6 +578,78 @@ export function detectAutoSeedSideEffects(
 }
 
 /**
+ * For a table whose schema changed only by lossless retypes and added columns,
+ * rebuild each row in its old shape (a retyped column cast back to its old
+ * type) and compare it with the whole-row fingerprint taken before. Casting
+ * forward again must print the stored value, or the new type holds something
+ * the old one cannot. Tables in `skip` stay count-only.
+ */
+async function castBackContent(
+  pool: Pool,
+  before: Map<string, TableStat>,
+  after: Map<string, TableStat>,
+  renamedTables: Map<string, string>,
+  skip: Set<string>,
+): Promise<Map<string, boolean>> {
+  const verdicts = new Map<string, boolean>();
+  for (const [table, b] of before) {
+    const afterKey = renamedTables.get(table) ?? table;
+    const a = after.get(afterKey);
+    if (
+      a === undefined ||
+      b.content === undefined ||
+      b.columns === undefined ||
+      a.columns === undefined ||
+      a.rows !== b.rows ||
+      a.schemaSig === b.schemaSig ||
+      skip.has(table) ||
+      skip.has(afterKey)
+    )
+      continue;
+    // every column kept, in order; any others were added
+    const names = b.columns.map(([name]) => name);
+    const kept = a.columns.filter(([name]) => names.includes(name));
+    if (
+      kept.some(([name], i) => name !== names[i]) ||
+      kept.length < names.length
+    )
+      continue;
+    const row: string[] = [];
+    const roundTrip: string[] = [];
+    b.columns.forEach(([name, type, sig], i) => {
+      const col = `t.${qte(name)}`;
+      const [, now, nowSig] = kept[i]!;
+      const retyped = nowSig !== sig;
+      row.push(retyped ? `${col}::${type}` : col);
+      if (retyped)
+        roundTrip.push(
+          `ROW(${col}::${type}::${now})::text OPERATOR(pg_catalog.=) ROW(${col})::text`,
+        );
+    });
+    const [schema, name] = parseRelKey(afterKey);
+    try {
+      const { rows } = await pool.query<{ content: string; ok: boolean }>(
+        `SELECT md5(coalesce(string_agg(x, E'\\n'), '')) AS content, ` +
+          `bool_and(ok) AS ok FROM (SELECT ROW(${row.join(", ")})::text AS x, ` +
+          `${roundTrip.join(" AND ") || "true"} AS ok ` +
+          `FROM ${qte(schema)}.${qte(name)} t ORDER BY 1) q`,
+      );
+      verdicts.set(
+        table,
+        rows[0]?.content === b.content && rows[0]?.ok === true,
+      );
+    } catch (err) {
+      // class 22/23: a value no longer fits the old type, so it changed;
+      // class 42: no cast or operator to compare with, so count only
+      const code = String((err as { code?: unknown }).code);
+      if (/^2[23]/.test(code)) verdicts.set(table, false);
+      else if (!code.startsWith("42")) throw err;
+    }
+  }
+  return verdicts;
+}
+
+/**
  * Pure verdict logic over before/after table stats (testable without a DB).
  *
  * For every table present before applying:
@@ -555,7 +658,8 @@ export function detectAutoSeedSideEffects(
  *  - count held but CONTENT changed while the SCHEMA SIGNATURE is unchanged →
  *    data violation (genuine data mutation; if the schema changed — e.g. a
  *    column propagated from a partitioned parent — content is not comparable,
- *    so only the count is trusted)
+ *    so only the count is trusted, unless `castBack` compared it in the old
+ *    shape)
  *  - relfilenode changed with no rewriteRisk-declaring action → rewrite
  *    violation
  * and emits an honest per-table coverage report (review #3).
@@ -572,6 +676,9 @@ export function detectViolations(
      *  after(new) instead of being skipped as "dropped/recreated" (F7). Empty /
      *  absent ⇒ behavior is byte-identical to the non-rename path. */
     renamedTables?: Map<string, string>;
+    /** before relKey → whether its rows cast back to the old schema match the
+     *  fingerprint taken before (see castBackContent); absent ⇒ count only */
+    castBack?: Map<string, boolean>;
   },
 ): {
   dataViolations: ProofVerdict["dataViolations"];
@@ -614,6 +721,7 @@ export function detectViolations(
     }
 
     const schemaStable = beforeStat.schemaSig === afterStat.schemaSig;
+    const castBack = ctx.castBack?.get(table);
     if (afterStat.rows !== beforeStat.rows) {
       dataViolations.push({
         table: ref,
@@ -621,10 +729,11 @@ export function detectViolations(
         after: afterStat.rows,
       });
     } else if (
-      schemaStable &&
-      beforeStat.content !== undefined &&
-      afterStat.content !== undefined &&
-      beforeStat.content !== afterStat.content
+      (schemaStable &&
+        beforeStat.content !== undefined &&
+        afterStat.content !== undefined &&
+        beforeStat.content !== afterStat.content) ||
+      castBack === false
     ) {
       dataViolations.push({
         table: ref,
@@ -644,7 +753,7 @@ export function detectViolations(
     const contentMode: TableCoverage["contentMode"] =
       beforeStat.content === undefined
         ? "none"
-        : schemaStable
+        : schemaStable || castBack !== undefined
           ? "fingerprint"
           : "count";
     perTable.push({
@@ -926,6 +1035,17 @@ export async function provePlan(
     columnRewriteTables,
     declaredRewriteTables,
   );
+  // a recreated relation, or a table whose column the plan declares lossy and
+  // the children the change recurses into, may legitimately differ when cast back
+  const lossyTables = new Set(recreatedTables);
+  for (const action of thePlan.actions) {
+    if (action.dataLoss !== "destructive") continue;
+    for (const id of [action.subject, ...action.consumes, ...action.destroys]) {
+      const rel = id.kind === "column" ? tableRelationOf(id) : undefined;
+      if (rel !== undefined) lossyTables.add(rel);
+    }
+  }
+  await addInheritanceDescendants(clonePool, lossyTables, lossyTables);
   // the proof re-extracts after applying anyway; the fingerprint gate's
   // extra extraction is redundant here (it has its own execution tests)
   const report = await apply(thePlan, clonePool, { fingerprintGate: false });
@@ -967,6 +1087,13 @@ export async function provePlan(
   // converges to `desired` minus the policy-filtered changes (review #2).
   const driftDeltas = diff(provenFb, target);
   const after = await tableStats(clonePool);
+  const castBack = await castBackContent(
+    clonePool,
+    before,
+    after,
+    renamedTables,
+    lossyTables,
+  );
 
   const { dataViolations, rewriteViolations, coverage } = detectViolations(
     before,
@@ -976,6 +1103,7 @@ export async function provePlan(
       explicitlyDestroyedRelations,
       declaredRewriteTables,
       renamedTables,
+      castBack,
     },
   );
 

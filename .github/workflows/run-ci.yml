@@ -1,0 +1,61 @@
+name: Run CI
+
+# The `run-ci` label runs the full CI on a draft PR (drafts otherwise skip it):
+# every tests.yml job with change detection ignored, every declarative-e2e
+# scenario on both backends, and the benchmark. Each push re-runs it while the
+# label stays. Lets a spike run the full corpus on sharded CI.
+#
+# A separate caller rather than a `labeled` trigger on those workflows: there,
+# every unrelated label would add an all-skipped run whose skipped checks
+# replace the real ones for the head commit (and the benchmark accept
+# workflow's "latest run" lookup). These jobs report as `Run CI / ...`.
+
+on:
+  pull_request:
+    types:
+      - labeled
+      - synchronize
+      - reopened
+      # Only to cancel a draft run in flight: the regular CI takes over.
+      - ready_for_review
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  # Every event but an unrelated label cancels the run in flight, so a draft
+  # run never outlives a push or the PR going ready (its benchmark would
+  # overwrite the regular run's PR comment).
+  group: run-ci-pr-${{ github.event.pull_request.number }}${{ github.event.action == 'labeled' && github.event.label.name != 'run-ci' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    if: &run-ci >-
+      github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'run-ci') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-ci')
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      full: true
+
+  declarative-e2e:
+    if: *run-ci
+    uses: ./.github/workflows/declarative-e2e.yml
+    with:
+      full: true
+
+  benchmark:
+    if: *run-ci
+    uses: ./.github/workflows/pg-delta-benchmark.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      full: true

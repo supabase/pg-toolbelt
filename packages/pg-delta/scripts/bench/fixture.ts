@@ -18,7 +18,7 @@ export function fixtureSql(): string {
     `DO $$
      DECLARE r text;
      BEGIN
-       FOREACH r IN ARRAY ARRAY['bench_reader', 'postgres', 'anon', 'authenticated', 'service_role'] LOOP
+       FOREACH r IN ARRAY ARRAY['bench_reader', 'bench_owner', 'postgres', 'anon', 'authenticated', 'service_role'] LOOP
          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
            EXECUTE format('CREATE ROLE %I NOLOGIN', r);
          END IF;
@@ -66,6 +66,31 @@ export function fixtureSql(): string {
           `CREATE POLICY reader ON ${table} FOR SELECT TO bench_reader USING (id > 0);`,
         );
       }
+    }
+  }
+  return parts.join("\n");
+}
+
+/** Every schema of {@link fixtureSql} changes owner along with everything in
+ *  it, so each object's owner change is ordered after the ones it depends on
+ *  (#719). */
+export function ownerChangesSql(): string {
+  const parts: string[] = [];
+  for (let s = 0; s < SCHEMAS; s++) {
+    const schema = `bench_${String(s).padStart(2, "0")}`;
+    parts.push(
+      `ALTER SCHEMA ${schema} OWNER TO bench_owner;`,
+      `ALTER TYPE ${schema}.status OWNER TO bench_owner;`,
+      `ALTER SEQUENCE ${schema}.ids OWNER TO bench_owner;`,
+      `ALTER FUNCTION ${schema}.f(integer) OWNER TO bench_owner;`,
+      `ALTER FUNCTION ${schema}.touch() OWNER TO bench_owner;`,
+    );
+    for (let t = 0; t < TABLES_PER_SCHEMA; t++) {
+      parts.push(
+        `ALTER TABLE ${schema}.t${String(t).padStart(2, "0")} OWNER TO bench_owner;`,
+      );
+      if (t % 2 === 0)
+        parts.push(`ALTER VIEW ${schema}.v${t} OWNER TO bench_owner;`);
     }
   }
   return parts.join("\n");

@@ -18,6 +18,7 @@ import { rel } from "../src/plan/render.ts";
 import { planSettled } from "../src/frontends/settle-desired.ts";
 import { provePlan } from "../src/proof/prove.ts";
 import { enforceActionShapeBudgetForMode } from "./action-shape-budgets.ts";
+import { enforceActionStamps } from "./action-stamps.ts";
 import { enforceSeedCoverage, runPinnedDirection } from "./seed-coverage.ts";
 import { loadCorpus, type Scenario } from "./corpus.ts";
 import { mustRunSerially } from "./corpus-scheduling.ts";
@@ -116,6 +117,7 @@ async function proveOn(
   seed: string | undefined,
   createroleApplier: boolean,
   settle: boolean,
+  policy: Scenario["meta"]["policy"],
 ): Promise<void> {
   if (createroleApplier) {
     await ensureCreateroleApplier(clusterA);
@@ -151,7 +153,12 @@ async function proveOn(
     // CREATEROLE login when `createroleApplier` is set) so capability-gated
     // compaction sees the same role as extract/prove.
     const capability = await probeApplierCapability(sourceWork);
-    const planOptions = { capability, compact, renames: renames ?? "off" };
+    const planOptions = {
+      capability,
+      compact,
+      renames: renames ?? "off",
+      ...(policy !== undefined ? { policy } : {}),
+    };
     let thePlan: Plan;
     if (settle) {
       const settled = await planSettled(
@@ -179,6 +186,12 @@ async function proveOn(
       actionShapeBudget,
       scenarioName,
       direction,
+    );
+    enforceActionStamps(
+      name,
+      thePlan,
+      sourceState.factBase,
+      desiredState.factBase,
     );
 
     // TEMPLATE clone requires zero extra connections on the source.
@@ -305,6 +318,7 @@ async function runDirection(
             seed,
             scenario.meta.createroleApplier === true,
             scenario.meta.settleDesired === true,
+            scenario.meta.policy,
           ),
         ),
       );
@@ -396,18 +410,19 @@ async function runPinnedOrProve(
       : `${scenario.name}:reverse`;
   const pin = EXPECTED_RED.get(key) ?? EXPECTED_RED.get(scenario.name);
   let pinned = pin !== undefined;
-  if (pinned && pin?.minMajor !== undefined) {
-    // Version-gated pin: on older majors the server behavior that makes the
+  if (pinned && (pin?.minMajor !== undefined || pin?.maxMajor !== undefined)) {
+    // Version-gated pin: outside the range the server behavior that makes the
     // scenario red doesn't exist, so it runs normally and must pass.
-    const cluster = await sharedCluster();
-    if ((await cluster.pgMajor()) < pin.minMajor) pinned = false;
+    const major = await (await sharedCluster()).pgMajor();
+    if (pin?.minMajor !== undefined && major < pin.minMajor) pinned = false;
+    if (pin?.maxMajor !== undefined && major > pin.maxMajor) pinned = false;
   }
   const modeRunner = pinned
     ? (modeKey: string, run: () => Promise<void>) =>
         // runPinnedDirection owns the pinned semantics (incl. the seed-coverage
         // rethrow), so the guard is bound by seed-coverage.test.ts. Applying it
         // per mode ensures both artifacts run and each stale pin is detected.
-        runPinnedDirection(modeKey, run)
+        runPinnedDirection(modeKey, run, pin?.failure)
     : undefined;
   await runDirection(scenario, direction, modeRunner);
 }
@@ -461,7 +476,15 @@ interface Case {
 
 const ALL_CASES: Case[] = CORPUS.flatMap((scenario) => [
   { scenario, direction: "forward", label: `${scenario.name} (a->b)` },
-  { scenario, direction: "reverse", label: `${scenario.name} (b->a)` },
+  ...(scenario.meta.forwardOnly === true
+    ? []
+    : [
+        {
+          scenario,
+          direction: "reverse" as const,
+          label: `${scenario.name} (b->a)`,
+        },
+      ]),
 ]);
 
 // Roles, role memberships, and other cluster-level objects are GLOBAL on the
