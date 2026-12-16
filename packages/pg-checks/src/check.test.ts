@@ -224,9 +224,9 @@ describe("payload size", () => {
     const one = buildCheckBlock(only("rls_disabled_in_public"), {});
     expect(rulesSent(one)).toEqual(["rls_disabled_in_public"]);
     expect(one.length).toBeLessThan(released / 15);
-    const all = buildAfterCommitRead(allWarn, {}).sql;
-    expect(rulesSent(all)).toEqual([...RULES]);
-    expect(all.length).toBeLessThan(released / 2);
+    const nine = buildAfterCommitRead(allWarn, {}).sql;
+    expect(rulesSent(nine)).toEqual([...RULES]);
+    expect(nine.length).toBeLessThan(released / 2);
   });
 });
 

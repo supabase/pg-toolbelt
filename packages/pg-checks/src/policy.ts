@@ -14,8 +14,6 @@ export const RULES = [
   "auth_users_exposed",
   "function_search_path_mutable",
   "rls_references_user_metadata",
-  "anon_dynamic_sql_function_executable",
-  "authenticated_dynamic_sql_function_executable",
 ] as const;
 
 export type Rule = (typeof RULES)[number];

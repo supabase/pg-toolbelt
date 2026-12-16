@@ -52,13 +52,12 @@ const result = parseInTransactionWarnRead(responseRows, policy); // { findings }
 - `resolvePolicy(input)`: rules `rls_disabled_in_public`, `rls_enabled_no_policy`,
   `policy_exists_rls_disabled`, `security_definer_view`, `rls_policy_always_true`,
   `sensitive_columns_exposed`, `auth_users_exposed`, `function_search_path_mutable`,
-  `rls_references_user_metadata`, `anon_dynamic_sql_function_executable`,
-  `authenticated_dynamic_sql_function_executable`; severity `error | warn | off`, absent = `warn`;
+  `rls_references_user_metadata`; severity `error | warn | off`, absent = `warn`;
   `exclude: { <rule>: ["schema.name"] }` (parts may be SQL double-quoted, e.g. `"api.v2".users`; per rule, mirrors
   `[db.migrations.checks.exclude]`; duplicates removed). Unknown rules, severities and malformed
   exclusions are all reported in one `PolicyError`.
 - Every lint select unions only the selected rules' splinter SQL (D27): about
-  3.5 KB for one rule, 44 KB for all eleven, instead of the 93 KB file.
+  3.5 KB for one rule, 26 KB for all nine, instead of the 93 KB file.
 - Check block: `set_config('sbc.statement_timeout', …)`, `SET LOCAL statement_timeout`,
   one `DO` block, restore. The `DO` saves and restores `search_path` (`''` for
   splinter) and `pgrst.db_schemas` (the exposed schemas) itself. A finding at
