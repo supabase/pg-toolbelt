@@ -1031,13 +1031,20 @@ const membershipId = (role: string, member: string): StableId => ({
 type PushAction = (
   verb: Action["verb"],
   spec: ActionSpec,
-  opts: { produces?: StableId[]; consumes?: StableId[]; destroys?: StableId[] },
+  opts: {
+    subject: StableId;
+    change: ActionChange;
+    produces?: StableId[];
+    consumes?: StableId[];
+    destroys?: StableId[];
+  },
 ) => number;
 
 /**
  * Ordering a non-superuser applier needs around `ALTER … OWNER TO r`:
  *   - the new owner must hold CREATE on the containing schema, so this plan's
- *     changes to r's grant on that schema run first;
+ *     changes to r's grant on that schema run first, unless they take CREATE
+ *     away: those run after;
  *   - for each bracketed role, `GRANT r TO <applier>` runs before, and
  *     `REVOKE` after, every action on an object r ends up owning (run as a
  *     non-owner, its ACL changes are silent no-ops and COMMENT fails).
@@ -1060,7 +1067,12 @@ function orderOwnerChanges(
   // an existing grant may be altered instead: order after every one of them
   const actionsOn = new Map<string, number[]>();
   actions.forEach((action, index) => {
-    for (const id of [...action.produces, ...action.consumes]) {
+    // destroys too: a REVOKE that removes the whole grant carries it only there
+    for (const id of [
+      ...action.produces,
+      ...action.consumes,
+      ...action.destroys,
+    ]) {
       const key = encodeId(id);
       const list = actionsOn.get(key);
       if (list === undefined) actionsOn.set(key, [index]);
@@ -1120,7 +1132,12 @@ function orderOwnerChanges(
       {
         sql: `GRANT ${qid(roleName)} TO ${qid(applier)}${pgMajor !== undefined && pgMajor >= 16 ? " WITH INHERIT TRUE, SET TRUE" : ""}`,
       },
-      { produces: [membership], consumes: [role] },
+      {
+        subject: membership,
+        change: { kind: "ownerBridge" },
+        produces: [membership],
+        consumes: [role],
+      },
     );
     revokeOf.set(
       roleName,
@@ -1129,7 +1146,11 @@ function orderOwnerChanges(
         { sql: `REVOKE ${qid(roleName)} FROM ${qid(applier)}` },
         // membership first: a role-primary alter would pin every action on an
         // object owned by r (owner edge → r) after this REVOKE
-        { consumes: [membership, role] },
+        {
+          subject: membership,
+          change: { kind: "ownerBridge" },
+          consumes: [membership, role],
+        },
       ),
     );
   }

@@ -363,7 +363,8 @@ const { factBase } = loadSnapshot("prod.snapshot");
 - **`Plan`** — `{ actions, deltas, filteredDeltas, safetyReport, source, target,
   renameCandidates, … }`. `Action` carries `sql`, `verb`, `subject` (the fact
   the statement creates, changes or drops), `change` (on an `alter`: which
-  attribute, the new owner, a rename or a default-privilege cleanup),
+  attribute, the new owner, a rename, a default-privilege cleanup, or the
+  temporary self-grant around an owner change, `ownerBridge`),
   `transactionality`, `lockClass`, `dataLoss`, `rewriteRisk`, and
   produces/consumes/destroys edges. The edges order the plan; read `subject`,
   not the first edge, to know what a statement is about.
