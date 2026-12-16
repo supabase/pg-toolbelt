@@ -43,6 +43,8 @@ create table public.meta (id int primary key);
 alter table public.meta enable row level security;
 create policy meta_p on public.meta for select to authenticated
   using ((current_setting('request.jwt.claims', true)::jsonb -> 'user_metadata' ->> 'role') = 'admin');
+create function public.exec_sql(query text) returns void language plpgsql security definer
+  as $$ begin execute query; end $$;
 `;
 
 const canonical = (rows: readonly unknown[]) =>

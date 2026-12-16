@@ -49,3 +49,21 @@ test("reserved words and odd names are quoted", () => {
   );
   expect(sqlOf({ name: "order" })).toContain('public."order"');
 });
+
+test("dynamic SQL function fixes revoke EXECUTE on the exact overload", () => {
+  const metadata = {
+    schema: "public",
+    name: "exec_sql",
+    arguments: "query text",
+  };
+  expect(
+    fixesFor("anon_dynamic_sql_function_executable", metadata)[0]?.sql,
+  ).toBe(
+    "revoke execute on function public.exec_sql(query text) from public, anon;",
+  );
+  expect(
+    fixesFor("authenticated_dynamic_sql_function_executable", metadata)[0]?.sql,
+  ).toBe(
+    "revoke execute on function public.exec_sql(query text) from public, authenticated;",
+  );
+});
