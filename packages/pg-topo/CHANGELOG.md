@@ -1,5 +1,11 @@
 # @supabase/pg-topo
 
+## 1.0.0-alpha.11
+
+### Patch Changes
+
+- 484fe2a: Export `./package.json` from `@supabase/pg-delta` and `@supabase/pg-topo`, so tools can resolve the installed version (`require.resolve("@supabase/pg-delta/package.json")`) instead of failing with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+
 ## 1.0.0-alpha.10
 
 ### Patch Changes
