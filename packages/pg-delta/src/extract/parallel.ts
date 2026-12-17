@@ -147,6 +147,10 @@ export const isUsableSnapshotId = (id: string): boolean => SNAPSHOT_ID.test(id);
  *  during setup still names what was running. */
 const WORKER_SETUP_LABEL = "snapshot worker session setup";
 
+// Snapshot import normally takes one round trip. Bound the wait on the
+// client because statement_timeout cannot run while a pooler queues BEGIN.
+const WORKER_SETUP_TIMEOUT_MS = 2_000;
+
 /**
  * Clients `pool` can hand out RIGHT NOW without queueing behind another
  * consumer: the idle ones plus the room left under `max`. The coordinator's own
@@ -209,7 +213,7 @@ export function releaseClients(clients: readonly PoolClient[]): void {
  * each, all in parallel — so worker setup costs one RTT in total, not one per
  * statement per worker.
  *
- * Returns undefined — after rolling back and releasing every client it was given —
+ * Returns undefined after releasing every client (discarding them on timeout)
  * if ANY worker's setup failed: half the streams sharing the snapshot is not a
  * state worth reasoning about, so the caller falls back to serial. An empty input
  * yields an empty array, which the caller also treats as "go serial" (one stream
@@ -234,7 +238,7 @@ export async function setupSnapshotWorkers(
     client,
     q: makeQueryRunner(client, statementTimeoutMs),
   }));
-  const settled = await Promise.allSettled(
+  const setup = Promise.allSettled(
     workers.map((worker) =>
       makeBatchRunner(worker.client, statementTimeoutMs)(
         statements,
@@ -242,6 +246,20 @@ export async function setupSnapshotWorkers(
       ),
     ),
   );
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), WORKER_SETUP_TIMEOUT_MS);
+  });
+  const settled = await Promise.race([setup, deadline]);
+  clearTimeout(timer!);
+  if (settled === undefined) {
+    // ROLLBACK would queue behind the stalled setup. Disconnect the whole
+    // batch to abort open transactions and cancel queued workers. allSettled
+    // above consumes any late errors from the disconnected clients.
+    log("snapshot worker setup timed out; going serial");
+    for (const client of clients) client.release(true);
+    return undefined;
+  }
   const failure = settled.find((outcome) => outcome.status === "rejected");
   if (failure !== undefined) {
     log(
