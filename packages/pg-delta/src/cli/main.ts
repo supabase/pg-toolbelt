@@ -96,7 +96,8 @@ Notes:
     Each stream uses one connection, capped at 5 per pool. Plan, diff and
     schema apply (with a shadow on another cluster) can use two pools at
     once, up to 10 extraction connections. Falls back to serial if snapshot
-    sharing fails.
+    sharing fails. With a transaction pooler, keep the stream count within
+    the available backend connections or extraction can stall.
   --profile: raw | supabase, OR a path to a custom profile .json file
     (a value containing "/" or ending in ".json" is loaded from disk). The
     file is { "id": ..., "handlers": ["pg_partman", "pg_cron", "pgmq", "supabase_vault"],
@@ -243,6 +244,8 @@ Subcommands:
                  cycles and other issues, without touching a database.
 
   Both export and apply accept --extract-concurrency <n> (default 1, max 5 per pool).
+  With a transaction pooler, requesting more streams than available backend
+  connections can stall extraction.
 
 Run 'pgdelta --help' for the full command reference and shared flags.
 `.trimStart();

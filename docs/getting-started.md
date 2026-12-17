@@ -255,7 +255,10 @@ Common flags, explained:
   also overlap target and shadow extraction when they use different clusters.
   With five streams, budget for up to ten extraction connections across the
   two pools. Extraction falls back to serial if the database cannot share
-  a snapshot.
+  a snapshot. With a transaction pooler such as PgBouncer in transaction
+  mode, keep the stream count within the available backend connections.
+  Otherwise, workers can wait indefinitely for a connection before fallback
+  can start. If capacity is uncertain, use the serial default.
 - **`--profile raw\|supabase\|<path>`** — selects an *integration profile*
   (default `raw`). `supabase` knows about Supabase-managed
   roles/schemas/extensions and excludes them from the diff; a path (containing
