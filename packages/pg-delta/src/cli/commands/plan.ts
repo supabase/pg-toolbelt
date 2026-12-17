@@ -22,7 +22,7 @@ import { encodeId, parseId, type StableId } from "../../core/stable-id.ts";
 import { exitIfBlocking, printDiagnostics } from "../diagnostics.ts";
 import { makePool } from "../pool.ts";
 import {
-  parseFlags,
+  parseCatalogFlags,
   parsePositiveIntFlag,
   restrictToApplierFromFlags,
   UsageError,
@@ -40,7 +40,7 @@ import {
 
 const USAGE =
   "Usage: pgdelta plan --source <pg-url> --desired <pg-url> " +
-  `[--profile ${PROFILE_IDS}] ` +
+  `[--profile ${PROFILE_IDS}] [--extract-concurrency <n>] ` +
   "[--renames auto|prompt|off] [--no-compact] [--out <plan.json>] " +
   "[--accept-rename <from>=<to>] ... [--restrict-to-applier] [--no-restrict-to-applier] [--strict-coverage] " +
   "[--unsafe-show-secrets] [--max-locks <n>]\n";
@@ -67,7 +67,7 @@ export function formatPlanIdentityWarning(
 export async function cmdPlan(args: string[]): Promise<void> {
   let parsed;
   try {
-    parsed = parseFlags(args, {
+    parsed = parseCatalogFlags(args, {
       source: { type: "value", required: true },
       desired: { type: "value", required: true },
       profile: { type: "value" },
@@ -140,6 +140,7 @@ export async function cmdPlan(args: string[]): Promise<void> {
     // share one view so plan == prove == apply (P0/P2).
     const restrictToApplier = restrictToApplierFromFlags(flags);
     const ctx = await resolveCliProfile(src.pool, flags["profile"], {
+      ...parsed.extraction,
       ...(restrictToApplier !== undefined ? { restrictToApplier } : {}),
       redactSecrets,
     });

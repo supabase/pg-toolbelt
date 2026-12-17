@@ -19,13 +19,13 @@
 import { saveSnapshot } from "../../frontends/snapshot-file.ts";
 import { exitIfBlocking, printDiagnostics } from "../diagnostics.ts";
 import { makePool } from "../pool.ts";
-import { parseFlags, UsageError } from "../flags.ts";
+import { parseCatalogFlags, UsageError } from "../flags.ts";
 import { PROFILE_IDS, resolveCliProfile } from "../profile.ts";
 
 export async function cmdSnapshot(args: string[]): Promise<void> {
   let parsed;
   try {
-    parsed = parseFlags(args, {
+    parsed = parseCatalogFlags(args, {
       source: { type: "value", required: true },
       out: { type: "value", required: true },
       profile: { type: "value" },
@@ -35,7 +35,7 @@ export async function cmdSnapshot(args: string[]): Promise<void> {
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
-        `${err.message}\nUsage: pgdelta snapshot --source <pg-url> --out <file> [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets]`,
+        `${err.message}\nUsage: pgdelta snapshot --source <pg-url> --out <file> [--profile ${PROFILE_IDS}] [--extract-concurrency <n>] [--strict-coverage] [--unsafe-show-secrets]`,
       );
     }
     throw err;
@@ -53,6 +53,7 @@ export async function cmdSnapshot(args: string[]): Promise<void> {
     // the chicken-and-egg of a profile that declares the baseline this very
     // command is capturing.
     const ctx = await resolveCliProfile(src.pool, flags["profile"], {
+      ...parsed.extraction,
       redactSecrets,
       skipBaseline: true,
     });
