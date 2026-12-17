@@ -811,6 +811,12 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
         source,
       );
       for (const spec of Array.isArray(specs) ? specs : [specs]) {
+        // a column this plan creates is built after the new enum: nothing to cast
+        if (
+          ruleFlag(fact.id.kind, "retypesColumns") === true &&
+          spec.consumes?.some((c) => producerOf.has(encodeId(c))) === true
+        )
+          continue;
         pushAction("alter", spec, {
           subject: fact.id,
           change: { kind: "attribute", name: s.attr },

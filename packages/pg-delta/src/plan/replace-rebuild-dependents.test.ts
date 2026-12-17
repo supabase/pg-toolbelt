@@ -285,6 +285,30 @@ describe("enum rebuild retypes surviving columns", () => {
     );
   });
 
+  test("drops a literal-only reader's expression before DROP TYPE", () => {
+    const withLiteral = (values: string[], flags: string[], plain: boolean) => {
+      const base = state(values, null, false, flags);
+      const g = col(colCreated, "s1.zflag", 2);
+      if (!plain)
+        g.payload["generatedExpr"] =
+          "CASE WHEN 'a'::s1.mood = 'a'::s1.mood THEN 'n'::s1.zflag END";
+      const edges: DependencyEdge[] = [
+        { from: colCreated, to: flagType, kind: "depends" },
+      ];
+      if (!plain) edges.push({ from: colCreated, to: mood, kind: "depends" });
+      return buildFactBase([...base.facts(), g], [...base.edges, ...edges]);
+    };
+    const sql = plan(
+      withLiteral(["a", "b"], ["n", "m"], false),
+      withLiteral(["a"], ["n", "m", "o"], true),
+    ).actions.map((a) => a.sql);
+    const dropExpression = sql.findIndex((s) => s.includes("DROP EXPRESSION"));
+    expect(dropExpression).toBeGreaterThanOrEqual(0);
+    expect(dropExpression).toBeLessThan(
+      sql.findIndex((s) => s.startsWith("DROP TYPE")),
+    );
+  });
+
   test("adds a new generated reader after the cast", () => {
     const sql = plan(
       state(["a", "b"], null),

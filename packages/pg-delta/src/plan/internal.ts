@@ -611,11 +611,8 @@ export function buildActionGraph(
     const subjectKey = encodeId(action.subject);
     for (const id of action.consumes) {
       const key = encodeId(id);
-      // a column this plan recreates can come back with its dependents in
-      // one statement, which cannot be split around the cast
       if (
         key === subjectKey ||
-        producerOf.has(key) ||
         !source.outgoingEdges(id).some((e) => encodeId(e.to) === subjectKey)
       )
         continue;

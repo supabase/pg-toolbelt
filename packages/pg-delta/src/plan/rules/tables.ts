@@ -634,8 +634,9 @@ export const tableRules: Record<string, KindRules> = {
         // inheritance tree declares too, or whose descendant has its own
         // expression: DROP EXPRESSION recurses into it, and the declarations
         // and that expression's inputs change apart. So is a PG14 column whose
-        // expression uses an object that is not built in, other than its type
-        // (`_exprPins`): DROP EXPRESSION leaves that pg_depend row on it.
+        // expression uses an object that is not built in, its own type
+        // included (`_exprPins`): DROP EXPRESSION leaves that pg_depend row
+        // on it.
         replaceWhen: (_from, to, fact, attrs) =>
           to != null ||
           attrs.has("type") ||

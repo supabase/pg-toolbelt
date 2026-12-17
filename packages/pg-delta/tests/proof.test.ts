@@ -588,7 +588,7 @@ describe("plan: generated column kind change", () => {
 
   // The proof only counts moods' rows, since g's type is rebuilt, so the
   // kept value is checked here. v reads g, so the retype in the rebuild
-  // drops and recreates it.
+  // drops and recreates it. On PG14 `_exprPins` replaces g, which empties it.
   test("STORED to plain keeps its values when its enum is rebuilt under a view", async () => {
     const cluster = await sharedCluster();
     const source = await cluster.createDb("proof_plain_enum_src");
@@ -612,7 +612,41 @@ describe("plan: generated column kind change", () => {
       expect(verdict.applyError).toBeUndefined();
       expect(verdict.ok).toBe(true);
       const { rows } = await source.pool.query("SELECT g FROM app.v");
-      expect(rows).toEqual([{ g: "a" }]);
+      const kept = (await cluster.pgMajor()) >= 15 ? "a" : null;
+      expect(rows).toEqual([{ g: kept }]);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
+
+  // PG14 records a generation expression's dependencies on the column, and
+  // DROP EXPRESSION leaves the one on its own type, so dropping the type
+  // later would drop g with it instead of failing.
+  test("a plain DROP TYPE still fails after STORED to plain", async () => {
+    const cluster = await sharedCluster();
+    const source = await cluster.createDb("proof_plain_own_type_src");
+    const desired = await cluster.createDb("proof_plain_own_type_dst");
+    try {
+      const ddl = (generated: string) => `CREATE SCHEMA app;
+        CREATE TYPE app.mood AS ENUM ('a', 'b');
+        CREATE TABLE app.moods (x integer, g app.mood${generated});`;
+      await source.pool.query(
+        `${ddl(" GENERATED ALWAYS AS ('a'::app.mood) STORED")}
+        INSERT INTO app.moods (x) VALUES (1);`,
+      );
+      await desired.pool.query(ddl(""));
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const verdict = await provePlan(
+        plan(s.factBase, d.factBase),
+        source.pool,
+        d.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      const dropped = await source.pool.query("DROP TYPE app.mood").then(
+        () => "dropped",
+        (e: Error) => e.message,
+      );
+      expect(dropped).toContain("other objects depend on it");
     } finally {
       await Promise.all([source.drop(), desired.drop()]);
     }

@@ -2537,10 +2537,14 @@ materialized views, rules, policies, triggers and SQL-body (`BEGIN ATOMIC` /
   on main.
 - **A PG 14 expression that pins other objects is replaced.** PG 14 records a
   generation expression's dependencies on the column, and `DROP EXPRESSION`
-  removes only those on columns: `g int GENERATED ALWAYS AS (s.f(a)) STORED`
-  → `g int` with `s.f` dropped in the same plan would drop `g` with it, so
-  `_exprPins` keeps main's replace. Keeping values needs those rows gone, which
-  no DDL does on PG 14.
+  removes only those on its table's columns: `g int GENERATED ALWAYS AS
+  (s.f(a)) STORED` → `g int` with `s.f` dropped in the same plan would drop
+  `g` with it, and so would a later plain `DROP TYPE` of the enum in `g
+  s.mood GENERATED ALWAYS AS ('a'::s.mood) STORED`. `_exprPins` keeps main's
+  replace, its own type included. A same-type `ALTER COLUMN … TYPE` after
+  `DROP EXPRESSION` clears an own-type row and keeps the values, as the enum
+  rebuild's cast does; any other row makes that `ALTER` fail (`found
+  unexpected dependency for column`), and no DDL removes those on PG 14.
 - **An expression change stays a replace on PG 17+.** `g int GENERATED ALWAYS
   AS (a + 1) STORED` → `(a + 2)` plans `DROP COLUMN` + `ADD COLUMN`.
   `SET EXPRESSION` is PG 17+ only, and rule callbacks get no server major.
@@ -2580,6 +2584,14 @@ Fail at apply, because a plain column fails the same way on main:
   every row, which its own data proof rejects. Keeping the non-NULL values
   needs an explicit `UPDATE … SET g = DEFAULT WHERE g IS NULL` before `SET
   NOT NULL`, a data write the planner does not emit today.
+- **A blocker whose `DROP` waits on a later alter.** The rebuild orders a
+  blocker's `DROP` before its cast only, and nothing but emission order keeps
+  the old enum's `DROP TYPE` after the cast. `u.g z_flag GENERATED ALWAYS AS
+  (CASE WHEN s.f() THEN 'n'::z_flag ELSE 'm'::z_flag END) STORED` becoming
+  plain, with `s.f()` a SQL-body function reading a column whose enum shrinks
+  and `z_flag` gaining a value, runs `DROP TYPE` before the cast; main fails
+  it too (`used by a function or procedure`). A required edge from each cast
+  to the rebuild's `DROP TYPE` fixes it.
 - **An enum replaced by a same-named domain.** `s."switch" AS ENUM
   ('a','b')`, `s.t (x int, g s."switch" GENERATED ALWAYS AS
   ('a'::s."switch") STORED)` → `CREATE DOMAIN s."switch" AS text`, `g

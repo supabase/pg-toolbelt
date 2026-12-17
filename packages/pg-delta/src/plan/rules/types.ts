@@ -405,18 +405,15 @@ export const typeRules: Record<string, KindRules> = {
           }
           specs.push({ sql: `DROP TYPE ${rel(id.schema, tmp)}` });
           // A STORED column of this type that becomes plain rejects the
-          // retype's USING, and one reading such a column blocks the retype,
-          // until its DROP EXPRESSION has run.
-          const becomePlain = dependentColumns
-            .flatMap((col) => [
-              col,
-              ...sourceView
-                .incomingEdges(col)
-                .map((e) => e.from)
-                .filter((reader) => reader.kind === "column"),
-            ])
+          // retype's USING, and a generated column reading this type or a
+          // column of it blocks the retype or DROP TYPE, until its DROP
+          // EXPRESSION has run.
+          const becomePlain = [fact.id, ...dependentColumns]
+            .flatMap((ref) => sourceView.incomingEdges(ref).map((e) => e.from))
+            .concat(dependentColumns)
             .filter(
               (col) =>
+                col.kind === "column" &&
                 sourceView.get(col)?.payload["generatedExpr"] != null &&
                 view.get(col)?.payload["generatedExpr"] == null,
             );
