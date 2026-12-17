@@ -220,6 +220,12 @@ function stampViolations(action: Action, ctx: PlanContext): string[] {
         }
         break;
       }
+      case "ownerBridge":
+        expect(
+          subject.kind === "membership",
+          "owner bridge subject is not a membership",
+        );
+        break;
       case "defaultPrivileges":
         expect(
           subject.kind === "acl" || subject.kind === "defaultPrivilege",

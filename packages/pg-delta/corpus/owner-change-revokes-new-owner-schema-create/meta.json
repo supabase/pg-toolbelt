@@ -1,0 +1,5 @@
+{
+  "isolatedCluster": true,
+  "createroleApplier": true,
+  "forwardOnly": true
+}
