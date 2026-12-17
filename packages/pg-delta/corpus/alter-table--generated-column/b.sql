@@ -56,6 +56,12 @@ CREATE TABLE test_schema.moods (
   g test_schema.mood
 );
 CREATE VIEW test_schema.moods_v AS SELECT g::text AS g FROM test_schema.moods;
+CREATE FUNCTION test_schema.moods_f() RETURNS text LANGUAGE sql
+  BEGIN ATOMIC SELECT g::text FROM test_schema.moods LIMIT 1; END;
+CREATE TABLE test_schema.pinned (
+  a integer,
+  g integer
+);
 CREATE TABLE test_schema.to_mood (
   x integer,
   g test_schema.mood DEFAULT 'a'::test_schema.mood

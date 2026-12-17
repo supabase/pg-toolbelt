@@ -2512,14 +2512,15 @@ reads. Left as it is on main:
 
 #750 changes a STORED generated column that becomes plain in place with
 `DROP EXPRESSION`, which keeps its values. A same-plan enum value-set rebuild
-of its type, and a new table inheriting it from any ancestor, run after that
-`DROP EXPRESSION` on a required edge (`ActionSpec.afterRequired`): unlike a
+of its type or of a column it reads, and a new table inheriting it from any
+ancestor, run after that `DROP EXPRESSION` on a required edge
+(`ActionSpec.afterRequired`): unlike a
 plain `after` edge, a commit boundary or a new table's column order does not
 drop it, and a cycle fails the plan. A column the plan replaces has no
 `DROP EXPRESSION`, so neither the rebuild nor the new table waits for it and
 it keeps main's order. The rebuild also drops and recreates the views,
-materialized views, rules, policies and triggers on a column it retypes
-(#619). Left as a replace, as on main:
+materialized views, rules, policies, triggers and SQL-body (`BEGIN ATOMIC` /
+`RETURN`) routines on a column it retypes (#619). Left as a replace, as on main:
 
 - **A column that is also retyped is replaced.** `g text GENERATED ALWAYS AS
   (a::text) STORED` → `g integer` drops and re-adds `g`, so its values are
@@ -2534,6 +2535,12 @@ materialized views, rules, policies and triggers on a column it retypes
   `g`. In place, a same-plan redefinition of `s.co` drops it while the column
   still uses it; a plain column with a redefined collation fails the same way
   on main.
+- **A PG 14 expression that pins other objects is replaced.** PG 14 records a
+  generation expression's dependencies on the column, and `DROP EXPRESSION`
+  removes only those on columns: `g int GENERATED ALWAYS AS (s.f(a)) STORED`
+  → `g int` with `s.f` dropped in the same plan would drop `g` with it, so
+  `_exprPins` keeps main's replace. Keeping values needs those rows gone, which
+  no DDL does on PG 14.
 - **An expression change stays a replace on PG 17+.** `g int GENERATED ALWAYS
   AS (a + 1) STORED` → `(a + 2)` plans `DROP COLUMN` + `ADD COLUMN`.
   `SET EXPRESSION` is PG 17+ only, and rule callbacks get no server major.
@@ -2579,3 +2586,10 @@ Fail at apply, because a plain column fails the same way on main:
   s."switch"`: `DROP TYPE` runs while the column still uses it (`cannot drop
   type s.switch because other objects depend on it`). The column's type text
   does not change, so nothing replaces it.
+
+Fail at plan time:
+
+- **A renamed policy or generated column on a retyped column.** Main fails at
+  apply (`used in a policy definition` / `used by a generated column`); here
+  the rebuild's ordering makes it a plan-time cycle. A renamed view cycles on
+  main too.

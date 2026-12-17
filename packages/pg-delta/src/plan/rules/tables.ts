@@ -521,8 +521,9 @@ export const tableRules: Record<string, KindRules> = {
           return specs;
         },
         // PostgreSQL rejects ALTER COLUMN … TYPE while a view, rule,
-        // policy, or trigger references the column (0A000). Those dependents
-        // must be dropped before the alter and recreated after; indexes and
+        // policy, trigger, or SQL-standard routine body references the
+        // column (0A000). Those dependents must be dropped before the alter
+        // and recreated after; indexes and
         // constraints are NOT force-rebuilt (PG rebuilds them itself, and
         // dropping a PK with dependent FKs would cascade harmfully). A column
         // that depends on a column is a generated column reading it (PG14
@@ -535,6 +536,8 @@ export const tableRules: Record<string, KindRules> = {
           "rule",
           "policy",
           "trigger",
+          "function",
+          "procedure",
           "column",
         ],
       },
@@ -630,13 +633,16 @@ export const tableRules: Record<string, KindRules> = {
         // the column still uses it). So is a column another table of its
         // inheritance tree declares too, or whose descendant has its own
         // expression: DROP EXPRESSION recurses into it, and the declarations
-        // and that expression's inputs change apart.
+        // and that expression's inputs change apart. So is a PG14 column whose
+        // expression uses an object that is not built in, other than its type
+        // (`_exprPins`): DROP EXPRESSION leaves that pg_depend row on it.
         replaceWhen: (_from, to, fact, attrs) =>
           to != null ||
           attrs.has("type") ||
           p(fact, "collation") != null ||
           p(fact, "identity") != null ||
           p(fact, "_redeclared") === true ||
+          p(fact, "_exprPins") === true ||
           p(fact, "_generatedOverride") === true,
         alter: (fact, _from, _to, _view, sourceView) => {
           const { schema, table, column } = columnRef(fact);

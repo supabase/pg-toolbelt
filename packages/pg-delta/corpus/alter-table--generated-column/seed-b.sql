@@ -20,3 +20,4 @@ INSERT INTO test_schema.e_parent2 (a, g) VALUES (10, 12);
 INSERT INTO test_schema.e_mid1 (a, g) VALUES (20, 21);
 INSERT INTO test_schema.e_mid2 (a, g) VALUES (20, 22);
 INSERT INTO test_schema.parts (a, g) VALUES (10, 11);
+INSERT INTO test_schema.pinned (a, g) VALUES (NULL, NULL);

@@ -43,6 +43,16 @@ CREATE TABLE test_schema.moods (
   g test_schema.mood GENERATED ALWAYS AS ('a'::test_schema.mood) STORED
 );
 CREATE VIEW test_schema.moods_v AS SELECT g::text AS g FROM test_schema.moods;
+CREATE FUNCTION test_schema.moods_f() RETURNS text LANGUAGE sql
+  BEGIN ATOMIC SELECT g::text FROM test_schema.moods LIMIT 1; END;
+-- PG14 keeps the expression's dependency on plus_one on the column after
+-- DROP EXPRESSION, so dropping plus_one would drop g with it.
+CREATE FUNCTION test_schema.plus_one(integer) RETURNS integer
+  IMMUTABLE LANGUAGE sql AS 'SELECT $1 + 1';
+CREATE TABLE test_schema.pinned (
+  a integer,
+  g integer GENERATED ALWAYS AS (test_schema.plus_one(a)) STORED
+);
 CREATE TABLE test_schema.to_mood (
   x integer,
   g text GENERATED ALWAYS AS ('a'::text) STORED

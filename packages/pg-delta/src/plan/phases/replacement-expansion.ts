@@ -12,7 +12,12 @@ import type { Delta } from "../../core/diff.ts";
 import type { Fact, FactBase } from "../../core/fact.ts";
 import { encodeId, encodeIdMemo, type StableId } from "../../core/stable-id.ts";
 import { stronglyConnectedComponents } from "../graph.ts";
-import { cascadesToChildren, isRebuildable, ruleFlag } from "../rule-flags.ts";
+import {
+  cascadesToChildren,
+  isRebuildable,
+  retypeBlockers,
+  ruleFlag,
+} from "../rule-flags.ts";
 import type { ReplaceRootChange, RulesForId } from "../rules.ts";
 
 export interface ReplacementExpansionInput {
@@ -264,15 +269,9 @@ export function expandReplacements(
               .outgoingEdges(edge.from)
               .some((e) => encodeIdMemo(e.to) === toKey)
           ) {
-            const kinds = Object.values(rulesForId(dependent.id).attributes)
-              .flatMap((rule) => {
-                const list =
-                  typeof rule === "object"
-                    ? rule.rebuildsDependents?.(null, null)
-                    : undefined;
-                return Array.isArray(list) ? list : [];
-              })
-              .filter(isRebuildable);
+            const kinds = [...retypeBlockers(dependent.id.kind)].filter(
+              isRebuildable,
+            );
             if (kinds.length > 0) {
               rebuildSeeds.set(fromKey, new Set(kinds));
               relayed.add(fromKey);

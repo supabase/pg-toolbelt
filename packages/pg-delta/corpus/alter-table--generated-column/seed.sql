@@ -16,3 +16,5 @@ INSERT INTO test_schema.e_parent2 (a) VALUES (10);
 INSERT INTO test_schema.e_mid1 (a) VALUES (20);
 INSERT INTO test_schema.e_mid2 (a) VALUES (20);
 INSERT INTO test_schema.parts (a) VALUES (10);
+-- a NULL input keeps g NULL, so the PG14 re-add matches
+INSERT INTO test_schema.pinned (a) VALUES (NULL);

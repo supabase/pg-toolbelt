@@ -166,6 +166,16 @@ const COLUMNS_SQL = `
               AND d.deptype = 'i' AND sc.relkind = 'S'
             LIMIT 1) AS identity_sequence_acl,
            NULLIF(a.attgenerated, '') AS generated,
+           -- PG14 records a generation expression's dependencies on the
+           -- column, and DROP EXPRESSION drops only those on its table's
+           -- columns; one on its own type is harmless
+           EXISTS (SELECT 1 FROM pg_depend d
+             WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+               AND d.objsubid = a.attnum AND d.deptype = 'a'
+               AND NOT (d.refclassid = 'pg_class'::regclass
+                        AND d.refobjid = c.oid AND d.refobjsubid <> 0)
+               AND NOT (d.refclassid = 'pg_type'::regclass
+                        AND d.refobjid = a.atttypid)) AS expr_pins,
            -- Postgres records each partition key column as an internal
            -- dependency of its own table. This covers plain key columns and
            -- columns used in a key expression. The check walks the whole
@@ -288,6 +298,7 @@ export const columnsFamily: CatalogFamily = {
               ? { _generatedOverride: true }
               : {}),
             ...(row["redeclared"] === true ? { _redeclared: true } : {}),
+            ...(row["expr_pins"] === true ? { _exprPins: true } : {}),
             // Planner-only (plan/rules/tables.ts); absent unless the type is
             // built in or sits in its extension's schema (an array goes by
             // its element). The `_` prefix keeps both out of the hash and diff.

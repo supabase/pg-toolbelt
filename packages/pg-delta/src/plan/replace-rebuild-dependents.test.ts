@@ -201,44 +201,61 @@ describe("partitionKey replace rebuilds non-child dependents", () => {
 
 describe("enum rebuild retypes surviving columns", () => {
   const mood: StableId = { kind: "type", schema: "s1", name: "mood" };
+  const flagType: StableId = { kind: "type", schema: "s1", name: "zflag" };
+  const fn: Fact = {
+    id: { kind: "function", schema: "s1", name: "f", args: [] },
+    parent: s1,
+    payload: {
+      def: "CREATE FUNCTION s1.f() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT id::text FROM s1.parent; END",
+    },
+  };
   const state = (
     values: string[],
     generatedExpr: string | null,
     reader = false,
+    flags = ["n", "m"],
   ) => {
     const id = col(colId, "s1.mood", 1);
     const facts: Fact[] = [
       ...schemas,
       { id: parent, parent: s1, payload: tablePayload(null) },
       { id: mood, parent: s1, payload: { variant: "enum", values } },
+      { id: flagType, parent: s1, payload: { variant: "enum", values: flags } },
       { ...id, payload: { ...id.payload, generatedExpr } },
       { ...viewFact, payload: { def: "SELECT id::text FROM s1.parent" } },
+      fn,
     ];
     const edges: DependencyEdge[] = [
       viewOnCol,
       { from: colId, to: mood, kind: "depends" },
+      { from: fn.id, to: colId, kind: "depends" },
     ];
     if (reader) {
-      const flag = col(colCreated, "boolean", 2);
-      flag.payload["generatedExpr"] = "(id IS NULL)";
+      const flag = col(colCreated, "s1.zflag", 2);
+      flag.payload["generatedExpr"] = "'n'::s1.zflag";
       facts.push(flag);
-      edges.push({ from: colCreated, to: colId, kind: "depends" });
+      edges.push(
+        { from: colCreated, to: colId, kind: "depends" },
+        { from: colCreated, to: flagType, kind: "depends" },
+      );
     }
     return buildFactBase(facts, edges);
   };
 
   for (const expr of [null, "'a'::s1.mood"]) {
-    test(`rebuilds an unchanged view around the retype (expression: ${expr})`, () => {
+    test(`rebuilds an unchanged view and SQL-body function around the retype (expression: ${expr})`, () => {
       const before = state(["a", "b", "c"], expr);
       const after = state(["a", "b"], null);
       const sql = plan(before, after).actions.map((a) => a.sql);
-      const drop = sql.findIndex((s) => s.startsWith("DROP VIEW"));
       const cast = sql.findIndex((s) => s.includes(" USING "));
-      expect(drop).toBeGreaterThanOrEqual(0);
-      expect(cast).toBeGreaterThan(drop);
-      expect(sql.findIndex((s) => s.startsWith("CREATE VIEW"))).toBeGreaterThan(
-        cast,
-      );
+      for (const kind of ["VIEW", "FUNCTION"]) {
+        const drop = sql.findIndex((s) => s.startsWith(`DROP ${kind}`));
+        expect(drop).toBeGreaterThanOrEqual(0);
+        expect(cast).toBeGreaterThan(drop);
+        expect(
+          sql.findIndex((s) => s.startsWith(`CREATE ${kind}`)),
+        ).toBeGreaterThan(cast);
+      }
       expect(sql.some((s) => s.includes("DROP COLUMN"))).toBe(false);
       if (expr)
         expect(
@@ -253,9 +270,13 @@ describe("enum rebuild retypes surviving columns", () => {
 
   test("keeps a generated reader that becomes plain", () => {
     const before = state(["a", "b"], null, true);
-    const after = state(["a"], null);
-    const plain = col(colCreated, "boolean", 2);
-    const desired = buildFactBase([...after.facts(), plain], [...after.edges]);
+    // the reader's own enum gains a value, which delays its DROP EXPRESSION
+    const after = state(["a"], null, false, ["n", "m", "o"]);
+    const plain = col(colCreated, "s1.zflag", 2);
+    const desired = buildFactBase(
+      [...after.facts(), plain],
+      [...after.edges, { from: colCreated, to: flagType, kind: "depends" }],
+    );
     const sql = plan(before, desired).actions.map((a) => a.sql);
     expect(sql.some((s) => s.includes("DROP COLUMN"))).toBe(false);
     const cast = sql.findIndex((s) => s.includes(" USING "));
@@ -264,18 +285,51 @@ describe("enum rebuild retypes surviving columns", () => {
     );
   });
 
+  test("adds a new generated reader after the cast", () => {
+    const sql = plan(
+      state(["a", "b"], null),
+      state(["a"], null, true),
+    ).actions.map((a) => a.sql);
+    const cast = sql.findIndex((s) => s.includes(" USING "));
+    expect(cast).toBeGreaterThanOrEqual(0);
+    expect(sql.findIndex((s) => s.includes("ADD COLUMN"))).toBeGreaterThan(
+      cast,
+    );
+  });
+
+  test("plans a renamed CHECK on the cast column without a cycle", () => {
+    const withCheck = (values: string[], name: string) => {
+      const base = state(values, null);
+      const check: Fact = {
+        id: { kind: "constraint", schema: "s1", table: "parent", name },
+        parent,
+        payload: {
+          def: "CHECK ((id IS NOT NULL))",
+          type: "c",
+          validated: true,
+        },
+      };
+      return buildFactBase(
+        [...base.facts(), check],
+        [...base.edges, { from: check.id, to: colId, kind: "depends" }],
+      );
+    };
+    const sql = plan(
+      withCheck(["a", "b", "c"], "old_ck"),
+      withCheck(["a", "b"], "new_ck"),
+      {
+        renames: "auto",
+      },
+    ).actions.map((a) => a.sql);
+    expect(sql.some((s) => s.includes("RENAME CONSTRAINT"))).toBe(true);
+    expect(sql.some((s) => s.includes(" USING "))).toBe(true);
+  });
+
   test("rebuilds every dependent of a column whose table is recreated", () => {
     const dflt: Fact = {
       id: { kind: "default", schema: "s1", table: "parent", name: "id" },
       parent: colId,
       payload: { expr: "'a'::s1.mood" },
-    };
-    const fn: Fact = {
-      id: { kind: "function", schema: "s1", name: "f", args: [] },
-      parent: s1,
-      payload: {
-        def: "CREATE FUNCTION s1.f() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT id::text FROM s1.parent; END",
-      },
     };
     const state = (values: string[], partitionKey: string | null) =>
       buildFactBase(

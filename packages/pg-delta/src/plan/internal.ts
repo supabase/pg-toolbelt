@@ -23,7 +23,7 @@ import { type ApplierCapability, canSetOwner } from "../policy/capability.ts";
 import type { AssumedDefaultGrant } from "../policy/policy.ts";
 import { extensionMemberClosure } from "../policy/view.ts";
 import type { Action, SafetyReport } from "./plan.ts";
-import { isMetadataKind, ruleFlag } from "./rule-flags.ts";
+import { isMetadataKind, retypeBlockers, ruleFlag } from "./rule-flags.ts";
 import { defaultRulesForId, type FoldHint, type RulesForId } from "./rules.ts";
 import { renderGrantSql, renderRevokeAllSql } from "./rules/helpers.ts";
 import { SCHEMA_WEIGHT, schemaCreateSql } from "./rules/schemas.ts";
@@ -600,7 +600,8 @@ export function buildActionGraph(
   });
 
   // a column an alter retypes (the enum value-set rebuild's ALTER COLUMN …
-  // TYPE) sheds its dependents before, and gets them back after
+  // TYPE) sheds what blocks a retype before, and gets it back after; the
+  // constraints and indexes on it PostgreSQL rebuilds itself
   actions.forEach((action, index) => {
     if (
       action.verb !== "alter" ||
@@ -618,13 +619,16 @@ export function buildActionGraph(
         !source.outgoingEdges(id).some((e) => encodeId(e.to) === subjectKey)
       )
         continue;
+      const blockers = retypeBlockers(id.kind);
       for (const e of source.incomingEdgesByEncoded(key)) {
         const destroyer = destroyerOf.get(encodeId(e.from));
-        if (destroyer !== undefined) edges.push([destroyer, index]);
+        if (destroyer !== undefined && blockers.has(e.from.kind))
+          edges.push([destroyer, index]);
       }
       for (const e of desired.incomingEdgesByEncoded(key)) {
         const producer = producerOf.get(encodeId(e.from));
-        if (producer !== undefined) edges.push([index, producer]);
+        if (producer !== undefined && blockers.has(e.from.kind))
+          edges.push([index, producer]);
       }
     }
   });
