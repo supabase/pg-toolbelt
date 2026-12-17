@@ -3,13 +3,11 @@
  * (bare image + the committed base-init fixture), applied as `postgres`.
  * Gated on `runSupabaseBareTests`.
  *
- * - #629: a new table in a user schema keeps the grants postgres's default
- *   privileges gave it at creation, because the plan predicts the desired
- *   owner's implicit grants instead of the creating role's.
- * - #630: every `schema apply` on an unchanged database plans
- *   `ALTER DEFAULT PRIVILEGES ... GRANT EXECUTE ON FUNCTIONS TO PUBLIC`: the
- *   base-init `{postgres=X/postgres}` entry in `public` is read as "PUBLIC lost
- *   EXECUTE", and the co-located shadow has no such entry.
+ * - #629: a new table in a user schema must not keep a grant that postgres's
+ *   default privileges give it at creation when the desired table lacks it.
+ * - #630: `schema apply` on an unchanged database must plan nothing; the
+ *   base-init `{postgres=X/postgres}` default-privilege entry in `public` used
+ *   to be read as "PUBLIC lost EXECUTE".
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import pg from "pg";
@@ -53,11 +51,10 @@ describe.skipIf(!runSupabaseBareTests)(
   "supabase profile: default privileges on a full-stack database",
   () => {
     // https://github.com/supabase/pg-toolbelt/issues/629
-    // Pins the bug: the new table keeps service_role's SELECT from postgres's
-    // default privilege (REVOKE ALL FROM postgres + GRANT ... TO postgres is
-    // planned instead of REVOKE SELECT FROM service_role). The assertion must
-    // flip to `false` with the fix.
-    test("a new user-schema table keeps the default-privilege grant it should not have", async () => {
+    // The default privilege is set after the desired table exists, so the
+    // desired table has no service_role grant; the plan's CREATE (as postgres)
+    // picks one up and must revoke it.
+    test("a new user-schema table drops the default-privilege grant it should not have", async () => {
       const [source, desired] = await Promise.all([fullStack(), fullStack()]);
       await source.query(`
         CREATE SCHEMA app;
@@ -84,17 +81,17 @@ describe.skipIf(!runSupabaseBareTests)(
       });
       expect(report.status).toBe("applied");
 
-      const { rows } = await source.query<{ can: boolean }>(
-        `SELECT has_table_privilege('service_role', 'app.t', 'SELECT') AS can`,
-      );
-      expect(rows[0]!.can).toBe(true);
+      const canSelect = `SELECT has_table_privilege('service_role', 'app.t', 'SELECT') AS can`;
+      const [applied, wanted] = await Promise.all([
+        source.query<{ can: boolean }>(canSelect),
+        desired.query<{ can: boolean }>(canSelect),
+      ]);
+      expect(wanted.rows[0]!.can).toBe(false);
+      expect(applied.rows[0]!.can).toBe(false);
     }, 300_000);
 
     // https://github.com/supabase/pg-toolbelt/issues/630
-    // Pins the bug: the unchanged database plans a GRANT EXECUTE ON FUNCTIONS
-    // TO PUBLIC default privilege on every run. The assertion must flip to
-    // `toEqual([])` with the fix.
-    test("schema apply on an unchanged database plans a default-privilege grant", async () => {
+    test("schema apply on an unchanged database plans no default-privilege change", async () => {
       const target = await startStandaloneSupabase();
       stacks.push(target);
       const admin = new pg.Pool({ connectionString: target.connectionUri() });
@@ -126,11 +123,7 @@ describe.skipIf(!runSupabaseBareTests)(
             seedAssumedSchemas: true,
           },
         );
-        expect(planned.plan.actions.map((a) => a.sql)).toEqual([
-          expect.stringContaining(
-            'ALTER DEFAULT PRIVILEGES FOR ROLE "postgres" IN SCHEMA "public" GRANT EXECUTE ON FUNCTIONS TO PUBLIC',
-          ),
-        ]);
+        expect(planned.plan.actions.map((a) => a.sql)).toEqual([]);
       } finally {
         await shadowPg.end();
         await shadow.cleanup();
