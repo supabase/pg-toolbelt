@@ -107,9 +107,16 @@ export class Cluster {
     return this.#pgMajor;
   }
 
-  async createDb(prefix = "t"): Promise<TestDb> {
+  async createDb(
+    prefix = "t",
+    options: { template?: string; owner?: string } = {},
+  ): Promise<TestDb> {
     const name = `${prefix}_${dbCounter++}`;
-    await this.adminPool.query(`CREATE DATABASE "${name}"`);
+    const template =
+      options.template === undefined ? "" : ` TEMPLATE "${options.template}"`;
+    const owner =
+      options.owner === undefined ? "" : ` OWNER "${options.owner}"`;
+    await this.adminPool.query(`CREATE DATABASE "${name}"${template}${owner}`);
     return this.#makeDb(name);
   }
 
@@ -324,8 +331,10 @@ async function systemIdentifier(cluster: Cluster): Promise<string> {
  *  makes every isolated-shadow test fail while all other pair tests pass.
  *  Verify distinctness and restart the second cluster on collision (a retry
  *  initdb runs at a later wall-clock second, so one retry suffices). */
-async function startDistinctLineagePair(): Promise<[Cluster, Cluster]> {
-  const [first, second] = await Promise.all([startCluster(), startCluster()]);
+export async function startDistinctLineagePair(
+  start: () => Promise<Cluster> = startCluster,
+): Promise<[Cluster, Cluster]> {
+  const [first, second] = await Promise.all([start(), start()]);
   let candidate = second;
   for (let attempt = 0; ; attempt++) {
     const [firstId, candidateId] = await Promise.all([
@@ -335,11 +344,11 @@ async function startDistinctLineagePair(): Promise<[Cluster, Cluster]> {
     if (firstId !== candidateId) return [first, candidate];
     if (attempt >= 2) {
       throw new Error(
-        "isolatedClusterPair: clusters share a system_identifier after 3 attempts",
+        "startDistinctLineagePair: clusters share a system_identifier after 3 attempts",
       );
     }
     await candidate.stop();
-    candidate = await startCluster();
+    candidate = await start();
   }
 }
 
@@ -362,12 +371,11 @@ export async function createTestDb(prefix = "t"): Promise<TestDb> {
 }
 
 /**
- * Start a Supabase-image cluster (`supabase/postgres`, which ships pg_partman /
- * pgmq / pg_cron). Used by extension-intent integration tests; the image is
- * heavy, so this is a separate lazy singleton from the stock alpine cluster.
- * Connects as `supabase_admin`; databases are the isolation unit, as usual.
+ * Start a new Supabase-image cluster (`supabase/postgres`, which ships
+ * pg_partman / pgmq / pg_cron) on each call; `supabaseCluster()` is the shared
+ * singleton. Connects as `supabase_admin`; databases are the isolation unit.
  */
-async function startSupabaseCluster(
+export async function startSupabaseCluster(
   image: string = SUPABASE_IMAGE,
 ): Promise<Cluster> {
   const container = await new GenericContainer(image)
