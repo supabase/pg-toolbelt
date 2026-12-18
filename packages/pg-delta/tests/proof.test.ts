@@ -678,6 +678,36 @@ describe("plan: generated column kind change", () => {
       await Promise.all([source.drop(), desired.drop()]);
     }
   }, 60_000);
+
+  // Before 14.24, 15.19, 16.15, 17.11 and 18.6, DROP EXPRESSION fails
+  // with "must be applied to child tables too" on a tree more than one level
+  // deep, so the column is replaced as on main.
+  test("STORED to plain replaces the column of a three-level tree", async () => {
+    const cluster = await sharedCluster();
+    const source = await cluster.createDb("proof_plain_deep_src");
+    const desired = await cluster.createDb("proof_plain_deep_dst");
+    try {
+      const ddl = (generated: string) => `CREATE SCHEMA app;
+        CREATE TABLE app.p (a integer, g integer${generated}) PARTITION BY RANGE (a);
+        CREATE TABLE app.m PARTITION OF app.p DEFAULT PARTITION BY RANGE (a);
+        CREATE TABLE app.h PARTITION OF app.m DEFAULT;
+        CREATE TABLE app.i (a integer, g integer${generated});
+        CREATE TABLE app.i_m () INHERITS (app.i);
+        CREATE TABLE app.i_h () INHERITS (app.i_m);`;
+      await source.pool.query(ddl(" GENERATED ALWAYS AS (a + 1) STORED"));
+      await desired.pool.query(ddl(""));
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const p = plan(s.factBase, d.factBase);
+      expect(p.actions.map((a) => a.sql).join("\n")).not.toContain(
+        "DROP EXPRESSION",
+      );
+      const verdict = await provePlan(p, source.pool, d.factBase);
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
 });
 
 describe("proof: auto-seed data preservation", () => {
