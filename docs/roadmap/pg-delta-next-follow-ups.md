@@ -2507,3 +2507,113 @@ reads. Left as it is on main:
   proof reports `replicaIdentityIndex` drift. A generated column expression
   change does the same on main. A fix re-emits `REPLICA IDENTITY USING INDEX`
   after a designated index is recreated, on the shared rebuild path.
+
+## CLI-3336 / PR #750 (issue #693) review triage — stored generated column to plain
+
+#750 changes a STORED generated column that becomes plain in place with
+`DROP EXPRESSION`, which keeps its values. A same-plan enum value-set rebuild
+of its type or of a column it reads, and a new table inheriting it from any
+ancestor, run after that `DROP EXPRESSION` on a required edge
+(`ActionSpec.afterRequired`): unlike a
+plain `after` edge, a commit boundary or a new table's column order does not
+drop it, and a cycle fails the plan. A column the plan replaces has no
+`DROP EXPRESSION`, so neither the rebuild nor the new table waits for it and
+it keeps main's order. The rebuild also drops and recreates the views,
+materialized views, rules, policies, triggers and SQL-body (`BEGIN ATOMIC` /
+`RETURN`) routines on a column it retypes (#619). Left as a replace, as on main:
+
+- **A column that is also retyped is replaced.** `g text GENERATED ALWAYS AS
+  (a::text) STORED` → `g integer` drops and re-adds `g`, so its values are
+  lost. In place, the retype and a new default follow the old expression's
+  dependencies: a default on an enum created in the same plan runs before
+  `CREATE TYPE`, and an int → enum retype hops through `text` when the old
+  expression read an enum, bypassing a user-defined cast. Keeping values needs
+  the default ordered after the retype, and the hop decided from the column's
+  declared source type.
+- **A column with an explicit collation is replaced.** `g text COLLATE s.co
+  GENERATED ALWAYS AS (a) STORED` → `g text COLLATE s.co` drops and re-adds
+  `g`. In place, a same-plan redefinition of `s.co` drops it while the column
+  still uses it; a plain column with a redefined collation fails the same way
+  on main.
+- **A PG 14 expression that pins other objects is replaced.** PG 14 records a
+  generation expression's dependencies on the column, and `DROP EXPRESSION`
+  removes only those on its table's columns: `g int GENERATED ALWAYS AS
+  (s.f(a)) STORED` → `g int` with `s.f` dropped in the same plan would drop
+  `g` with it, and so would a later plain `DROP TYPE` of the enum in `g
+  s.mood GENERATED ALWAYS AS ('a'::s.mood) STORED`. `_exprPins` keeps main's
+  replace, its own type included. A same-type `ALTER COLUMN … TYPE` after
+  `DROP EXPRESSION` clears an own-type (or own-collation) row and keeps the
+  values, as the enum rebuild's cast does; any other row makes that `ALTER`
+  fail (`found
+  unexpected dependency for column`), and no DDL removes those on PG 14.
+  Unpinned built-in objects count too: `to_tsvector('english', a)` pins the
+  `english` configuration, and an ICU collation pins its collation.
+- **A tree more than one level deep is replaced.** `p (a int, g int
+  GENERATED ALWAYS AS (a + 1) STORED) PARTITION BY RANGE (a)`, `m PARTITION
+  OF p DEFAULT PARTITION BY RANGE (a)`, `h PARTITION OF m DEFAULT` → `g int`
+  drops and re-adds `g` (`_deepTree`), and so does a three-level INHERITS
+  tree, even when the plan drops `h`. Before 14.24, 15.19, 16.15, 17.11 and
+  18.6, `DROP EXPRESSION` on `p` fails with `must be applied to child tables
+  too` (reproduced on 15.13, 16.9, 17.5, 17.10 and 18.4). Keeping values on
+  fixed minors needs extraction to flag only affected minors from
+  `ctx.serverVersionNum`, as subscriptions carry `_serverMajor`.
+- **An expression change stays a replace on PG 17+.** `g int GENERATED ALWAYS
+  AS (a + 1) STORED` → `(a + 2)` plans `DROP COLUMN` + `ADD COLUMN`.
+  `SET EXPRESSION` is PG 17+ only, and column facts carry no server major.
+- **Inheritance shapes keep main's lossy replace.** `p (a int, g int GENERATED
+  ALWAYS AS (a + 1) STORED)`, `c (g int) INHERITS (p)` → `g int` on both
+  drops and re-adds both columns (`_redeclared`). So does a child's or
+  partition's own expression on an inherited column (`_generatedOverride`):
+  - PG 17+ INHERITS: `p (g int GENERATED ALWAYS AS (1) STORED)`, `c (x int)
+    INHERITS (p)`, `ALTER TABLE c ALTER COLUMN g SET EXPRESSION AS (x + 1)` →
+    `p (g int)`, `c () INHERITS (p)`.
+  - PG 16+ partition: `p (a int, v int GENERATED ALWAYS AS (a * 2) STORED)
+    PARTITION BY RANGE (a)`, `p1 PARTITION OF p (v WITH OPTIONS GENERATED
+    ALWAYS AS (a * 3) STORED) FOR VALUES FROM (0) TO (100)` → `v int` on both.
+
+  If the column is NOT NULL, the replace re-adds it with no default and fails
+  on a populated table, as on main. `DROP EXPRESSION` recurses through the
+  tree, so keeping values needs each child's ADD / DROP / retype ordered after
+  the ancestor's `DROP EXPRESSION`, and the child expression's `pg_depend`
+  inputs in that action's releases (a column the child does not declare is no
+  fact today).
+- **Retyping an input while its reader becomes plain replaces the reader.**
+  `s.t (a int, v int GENERATED ALWAYS AS (a * 2) STORED)` → `(a bigint, v
+  int)` plans `DROP COLUMN v`, `ADD COLUMN v integer`, then the retype of `a`
+  (#738 `rebuildsDependents`), so `v` loses its values. `DROP EXPRESSION`
+  before the retype would keep them. No corpus scenario covers this shape.
+
+Fail at apply, because a plain column fails the same way on main:
+
+- **A generated reader of a column whose enum is rebuilt.** `s.t (g s.mood,
+  h bool GENERATED ALWAYS AS (g IS NULL) STORED)` with `s.mood` shrinking:
+  `cannot alter type of a column used by a generated column`, on main too.
+  The rebuild leaves `h` alone: replacing it around the retype would empty it
+  when it becomes plain in the same plan, and reset a child's own expression.
+- **`NOT NULL DEFAULT` over stored NULLs.** `g int GENERATED ALWAYS AS (a +
+  1) STORED` with a NULL `a` row → `g int NOT NULL DEFAULT 0`: the NULL
+  stays, so `SET NOT NULL` fails. Main applies by re-adding `g` as `0` on
+  every row, which its own data proof rejects. Keeping the non-NULL values
+  needs an explicit `UPDATE … SET g = DEFAULT WHERE g IS NULL` before `SET
+  NOT NULL`, a data write the planner does not emit today.
+- **A blocker whose `DROP` waits on a later alter.** The rebuild orders a
+  blocker's `DROP` before its cast only, and nothing but emission order keeps
+  the old enum's `DROP TYPE` after the cast. `u.g z_flag GENERATED ALWAYS AS
+  (CASE WHEN s.f() THEN 'n'::z_flag ELSE 'm'::z_flag END) STORED` becoming
+  plain, with `s.f()` a SQL-body function reading a column whose enum shrinks
+  and `z_flag` gaining a value, runs `DROP TYPE` before the cast; main fails
+  it too (`used by a function or procedure`). A required edge from each cast
+  to the rebuild's `DROP TYPE` fixes it.
+- **An enum replaced by a same-named domain.** `s."switch" AS ENUM
+  ('a','b')`, `s.t (x int, g s."switch" GENERATED ALWAYS AS
+  ('a'::s."switch") STORED)` → `CREATE DOMAIN s."switch" AS text`, `g
+  s."switch"`: `DROP TYPE` runs while the column still uses it (`cannot drop
+  type s.switch because other objects depend on it`). The column's type text
+  does not change, so nothing replaces it.
+
+Fail at plan time:
+
+- **A renamed policy or generated column on a retyped column.** Main fails at
+  apply (`used in a policy definition` / `used by a generated column`); here
+  the rebuild's ordering makes it a plan-time cycle. A renamed view cycles on
+  main too.

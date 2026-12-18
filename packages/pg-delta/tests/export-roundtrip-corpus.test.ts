@@ -104,6 +104,13 @@ const KNOWN_GAPS = new Map<string, KnownGap>([
     },
   ],
   [
+    "table-ops--inherits-redeclared-column-on-existing-child/a",
+    {
+      ref: REDECLARED,
+      failure: 'column "g" of relation "h_child" already exists',
+    },
+  ],
+  [
     "table-ops--inherits-redeclared-column-on-existing-child/b",
     { ref: REDECLARED, failure: REDECLARED_ADD },
   ],

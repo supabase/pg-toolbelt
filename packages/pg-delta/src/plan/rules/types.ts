@@ -111,6 +111,7 @@ export const typeRules: Record<string, KindRules> = {
   type: {
     weight: 7,
     cascadesToChildren: true,
+    retypesColumns: true,
     namesRelation: (fact) => p(fact, "variant") === "composite",
     defaclObjtype: "T", // ALTER DEFAULT PRIVILEGES … ON TYPES
     rename: renameRule((fact) => {
@@ -403,6 +404,25 @@ export const typeRules: Record<string, KindRules> = {
             });
           }
           specs.push({ sql: `DROP TYPE ${rel(id.schema, tmp)}` });
+          // A STORED column of this type that becomes plain rejects the
+          // retype's USING, and a generated column reading this type or a
+          // column of it blocks the retype or DROP TYPE, until its DROP
+          // EXPRESSION has run.
+          const becomePlain = [fact.id, ...dependentColumns]
+            .flatMap((ref) => sourceView.incomingEdges(ref).map((e) => e.from))
+            .concat(dependentColumns)
+            .filter(
+              (col) =>
+                col.kind === "column" &&
+                sourceView.get(col)?.payload["generatedExpr"] != null &&
+                view.get(col)?.payload["generatedExpr"] == null,
+            );
+          if (becomePlain.length > 0) {
+            for (const spec of specs) {
+              spec.after = becomePlain;
+              spec.afterRequired = true;
+            }
+          }
           return specs;
         },
         rebuildsDependents: (from, to) =>
