@@ -634,15 +634,18 @@ export const tableRules: Record<string, KindRules> = {
         // inheritance tree declares too, or whose descendant has its own
         // expression: DROP EXPRESSION recurses into it, and the declarations
         // and that expression's inputs change apart. So is a PG14 column whose
-        // expression uses an object that is not built in, its own type
-        // included (`_exprPins`): DROP EXPRESSION leaves that pg_depend row
-        // on it.
+        // expression depends on an unpinned object other than its table's
+        // columns, its own type included (`_exprPins`): DROP EXPRESSION
+        // leaves that pg_depend row on it. So is a column of a tree more than
+        // one level deep (`_deepTree`), where older minors reject DROP
+        // EXPRESSION.
         replaceWhen: (_from, to, fact, attrs) =>
           to != null ||
           attrs.has("type") ||
           p(fact, "collation") != null ||
           p(fact, "identity") != null ||
           p(fact, "_redeclared") === true ||
+          p(fact, "_deepTree") === true ||
           p(fact, "_exprPins") === true ||
           p(fact, "_generatedOverride") === true,
         alter: (fact, _from, _to, _view, sourceView) => {

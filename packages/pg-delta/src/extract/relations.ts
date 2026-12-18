@@ -223,6 +223,13 @@ const COLUMNS_SQL = `
              FROM kids k
              JOIN pg_attribute pa ON pa.attrelid = k.inhrelid
                AND pa.attname = a.attname AND pa.attislocal)) AS redeclared,
+           -- A child of the column's table has children of its own: DROP
+           -- EXPRESSION fails on such a tree before 14.24, 15.19, 16.15,
+           -- 17.11 and 18.6.
+           a.attgenerated <> '' AND EXISTS (
+             SELECT 1 FROM pg_inherits i
+             JOIN pg_inherits j ON j.inhparent = i.inhrelid
+             WHERE i.inhparent = c.oid) AS deep_tree,
            CASE WHEN a.attcollation <> t.typcollation THEN (
              SELECT quote_ident(cn.nspname) || '.' || quote_ident(co.collname)
              FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace
@@ -296,6 +303,7 @@ export const columnsFamily: CatalogFamily = {
               ? { _generatedOverride: true }
               : {}),
             ...(row["redeclared"] === true ? { _redeclared: true } : {}),
+            ...(row["deep_tree"] === true ? { _deepTree: true } : {}),
             ...(row["expr_pins"] === true ? { _exprPins: true } : {}),
             // Planner-only (plan/rules/tables.ts); absent unless the type is
             // built in or sits in its extension's schema (an array goes by

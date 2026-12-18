@@ -2542,12 +2542,24 @@ materialized views, rules, policies, triggers and SQL-body (`BEGIN ATOMIC` /
   `g` with it, and so would a later plain `DROP TYPE` of the enum in `g
   s.mood GENERATED ALWAYS AS ('a'::s.mood) STORED`. `_exprPins` keeps main's
   replace, its own type included. A same-type `ALTER COLUMN … TYPE` after
-  `DROP EXPRESSION` clears an own-type row and keeps the values, as the enum
-  rebuild's cast does; any other row makes that `ALTER` fail (`found
+  `DROP EXPRESSION` clears an own-type (or own-collation) row and keeps the
+  values, as the enum rebuild's cast does; any other row makes that `ALTER`
+  fail (`found
   unexpected dependency for column`), and no DDL removes those on PG 14.
+  Unpinned built-in objects count too: `to_tsvector('english', a)` pins the
+  `english` configuration, and an ICU collation pins its collation.
+- **A tree more than one level deep is replaced.** `p (a int, g int
+  GENERATED ALWAYS AS (a + 1) STORED) PARTITION BY RANGE (a)`, `m PARTITION
+  OF p DEFAULT PARTITION BY RANGE (a)`, `h PARTITION OF m DEFAULT` → `g int`
+  drops and re-adds `g` (`_deepTree`), and so does a three-level INHERITS
+  tree, even when the plan drops `h`. Before 14.24, 15.19, 16.15, 17.11 and
+  18.6, `DROP EXPRESSION` on `p` fails with `must be applied to child tables
+  too` (reproduced on 15.13, 16.9, 17.5, 17.10 and 18.4). Keeping values on
+  fixed minors needs extraction to flag only affected minors from
+  `ctx.serverVersionNum`, as subscriptions carry `_serverMajor`.
 - **An expression change stays a replace on PG 17+.** `g int GENERATED ALWAYS
   AS (a + 1) STORED` → `(a + 2)` plans `DROP COLUMN` + `ADD COLUMN`.
-  `SET EXPRESSION` is PG 17+ only, and rule callbacks get no server major.
+  `SET EXPRESSION` is PG 17+ only, and column facts carry no server major.
 - **Inheritance shapes keep main's lossy replace.** `p (a int, g int GENERATED
   ALWAYS AS (a + 1) STORED)`, `c (g int) INHERITS (p)` → `g int` on both
   drops and re-adds both columns (`_redeclared`). So does a child's or
