@@ -53,7 +53,7 @@ describe("column default shadow edges", () => {
     expect(edgeKeys).not.toContain(`${col} -> ${seq}`);
   });
 
-  test("generated column: dep is shadowed onto the column (no default fact)", async () => {
+  test("generated column: dep is shadowed onto the column without a dangling default edge (#728)", async () => {
     const cluster = await sharedCluster();
     const db = await cluster.createDb("gencol_generated");
     dbs.push(db);
@@ -64,7 +64,7 @@ describe("column default shadow edges", () => {
         g integer GENERATED ALWAYS AS (a + 1) STORED
       );
     `);
-    const { factBase } = await extract(db.pool);
+    const { factBase, diagnostics } = await extract(db.pool);
     const colG = encodeId({
       kind: "column",
       schema: "app",
@@ -84,5 +84,8 @@ describe("column default shadow edges", () => {
     expect(factBase.facts().some((f) => f.id.kind === "default")).toBe(false);
     // … so the base-column dep is shadowed onto the generated column
     expect(edgeKeys).toContain(`${colG} -> ${colA}`);
+    // The catalog's pg_attrdef is not a modeled default, so it must not
+    // produce a dangling edge alongside the real dependency.
+    expect(diagnostics.filter((d) => d.code === "dangling_edge")).toEqual([]);
   });
 });
