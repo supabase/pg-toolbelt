@@ -40,7 +40,9 @@ CREATE TYPE test_schema.separate AS ENUM ('x');
 CREATE TYPE test_schema.mood AS ENUM ('a', 'b', 'c');
 CREATE TABLE test_schema.moods (
   x integer,
-  g test_schema.mood GENERATED ALWAYS AS ('a'::test_schema.mood) STORED
+  h test_schema.mood,
+  g test_schema.mood GENERATED ALWAYS AS ('a'::test_schema.mood) STORED,
+  CHECK (g = h)
 );
 CREATE VIEW test_schema.moods_v AS SELECT g::text AS g FROM test_schema.moods;
 CREATE FUNCTION test_schema.moods_f() RETURNS text LANGUAGE sql
@@ -95,3 +97,9 @@ CREATE TABLE test_schema.parts (
 ) PARTITION BY RANGE (a);
 CREATE TABLE test_schema.parts_1 PARTITION OF test_schema.parts
   FOR VALUES FROM (0) TO (100);
+
+CREATE TABLE test_schema.gp_root (keep integer, a integer);
+CREATE TABLE test_schema.gp_mid () INHERITS (test_schema.gp_root);
+CREATE TABLE test_schema.gp_leaf (
+  g integer GENERATED ALWAYS AS (a + 1) STORED
+) INHERITS (test_schema.gp_mid);

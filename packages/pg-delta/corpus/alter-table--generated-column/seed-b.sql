@@ -11,7 +11,7 @@ INSERT INTO test_schema.drops (a, c) VALUES (10, 11);
 -- computes; retypes.g, new_default.g, to_mood.g and to_enum.g change type,
 -- so the proof checks only their row count
 INSERT INTO test_schema.retypes (a, g) VALUES (10, 10);
-INSERT INTO test_schema.moods (x, g) VALUES (1, 'a');
+INSERT INTO test_schema.moods (x, h, g) VALUES (1, 'a', 'a');
 INSERT INTO test_schema.to_mood (x, g) VALUES (1, 'a');
 INSERT INTO test_schema.new_default (id, g) VALUES (1, 'one');
 INSERT INTO test_schema.to_enum (a, g) VALUES ('x', 'one');
@@ -21,3 +21,5 @@ INSERT INTO test_schema.e_mid1 (a, g) VALUES (20, 21);
 INSERT INTO test_schema.e_mid2 (a, g) VALUES (20, 22);
 INSERT INTO test_schema.parts (a, g) VALUES (10, 11);
 INSERT INTO test_schema.pinned (a, g) VALUES (NULL, NULL);
+-- the reverse re-adds a as NULL, so g recomputes NULL
+INSERT INTO test_schema.gp_leaf (keep) VALUES (1);

@@ -2,7 +2,8 @@
 -- users gains generated full_name. These become plain via DROP EXPRESSION,
 -- keeping their values: drops.c, recollates.g (its input column recollated),
 -- moods.g (its enum shrinks in the same plan, moods_v is rebuilt around the
--- retype), e_parent1.g and e_parent2.g
+-- retype, which casts h and g in one statement for their CHECK), gp_leaf.g
+-- (its input column, dropped from the grandparent gp_root, goes after it), e_parent1.g and e_parent2.g
 -- (new e_child inherits both, new e_grandchild both through e_mid1/e_mid2),
 -- the partitioned parts.g and the foreign ft.g. separate's ADD VALUE commits
 -- the plan in more than one transaction.
@@ -53,7 +54,9 @@ CREATE TYPE test_schema.separate AS ENUM ('x', 'y');
 CREATE TYPE test_schema.mood AS ENUM ('a', 'b');
 CREATE TABLE test_schema.moods (
   x integer,
-  g test_schema.mood
+  h test_schema.mood,
+  g test_schema.mood,
+  CHECK (g = h)
 );
 CREATE VIEW test_schema.moods_v AS SELECT g::text AS g FROM test_schema.moods;
 CREATE FUNCTION test_schema.moods_f() RETURNS text LANGUAGE sql
@@ -109,3 +112,7 @@ CREATE TABLE test_schema.parts (
 ) PARTITION BY RANGE (a);
 CREATE TABLE test_schema.parts_1 PARTITION OF test_schema.parts
   FOR VALUES FROM (0) TO (100);
+
+CREATE TABLE test_schema.gp_root (keep integer);
+CREATE TABLE test_schema.gp_mid () INHERITS (test_schema.gp_root);
+CREATE TABLE test_schema.gp_leaf (g integer) INHERITS (test_schema.gp_mid);
