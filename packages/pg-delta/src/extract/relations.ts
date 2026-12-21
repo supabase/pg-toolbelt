@@ -169,11 +169,12 @@ const COLUMNS_SQL = `
            -- PG14 records a generation expression's dependencies on the
            -- column, and DROP EXPRESSION drops only those on its table's
            -- columns
-           EXISTS (SELECT 1 FROM pg_depend d
+           CASE WHEN a.attgenerated <> '' THEN EXISTS (SELECT 1 FROM pg_depend d
              WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
                AND d.objsubid = a.attnum AND d.deptype = 'a'
                AND NOT (d.refclassid = 'pg_class'::regclass
-                        AND d.refobjid = c.oid AND d.refobjsubid <> 0)) AS expr_pins,
+                        AND d.refobjid = c.oid AND d.refobjsubid <> 0))
+           ELSE false END AS expr_pins,
            -- Postgres records each partition key column as an internal
            -- dependency of its own table. This covers plain key columns and
            -- columns used in a key expression. The check walks the whole

@@ -101,6 +101,8 @@ export type AttributeRule =
         to: PayloadValue,
         view: FactView,
         sourceView: FactView,
+        /** true for an id this plan creates (or recreates) */
+        created?: (id: StableId) => boolean,
       ) => ActionSpec | ActionSpec[];
       /** When this transition force-rebuilds surviving dependents (drop +
        *  recreate around the alter):

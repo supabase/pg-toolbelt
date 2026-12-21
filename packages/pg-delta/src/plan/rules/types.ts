@@ -207,7 +207,7 @@ export const typeRules: Record<string, KindRules> = {
     },
     attributes: {
       values: {
-        alter: (fact, from, to, view, sourceView) => {
+        alter: (fact, from, to, view, sourceView, created) => {
           const id = fact.id as { schema: string; name: string };
           const relName = rel(id.schema, id.name);
           const oldValues = (from as string[] | null) ?? [];
@@ -375,30 +375,46 @@ export const typeRules: Record<string, KindRules> = {
                 ? -1
                 : 1,
             );
+          // One ALTER TABLE per table: PostgreSQL rebuilds a CHECK or index
+          // over two of its columns of this type after all of the statement's
+          // casts, where one cast per statement leaves it comparing the old
+          // type with the new. A column this plan creates already has the new
+          // type: nothing to cast.
+          const byTable = new Map<string, typeof dependentColumns>();
           for (const col of dependentColumns) {
-            // The column's declared type (format_type() output, captured
-            // verbatim at extract time — structured catalog data, not parsed
-            // SQL) tells whether it is an ARRAY of this enum: format_type
-            // renders an array type with a trailing `[]`. A scalar column
-            // casts through `text`; an array column must cast through
-            // `text[]` (element-wise) — `col::text` on an array has no
-            // built-in cast to the scalar enum and either errors
-            // ("invalid input value for enum ... {a,b}") or, worse, silently
-            // narrows the column to scalar.
-            const colFact = view.get(col);
-            const colType =
-              colFact !== undefined ? str(p(colFact, "type")) : "";
-            const isArray = colType.endsWith("[]");
-            const targetType = isArray ? `${relName}[]` : relName;
-            const usingCast = isArray
-              ? `${qid(col.name)}::text[]::${relName}[]`
-              : `${qid(col.name)}::text::${relName}`;
+            if (created?.(col) === true) continue;
+            const key = rel(col.schema, col.table);
+            const cols = byTable.get(key);
+            if (cols === undefined) byTable.set(key, [col]);
+            else cols.push(col);
+          }
+          for (const [table, cols] of byTable) {
+            const clauses = cols.map((col) => {
+              // The column's declared type (format_type() output, captured
+              // verbatim at extract time — structured catalog data, not parsed
+              // SQL) tells whether it is an ARRAY of this enum: format_type
+              // renders an array type with a trailing `[]`. A scalar column
+              // casts through `text`; an array column must cast through
+              // `text[]` (element-wise) — `col::text` on an array has no
+              // built-in cast to the scalar enum and either errors
+              // ("invalid input value for enum ... {a,b}") or, worse, silently
+              // narrows the column to scalar.
+              const colFact = view.get(col);
+              const colType =
+                colFact !== undefined ? str(p(colFact, "type")) : "";
+              const isArray = colType.endsWith("[]");
+              const targetType = isArray ? `${relName}[]` : relName;
+              const usingCast = isArray
+                ? `${qid(col.name)}::text[]::${relName}[]`
+                : `${qid(col.name)}::text::${relName}`;
+              return `ALTER COLUMN ${qid(col.name)} TYPE ${targetType} USING ${usingCast}`;
+            });
             specs.push({
-              sql: `ALTER TABLE ${rel(col.schema, col.table)} ALTER COLUMN ${qid(col.name)} TYPE ${targetType} USING ${usingCast}`,
-              // reference the rewritten column so the proof's rewrite
+              sql: `ALTER TABLE ${table} ${clauses.join(", ")}`,
+              // reference the rewritten columns so the proof's rewrite
               // attribution maps this action to its table (the action's
               // primary subject is the type, not the table it rewrites)
-              consumes: [col],
+              consumes: cols,
               dataLoss: "destructive",
               rewriteRisk: true,
             });
