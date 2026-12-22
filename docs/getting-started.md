@@ -257,8 +257,9 @@ Common flags, explained:
   two pools. Extraction falls back to serial if the database cannot share
   a snapshot. With a transaction pooler such as PgBouncer in transaction
   mode, keep the stream count within the available backend connections.
-  Otherwise, workers can wait indefinitely for a connection before fallback
-  can start. If capacity is uncertain, use the serial default.
+  If worker setup stalls, extraction waits about two seconds for the workers
+  to start, then falls back to serial. If capacity is uncertain, use the
+  serial default.
 - **`--profile raw\|supabase\|<path>`** — selects an *integration profile*
   (default `raw`). `supabase` knows about Supabase-managed
   roles/schemas/extensions and excludes them from the diff; a path (containing
