@@ -234,19 +234,31 @@ has drifted (and prints the deltas) — handy in CI.
 
 | Command | What it does | Key flags |
 |---|---|---|
-| `diff` | Print the deltas between two live DBs | `--source` `--desired` `[--strict-coverage]` |
-| `plan` | Produce a plan artifact (JSON) | `--source` `--desired` `[--out]` `[--profile]` `[--renames]` `[--no-compact]` `[--accept-rename]` `[--restrict-to-applier]` `[--no-restrict-to-applier]` `[--strict-coverage]` |
+| `diff` | Print the deltas between two live DBs | `--source` `--desired` `[--strict-coverage]` `[--extract-concurrency]` |
+| `plan` | Produce a plan artifact (JSON) | `--source` `--desired` `[--out]` `[--profile]` `[--renames]` `[--no-compact]` `[--accept-rename]` `[--restrict-to-applier]` `[--no-restrict-to-applier]` `[--strict-coverage]` `[--extract-concurrency]` |
 | `render` | Write a plan out as reviewable `.sql` | `--plan` `--out` `[--allow-drops]` |
-| `apply` | Apply a plan to a target | `--plan` `--target` `[--profile]` `[--force]` `[--allow-data-loss]` |
-| `prove` | Apply a plan to a clone and verify convergence + data preservation | `--plan` `--clone` `--desired-snapshot` `[--profile]` `[--strict-audit]` `[--audit-all]` `[--trusted-local-host]` `[--allow-remote-clone]` `[--allow-unverified-source-identity]` |
-| `snapshot` | Save a database's fact base to a file | `--source` `--out` `[--strict-coverage]` |
-| `drift` | Compare a live DB against a saved snapshot | `--env` `--snapshot` `[--strict-coverage]` |
-| `schema export` | Export a live DB to `.sql` files | `--source` `--out-dir` `[--scope]` `[--layout]` `[--path-style]` `[--format-options]` `[--no-format]` `[--profile]` `[--strict-coverage]` |
-| `schema apply` | Load `.sql` files via a shadow DB and migrate a target | `--dir` `[--shadow]` `--target` `[--scope]` `[--isolated-shadow]` `[--renames]` `[--accept-rename]` `[--force]` `[--allow-data-loss]` `[--no-reorder]` `[--trusted-local-host]` `[--allow-remote-shadow]` `[--profile]` `[--restrict-to-applier]` `[--no-restrict-to-applier]` `[--strict-coverage]` `[--dry-run]` `[--verbose]` `[--out-plan]` |
+| `apply` | Apply a plan to a target | `--plan` `--target` `[--profile]` `[--force]` `[--allow-data-loss]` `[--extract-concurrency]` |
+| `prove` | Apply a plan to a clone and verify convergence + data preservation | `--plan` `--clone` `--desired-snapshot` `[--profile]` `[--strict-audit]` `[--audit-all]` `[--trusted-local-host]` `[--allow-remote-clone]` `[--allow-unverified-source-identity]` `[--extract-concurrency]` |
+| `snapshot` | Save a database's fact base to a file | `--source` `--out` `[--strict-coverage]` `[--extract-concurrency]` |
+| `drift` | Compare a live DB against a saved snapshot | `--env` `--snapshot` `[--strict-coverage]` `[--extract-concurrency]` |
+| `schema export` | Export a live DB to `.sql` files | `--source` `--out-dir` `[--scope]` `[--layout]` `[--path-style]` `[--format-options]` `[--no-format]` `[--profile]` `[--strict-coverage]` `[--extract-concurrency]` |
+| `schema apply` | Load `.sql` files via a shadow DB and migrate a target | `--dir` `[--shadow]` `--target` `[--scope]` `[--isolated-shadow]` `[--renames]` `[--accept-rename]` `[--force]` `[--allow-data-loss]` `[--no-reorder]` `[--trusted-local-host]` `[--allow-remote-shadow]` `[--profile]` `[--restrict-to-applier]` `[--no-restrict-to-applier]` `[--strict-coverage]` `[--dry-run]` `[--verbose]` `[--out-plan]` `[--extract-concurrency]` |
 | `schema lint` | Statically check `.sql` files for load-order problems (no database) | `--dir` `[--custom-migration-refs warn\|off]` |
 
 Common flags, explained:
 
+- **`--extract-concurrency <n>`** — run catalog queries in parallel against a
+  shared snapshot. For example, add `--extract-concurrency 4` to `snapshot`
+  to cut elapsed time on a high-latency connection. The default is serial
+  (`1`). Each stream uses a connection, up to the CLI pool limit of five.
+  `plan` and `diff` can extract both databases at once. `schema apply` can
+  also overlap target and shadow extraction when they use different clusters.
+  With five streams, budget for up to ten extraction connections across the
+  two pools. Extraction falls back to serial if the database cannot share
+  a snapshot. With a transaction pooler such as PgBouncer in transaction
+  mode, keep the stream count within the available backend connections.
+  Otherwise, workers can wait indefinitely for a connection before fallback
+  can start. If capacity is uncertain, use the serial default.
 - **`--profile raw\|supabase\|<path>`** — selects an *integration profile*
   (default `raw`). `supabase` knows about Supabase-managed
   roles/schemas/extensions and excludes them from the diff; a path (containing

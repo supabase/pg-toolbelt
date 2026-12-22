@@ -9,7 +9,7 @@ import { encodeId } from "../../core/stable-id.ts";
 import { loadSnapshot } from "../../frontends/snapshot-file.ts";
 import { exitIfBlocking, printDiagnostics } from "../diagnostics.ts";
 import { makePool } from "../pool.ts";
-import { CliExit, parseFlags, UsageError } from "../flags.ts";
+import { CliExit, parseCatalogFlags, UsageError } from "../flags.ts";
 import {
   PROFILE_IDS,
   reconcileSnapshotProfile,
@@ -19,7 +19,7 @@ import {
 export async function cmdDrift(args: string[]): Promise<void> {
   let parsed;
   try {
-    parsed = parseFlags(args, {
+    parsed = parseCatalogFlags(args, {
       env: { type: "value", required: true },
       snapshot: { type: "value", required: true },
       profile: { type: "value" },
@@ -29,7 +29,7 @@ export async function cmdDrift(args: string[]): Promise<void> {
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
-        `${err.message}\nUsage: pgdelta drift --env <pg-url> --snapshot <file> [--profile ${PROFILE_IDS}] [--strict-coverage] [--unsafe-show-secrets]`,
+        `${err.message}\nUsage: pgdelta drift --env <pg-url> --snapshot <file> [--profile ${PROFILE_IDS}] [--extract-concurrency <n>] [--strict-coverage] [--unsafe-show-secrets]`,
       );
     }
     throw err;
@@ -86,6 +86,7 @@ export async function cmdDrift(args: string[]): Promise<void> {
       snapshotProfile,
     );
     const ctx = await resolveCliProfile(env.pool, profileId, {
+      ...parsed.extraction,
       redactSecrets,
       skipBaseline: true,
     });

@@ -32,7 +32,7 @@ import {
   observeDatabaseIdentity,
   type DatabaseIdentityObservationUnavailableCode,
 } from "../connection-safety.ts";
-import { CliExit, parseFlags, UsageError } from "../flags.ts";
+import { CliExit, parseCatalogFlags, UsageError } from "../flags.ts";
 import {
   effectiveProfileId,
   isProfilePath,
@@ -437,7 +437,7 @@ export function assertProofCloneIdentity(
 export async function cmdProve(args: string[]): Promise<void> {
   let parsed;
   try {
-    parsed = parseFlags(args, {
+    parsed = parseCatalogFlags(args, {
       plan: { type: "value", required: true },
       clone: { type: "value", required: true },
       "desired-snapshot": { type: "value", required: true },
@@ -451,7 +451,7 @@ export async function cmdProve(args: string[]): Promise<void> {
   } catch (err) {
     if (err instanceof UsageError) {
       throw new UsageError(
-        `${err.message}\nUsage: pgdelta prove --plan <plan.json> --clone <pg-url> --desired-snapshot <file> [--profile ${PROFILE_IDS}] ` +
+        `${err.message}\nUsage: pgdelta prove --plan <plan.json> --clone <pg-url> --desired-snapshot <file> [--profile ${PROFILE_IDS}] [--extract-concurrency <n>] ` +
           `[--trusted-local-host <hostname>]... [--allow-remote-clone] ` +
           `[--allow-unverified-source-identity] [--strict-audit] [--audit-all]`,
       );
@@ -605,6 +605,7 @@ export async function cmdProve(args: string[]): Promise<void> {
       `Proving plan (${thePlan.actions.length} action(s))...\n`,
     );
     const ctx = await resolveCliProfile(clone.pool, profileId, {
+      ...parsed.extraction,
       redactSecrets: planRedactSecrets,
       restrictToApplier: false,
     });

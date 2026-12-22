@@ -7,8 +7,9 @@
  * bakes them into plan/prove/apply option bundles, so all three reconstruct the
  * SAME managed view (plan == prove == apply) by construction.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { Pool } from "pg";
+import * as catalog from "../extract/extract.ts";
 import { buildFactBase } from "../core/fact.ts";
 import type { StableId } from "../core/stable-id.ts";
 import { resolveView } from "../policy/policy.ts";
@@ -56,6 +57,29 @@ function mockPool(opts: {
 }
 
 describe("resolveProfile", () => {
+  test("stream defaults reach re-extraction and allow per-call overrides", async () => {
+    const pool = mockPool({});
+    const ctx = await resolveProfile(pool, rawProfile, {
+      extractConcurrency: 3,
+    });
+    const extract = spyOn(catalog, "extract").mockResolvedValue({
+      factBase: buildFactBase([], []),
+      pgVersion: "17",
+      diagnostics: [],
+    });
+    try {
+      await ctx.extract(pool, { concurrency: 1 });
+      await ctx.extract(pool, { source: "sqlFiles" });
+      await ctx.applyOptions.reextract?.(pool);
+      await ctx.proveOptions.reextract?.(pool);
+      expect(
+        extract.mock.calls.map(([, options]) => options?.concurrency),
+      ).toEqual([1, 3, 3, 3]);
+    } finally {
+      extract.mockRestore();
+    }
+  });
+
   test("rawProfile composes a policy-free view; capability is probed by default", async () => {
     const ctx = await resolveProfile(mockPool({}), rawProfile);
     expect(ctx.id).toBe("raw");

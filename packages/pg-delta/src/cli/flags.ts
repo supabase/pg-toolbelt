@@ -143,6 +143,24 @@ export function parsePositiveIntFlag(
   return n;
 }
 
+/** Only commands that read a live catalog accept this option. Validate it
+ * before any command opens a file, provisions a shadow, or connects. */
+export function parseCatalogFlags<T extends FlagsDef>(args: string[], spec: T) {
+  const parsed = parseFlags(args, {
+    ...spec,
+    "extract-concurrency": { type: "value" } as const,
+  });
+  const raw = parsed.flags["extract-concurrency"];
+  const extractConcurrency = parsePositiveIntFlag(
+    "extract-concurrency",
+    typeof raw === "string" ? raw : undefined,
+  );
+  return {
+    ...parsed,
+    extraction: extractConcurrency === undefined ? {} : { extractConcurrency },
+  };
+}
+
 /** `--max-locks` and `--split-to-fit` are mutually exclusive. */
 export function parseLockSplitFlags(flags: {
   "max-locks"?: string | undefined;
