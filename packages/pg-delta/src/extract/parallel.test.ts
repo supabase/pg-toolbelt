@@ -4,6 +4,7 @@ import {
   MAX_EXTRACT_CONCURRENCY,
   resolveStreamCount,
   runSlottedJobs,
+  setupSnapshotWorkers,
 } from "./parallel.ts";
 
 describe("resolveStreamCount", () => {
@@ -215,6 +216,27 @@ describe("runSlottedJobs", () => {
     expect(slots).toEqual([undefined, "family-a", "family-b", "family-c"]);
   });
 });
+
+test("worker setup falls back when a transaction pooler queues excess streams indefinitely", async () => {
+  // Five streams share three backends. The coordinator holds one, two
+  // workers start, and the remaining two cannot even run BEGIN.
+  const released: boolean[] = [];
+  const clients = Array.from({ length: 4 }, (_, index) => ({
+    query: () =>
+      index < 2 ? Promise.resolve({ rows: [] }) : new Promise<never>(() => {}),
+    release: (destroy?: boolean) => released.push(Boolean(destroy)),
+  })) as unknown as import("pg").PoolClient[];
+
+  const workers = await setupSnapshotWorkers(
+    clients,
+    "00000004-00000002-1",
+    undefined,
+    17,
+  );
+
+  expect(workers).toBeUndefined();
+  expect(released).toEqual([true, true, true, true]);
+}, 5000);
 
 describe("closeSnapshotWorkers", () => {
   type FakePoolClient = import("pg").PoolClient;

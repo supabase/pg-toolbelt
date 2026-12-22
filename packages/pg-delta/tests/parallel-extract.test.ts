@@ -474,6 +474,38 @@ describe("extract: bounded-parallel extraction", () => {
     await pool.end();
   }, 180_000);
 
+  test("a stalled worker setup falls back to an identical serial snapshot", async () => {
+    const serial = observe(await extract(db.pool));
+    const pool = new pg.Pool({ connectionString: db.uri, max: 5 });
+    // Model three available backends. Delay two of the four workers before
+    // BEGIN so a client-side deadline is needed, just as in a pooler queue.
+    let setups = 0;
+    pool.on("connect", (client) => {
+      const query = client.query.bind(client);
+      client.query = ((sql: string) => {
+        if (sql.includes("SET TRANSACTION SNAPSHOT") && ++setups > 2) {
+          return query("SELECT pg_sleep(10)");
+        }
+        return query(sql);
+      }) as pg.PoolClient["query"];
+    });
+
+    try {
+      const result = observe(await extract(pool, { concurrency: 5 }));
+      expect(setups).toBe(4);
+      expect(result).toEqual(serial);
+      expectPoolDrained(pool, 5);
+      const probe = await pool.connect();
+      try {
+        expect((await probe.query("SELECT 1 AS ok")).rows).toEqual([{ ok: 1 }]);
+      } finally {
+        probe.release();
+      }
+    } finally {
+      await pool.end();
+    }
+  }, 8000);
+
   test("fewer spare clients than requested still extracts correctly", async () => {
     // spareCapacity() trims the worker count when a SHARED pool is already busy.
     // The stream count then has to follow the workers we actually got — asking
