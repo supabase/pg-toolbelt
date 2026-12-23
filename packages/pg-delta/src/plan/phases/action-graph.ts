@@ -248,8 +248,13 @@ export interface FinalizeInput {
   /** action index → encoded `destroys` ids that are side-effect wipes (see
    *  ActionEmitterOutput.implicitDestroys). */
   implicitDestroys: ReadonlyMap<number, ReadonlySet<string>>;
-  /** action index → encoded `ActionSpec.after` ids (cycle-guarded soft order). */
+  /** action index → encoded `ActionSpec.after` ids: soft order by default
+   *  (cosmetic, cycle-guarded, vetoable). */
   softAfter: ReadonlyMap<number, ReadonlySet<string>>;
+  /** indexes in `softAfter` whose order is required (`afterRequired`): a
+   *  hard edge to an in-place alter of the id; a created, dropped or replaced
+   *  id is left out. */
+  requiredAfter: ReadonlySet<number>;
   /** per-action compaction metadata captured during emission (never persisted). */
   foldHints: ReadonlyArray<FoldHint | undefined>;
   acceptsFolds: readonly boolean[];
@@ -311,6 +316,7 @@ export function finalizeActions(input: FinalizeInput): FinalizeOutput {
     desired,
     implicitDestroys,
     softAfter,
+    requiredAfter,
     foldHints,
     acceptsFolds,
     assumedRoleNames,
@@ -357,6 +363,7 @@ export function finalizeActions(input: FinalizeInput): FinalizeOutput {
     softAfter,
     softEdges,
     liftedEdges,
+    requiredAfter,
   );
   const columnsByTable = columnCreatesByTable(actions, desired);
   chainColumnCreatesByPosition(

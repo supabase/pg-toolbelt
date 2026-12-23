@@ -23,7 +23,7 @@ import { type ApplierCapability, canSetOwner } from "../policy/capability.ts";
 import type { AssumedDefaultGrant } from "../policy/policy.ts";
 import { extensionMemberClosure } from "../policy/view.ts";
 import type { Action, SafetyReport } from "./plan.ts";
-import { isMetadataKind, ruleFlag } from "./rule-flags.ts";
+import { isMetadataKind, retypeBlockers, ruleFlag } from "./rule-flags.ts";
 import { defaultRulesForId, type FoldHint, type RulesForId } from "./rules.ts";
 import { renderGrantSql, renderRevokeAllSql } from "./rules/helpers.ts";
 import { SCHEMA_WEIGHT, schemaCreateSql } from "./rules/schemas.ts";
@@ -124,12 +124,26 @@ export function buildActionGraph(
   // this alterer's "alter before dependent create" and alter-after-dependency
   // edges for those ids; the reverse soft edges go to `softEdges` and the
   // lifted ones to `liftedEdges`, for the caller to add last with
-  // `addSoftEdges`.
+  // `addSoftEdges`. Those in `requiredAfter` go straight to the edges, minus
+  // the ids this plan creates, drops or replaces.
   softAfter: ReadonlyMap<number, ReadonlySet<string>> = new Map(),
   softEdges: Array<[before: number, after: number]> = [],
   liftedEdges: Array<[before: number, after: number]> = [],
+  requiredAfter: ReadonlySet<number> = new Set(),
 ): Array<[number, number]> {
   const edges: Array<[number, number]> = [];
+  // a required `after` follows only an id altered in place: one this plan
+  // creates, drops or replaces has no such alter, so it is left out and keeps
+  // its usual edges
+  const followed = new Map<number, ReadonlySet<string>>();
+  for (const [index, keys] of softAfter) {
+    const kept = requiredAfter.has(index)
+      ? new Set(
+          [...keys].filter((k) => !producerOf.has(k) && !destroyerOf.has(k)),
+        )
+      : keys;
+    if (kept.size > 0) followed.set(index, kept);
+  }
 
   // Memoized "can applying this fact's expression execute a user routine?" —
   // reachability in the DESIRED state over `depends` edges PLUS the parent→child
@@ -410,7 +424,7 @@ export function buildActionGraph(
                 actions[alterer] as Action
               ).consumes.some((c) => encodeId(c) === subjectKey);
               const altererFollowsSubject =
-                softAfter.get(alterer)?.has(subjectKey) === true;
+                followed.get(alterer)?.has(subjectKey) === true;
               if (altererConsumesSubject) continue;
               if (altererFollowsSubject) liftedEdges.push([alterer, index]);
               else alterAfterDep.push([alterer, index]);
@@ -474,7 +488,7 @@ export function buildActionGraph(
             const altererConsumesProduct = (
               actions[alterer] as Action
             ).consumes.some((c) => producesKeys.has(encodeId(c)));
-            const follows = softAfter.get(alterer);
+            const follows = followed.get(alterer);
             const altererFollowsProduct =
               follows !== undefined &&
               [...producesKeys].some((k) => follows.has(k));
@@ -585,12 +599,44 @@ export function buildActionGraph(
     }
   });
 
-  for (const [index, keys] of softAfter) {
+  // a column an alter retypes (the enum value-set rebuild's ALTER COLUMN …
+  // TYPE) sheds what blocks a retype before, and gets it back after; the
+  // constraints and indexes on it PostgreSQL rebuilds itself
+  actions.forEach((action, index) => {
+    if (
+      action.verb !== "alter" ||
+      ruleFlag(action.subject.kind, "retypesColumns") !== true
+    )
+      return;
+    const subjectKey = encodeId(action.subject);
+    for (const id of action.consumes) {
+      const key = encodeId(id);
+      if (
+        key === subjectKey ||
+        !source.outgoingEdges(id).some((e) => encodeId(e.to) === subjectKey)
+      )
+        continue;
+      const blockers = retypeBlockers(id.kind);
+      for (const e of source.incomingEdgesByEncoded(key)) {
+        const destroyer = destroyerOf.get(encodeId(e.from));
+        if (destroyer !== undefined && blockers.has(e.from.kind))
+          edges.push([destroyer, index]);
+      }
+      for (const e of desired.incomingEdgesByEncoded(key)) {
+        const producer = producerOf.get(encodeId(e.from));
+        if (producer !== undefined && blockers.has(e.from.kind))
+          edges.push([index, producer]);
+      }
+    }
+  });
+
+  for (const [index, keys] of followed) {
+    const out = requiredAfter.has(index) ? edges : softEdges;
     for (const key of keys) {
       const producer = producerOf.get(key);
-      if (producer !== undefined) softEdges.push([producer, index]);
+      if (producer !== undefined) out.push([producer, index]);
       for (const alterer of alterersOf.get(key) ?? []) {
-        if (alterer !== index) softEdges.push([alterer, index]);
+        if (alterer !== index) out.push([alterer, index]);
       }
     }
   }
