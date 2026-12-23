@@ -1,6 +1,6 @@
 {
   "name": "@supabase/pg-checks",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "Security checks for Supabase migrations: vendored splinter lints, the in-transaction check block, and finding parsers",
   "homepage": "https://github.com/supabase/pg-toolbelt",
   "bugs": "https://github.com/supabase/pg-toolbelt/issues",
