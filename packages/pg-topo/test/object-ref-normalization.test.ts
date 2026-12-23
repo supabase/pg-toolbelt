@@ -4,6 +4,7 @@ import {
   isBuiltInObjectRef,
   normalizeIdentifier,
   normalizeSignature,
+  objectRefKey,
   splitQualifiedName,
 } from "../src/model/object-ref";
 
@@ -36,6 +37,17 @@ describe("object reference normalization", () => {
     expect(ref.schema).toBe("public");
     expect(ref.name).toBe("fn_a");
     expect(ref.signature).toBe("(int,text)");
+  });
+
+  test("objectRefKey escapes the separator in the schema and name", () => {
+    expect(
+      objectRefKey({
+        kind: "function",
+        schema: "a:b",
+        name: "\\c:d",
+        signature: "(x:y)",
+      }),
+    ).toBe("function:a\\:b:\\\\c\\:d:(x:y)");
   });
 
   test("isBuiltInObjectRef treats common pg_catalog types as built-in", () => {

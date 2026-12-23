@@ -561,6 +561,34 @@ describe("diagnostics", () => {
     }
   });
 
+  test("quoted names containing a colon stay distinct objects", async () => {
+    const schemas = ["create schema a;", 'create schema "a:b";'];
+    const child = 'create table a.child () inherits ("a:b".c);';
+    const parent = 'create table "a:b".c ();';
+    const other = 'create table a."b:c" ();';
+    const result = await analyzeAndSort([...schemas, child, parent, other]);
+
+    expect(result.diagnostics).toEqual([]);
+    expect(result.ordered.map((node) => node.sql)).toEqual([
+      ...schemas,
+      parent,
+      child,
+      other,
+    ]);
+  });
+
+  test("a requires annotation replaces only the call it names", async () => {
+    const result = await analyzeAndSort([
+      '-- pg-topo:requires function:"a:b".c(text)\ncreate view a.v as select a."b:c"(null), "a:b".c(null);',
+    ]);
+    expect(
+      result.ordered[0]?.requires.filter((ref) => ref.kind === "function"),
+    ).toEqual([
+      { kind: "function", schema: "a", name: "b:c", signature: "(unknown)" },
+      { kind: "function", schema: "a:b", name: "c", signature: "(text)" },
+    ]);
+  });
+
   test("a plain and a variadic declaration of one array signature are the same routine", async () => {
     const result = await analyzeAndSort([
       "create function public.f(a uuid[]) returns int language sql as $$ select 1 $$;",
