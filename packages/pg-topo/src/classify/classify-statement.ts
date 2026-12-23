@@ -130,8 +130,8 @@ export const classifyStatement = (ast: unknown): StatementClass => {
     const grantStmt = (ast as Record<string, unknown>).GrantStmt as
       | Record<string, unknown>
       | undefined;
-    const isGrant = grantStmt?.is_grant !== false;
-    return isGrant ? "GRANT" : "REVOKE";
+    // libpg-query omits false booleans, so a REVOKE has no is_grant.
+    return grantStmt?.is_grant === true ? "GRANT" : "REVOKE";
   }
 
   return statementClass;
