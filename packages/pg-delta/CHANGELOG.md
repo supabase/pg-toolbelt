@@ -1,5 +1,21 @@
 # @supabase/pg-delta
 
+## 1.0.0-alpha.67
+
+### Minor Changes
+
+- adf9ef1: Add `--extract-concurrency <n>` to CLI commands that read a live catalog. Extraction stays serial by default and uses at most five connections per pool when enabled.
+
+  Library callers can set `ResolveProfileOptions.extractConcurrency` as the default for all extractions through a profile, including shadow extraction and apply/prove re-extraction. A per-call `concurrency` value takes precedence.
+
+### Patch Changes
+
+- 484fe2a: Export `./package.json` from `@supabase/pg-delta` and `@supabase/pg-topo`, so tools can resolve the installed version (`require.resolve("@supabase/pg-delta/package.json")`) instead of failing with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+- e430eb0: Fall back to serial catalog extraction if snapshot workers wait more than two seconds for setup behind a transaction pooler.
+- Updated dependencies [484fe2a]
+- Updated dependencies [1143e0c]
+  - @supabase/pg-topo@1.0.0-alpha.11
+
 ## 1.0.0-alpha.66
 
 ### Patch Changes
