@@ -186,10 +186,13 @@ export const createObjectRefFromAst = (
   signature?: string,
 ): ObjectRef => createObjectRef(kind, name, schema, signature, "ast");
 
+// Quoted names can contain the separator. The signature is last, so it is safe.
+const escapeKeyPart = (part: string): string => part.replace(/[\\:]/g, "\\$&");
+
 export const objectRefKey = (ref: ObjectRef): string => {
-  const schema = ref.schema ?? "";
+  const schema = escapeKeyPart(ref.schema ?? "");
   const signature = ref.signature ?? "";
-  return `${ref.kind}:${schema}:${ref.name}:${signature}`;
+  return `${ref.kind}:${schema}:${escapeKeyPart(ref.name)}:${signature}`;
 };
 
 export const dedupeObjectRefs = (refs: ObjectRef[]): ObjectRef[] => {

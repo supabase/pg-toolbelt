@@ -1511,7 +1511,7 @@ const filterSupersededRequires = (
   const annotatedBaseKeys = new Set(
     annotationRequires
       .filter((ref) => ref.signature && !ref.signature.includes("unknown"))
-      .map((ref) => `${ref.kind}:${ref.schema ?? ""}:${ref.name}`),
+      .map((ref) => objectRefKey({ ...ref, signature: undefined })),
   );
   if (annotatedBaseKeys.size === 0) {
     return extractedRequires;
@@ -1520,7 +1520,7 @@ const filterSupersededRequires = (
     if (!ref.signature?.includes("unknown")) {
       return true;
     }
-    const baseKey = `${ref.kind}:${ref.schema ?? ""}:${ref.name}`;
+    const baseKey = objectRefKey({ ...ref, signature: undefined });
     return !annotatedBaseKeys.has(baseKey);
   });
 };
