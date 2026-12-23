@@ -96,7 +96,11 @@ export type ActionChange =
   | { kind: "rename"; from: StableId }
   /** no delta: revokes what PostgreSQL granted by default when the grant's
    *  target was created. The subject is a grant the desired state lacks. */
-  | { kind: "defaultPrivileges" };
+  | { kind: "defaultPrivileges" }
+  /** no delta: the temporary `GRANT r TO <applier>` / `REVOKE` around an
+   *  owner change the applier could not otherwise run. The subject is that
+   *  membership. */
+  | { kind: "ownerBridge" };
 
 interface ActionBase {
   sql: string;
@@ -801,6 +805,7 @@ export function plan(
     acceptsFolds,
     implicitDestroys,
     softAfter,
+    extraEdges,
   } = emitActions({
     source,
     rawSource,
@@ -838,6 +843,7 @@ export function plan(
     desired,
     implicitDestroys,
     softAfter,
+    extraEdges,
     foldHints,
     acceptsFolds,
     assumedRoleNames,
