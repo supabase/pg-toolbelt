@@ -268,7 +268,7 @@ Core types are in `src/model/types.ts`.
 
 `ObjectRef` identity:
 
-- key format: `kind:schema:name:signature`
+- key format: `kind:schema:name:signature`, with `:` and `\` backslash-escaped in `schema` and `name`
 - canonicalized in `src/model/object-ref.ts`
 - includes Postgres-aware identifier normalization and signature normalization
 
