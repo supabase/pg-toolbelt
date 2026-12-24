@@ -5,7 +5,6 @@ import {
   walk,
 } from "plpgsql-parser";
 import {
-  createObjectRef,
   createObjectRefFromAst,
   DEFAULT_SCHEMA,
   splitQualifiedName,
@@ -252,7 +251,9 @@ const createSqlDependencyVisitor = (
     }
 
     const { schema, name } = splitQualifiedName(constValue, "raw");
-    requires.push(createObjectRef("sequence", name, schema ?? DEFAULT_SCHEMA));
+    requires.push(
+      createObjectRefFromAst("sequence", name, schema ?? DEFAULT_SCHEMA),
+    );
   },
 });
 
