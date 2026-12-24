@@ -53,6 +53,38 @@ describe("column default shadow edges", () => {
     expect(edgeKeys).not.toContain(`${col} -> ${seq}`);
   });
 
+  test("unmodeled view column default: retains the exact dangling default dependency", async () => {
+    const cluster = await sharedCluster();
+    const db = await cluster.createDb("gencol_view_default");
+    dbs.push(db);
+    await db.pool.query(`
+      CREATE SCHEMA app;
+      CREATE SEQUENCE app.s;
+      CREATE TABLE app.t (id integer);
+      CREATE VIEW app.v AS SELECT id FROM app.t;
+      ALTER VIEW app.v ALTER COLUMN id SET DEFAULT nextval('app.s');
+    `);
+    const { diagnostics } = await extract(db.pool);
+    const dep = {
+      kind: "default",
+      schema: "app",
+      table: "v",
+      name: "id",
+    } as const;
+    const seq = {
+      kind: "sequence",
+      schema: "app",
+      name: "s",
+    } as const;
+    // Pin the default-level warning, not the separate column-level warning.
+    expect(diagnostics).toContainEqual({
+      code: "dangling_edge",
+      severity: "warning",
+      subject: dep,
+      message: `edge ${encodeId(dep)} -[depends]-> ${encodeId(seq)} references a fact not in the base`,
+    });
+  });
+
   test("generated column: dep is shadowed onto the column without a dangling default edge (#728)", async () => {
     const cluster = await sharedCluster();
     const db = await cluster.createDb("gencol_generated");
