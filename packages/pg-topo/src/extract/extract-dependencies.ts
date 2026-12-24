@@ -1,6 +1,5 @@
 import type { StatementClass } from "../classify/classify-statement.ts";
 import {
-  createObjectRef,
   createObjectRefFromAst,
   DEFAULT_SCHEMA,
   dedupeObjectRefs,
@@ -1181,9 +1180,9 @@ const extractDoDependencies = (
       continue;
     }
 
-    provides.push(createObjectRef("type", name, schema));
+    provides.push(createObjectRefFromAst("type", name, schema));
     if (schema) {
-      requires.push(createObjectRef("schema", schema));
+      requires.push(createObjectRefFromAst("schema", schema));
     }
   }
 
