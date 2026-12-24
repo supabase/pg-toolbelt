@@ -140,7 +140,7 @@ describe("#647 / CLI-3264 PL/pgSQL DECLARE types are not dependencies", () => {
 });
 
 describe("#648 / CLI-3265 nextval('public.\"Seq1\"'::regclass) case-folds the name", () => {
-  test.failing("quoted sequence name keeps its case", async () => {
+  test("quoted sequence name keeps its case", async () => {
     const r = await requiresOf(
       [
         `create table public.t (c bigint default nextval('public."Seq1"'::regclass))`,
@@ -453,7 +453,7 @@ describe("#658 / CLI-3275 DO blocks are hoisted and scanned with a regex", () =>
     },
   );
 
-  test.failing("quoted enum created in a DO body is provided", async () => {
+  test("quoted enum created in a DO body is provided", async () => {
     const sql = [
       'create table public.c (s public."MyEnum")',
       `do $$ begin create type public."MyEnum" as enum ('a'); end $$`,
