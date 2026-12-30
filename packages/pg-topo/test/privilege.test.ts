@@ -58,6 +58,25 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
     });
   });
 
+  test("a parsed REVOKE is classified REVOKE and keeps its written order against GRANT", async () => {
+    const sql = [
+      "create table public.t (id int);",
+      "revoke all on table public.t from anon;",
+      "grant select on table public.t to anon;",
+      "revoke insert on table public.t from anon;",
+    ];
+    const result = await analyzeAndSort([sql.join("\n")]);
+
+    expect(
+      result.ordered.map((node) => [node.sql, node.statementClass]),
+    ).toEqual([
+      [sql[0], "CREATE_TABLE"],
+      [sql[1], "REVOKE"],
+      [sql[2], "GRANT"],
+      [sql[3], "REVOKE"],
+    ]);
+  });
+
   test("GrantStmt GRANT and REVOKE on a table fill kind and grantees", async () => {
     const result = await analyzeAndSort([
       `GRANT SELECT ON TABLE public.t TO anon;
