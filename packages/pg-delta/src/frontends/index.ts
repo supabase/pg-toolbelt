@@ -44,6 +44,17 @@ export {
 } from "./classify-sql-files.ts";
 
 export {
+  EXPORT_ROUNDTRIP_ISSUE_URL,
+  renderExportRoundTripWarning,
+  verifyExportRoundTrip,
+  type ExportRoundTripDifference,
+  type ExportRoundTripLoadFailure,
+  type ExportRoundTripResult,
+  type ExportRoundTripSkipCode,
+  type RenderExportRoundTripWarningOptions,
+  type VerifyExportRoundTripOptions,
+} from "./export-verify.ts";
+export {
   buildSchemaExport,
   type BuildSchemaExportOptions,
   type SchemaExportResult,
@@ -57,6 +68,7 @@ export {
   prepareSchemaFiles,
   reconcileSchemaManifest,
   SchemaFrontendError,
+  type SchemaFrontendErrorCode,
   type PlanSchemaFilesOptions,
   type PlanSchemaFilesResult,
   type PreparedSchemaFiles,
