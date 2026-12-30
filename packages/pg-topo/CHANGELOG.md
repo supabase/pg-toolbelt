@@ -1,5 +1,12 @@
 # @supabase/pg-topo
 
+## 1.0.0-alpha.11
+
+### Patch Changes
+
+- 484fe2a: Export `./package.json` from `@supabase/pg-delta` and `@supabase/pg-topo`, so tools can resolve the installed version (`require.resolve("@supabase/pg-delta/package.json")`) instead of failing with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+- 1143e0c: Quoted names containing a colon, such as `"a:b".c` and `a."b:c"`, are no longer treated as the same object. Diagnostics now escape a colon or backslash in a name, for example `table:a\:b:c:`.
+
 ## 1.0.0-alpha.10
 
 ### Patch Changes

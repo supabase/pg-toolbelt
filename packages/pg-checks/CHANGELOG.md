@@ -1,5 +1,11 @@
 # @supabase/pg-checks
 
+## 0.1.0-alpha.1
+
+### Patch Changes
+
+- 8aeb245: Vendor splinter 2026.11.0.
+
 ## 0.1.0-alpha.0
 
 ### Minor Changes
