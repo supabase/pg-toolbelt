@@ -448,10 +448,9 @@ export async function fetchDependencyRows(
 
 /**
  * The row-processing half of the pg_depend resolver. This is the ONLY place in
- * the whole extractor that READS facts pushed by other families (`ctx.facts`,
- * for `defaultFactIds` below), so it must be deferred until after the per-family
- * merge — and run in its canonical position (last), so the edges and diagnostics
- * it appends land exactly where they always did.
+ * the whole extractor that READS facts pushed by other families, so it must
+ * be deferred until after the per-family merge and run in its canonical
+ * position (last).
  */
 export function applyDependencyRows(
   ctx: CollectContext,
@@ -562,6 +561,15 @@ export function applyDependencyRows(
   const defaultFactIds = new Set(
     ctx.facts.filter((f) => f.id.kind === "default").map((f) => encodeId(f.id)),
   );
+  const generatedColumnIds = new Set(
+    ctx.facts
+      .filter(
+        (f) =>
+          f.id.kind === "column" &&
+          typeof f.payload["generatedExpr"] === "string",
+      )
+      .map((f) => encodeId(f.id)),
+  );
   for (const row of dependRows) {
     const from = resolveEndpoint(row["dependent"], "dependent");
     const to = resolveEndpoint(row["referenced"], "referenced");
@@ -569,7 +577,6 @@ export function applyDependencyRows(
     const key = JSON.stringify([from, to]);
     if (seenEdges.has(key)) continue;
     seenEdges.add(key);
-    edges.push({ from, to, kind: "depends" });
     // pg_attrdef dependencies resolve to `default` ids. For a GENERATED column
     // there is no `default` fact (PG records the deps on the attrdef), so shadow
     // the dep onto the column — it is the only carrier and drives ordering.
@@ -581,15 +588,23 @@ export function applyDependencyRows(
     if (from.kind === "default" && !defaultFactIds.has(encodeId(from))) {
       const columnFrom: StableId = {
         kind: "column",
-        schema: (from as { schema: string }).schema,
-        table: (from as { table: string }).table,
-        name: (from as { name: string }).name,
+        schema: from.schema,
+        table: from.table,
+        name: from.name,
       };
-      if (encodeId(columnFrom) === encodeId(to)) continue;
+      const columnFromId = encodeId(columnFrom);
+      // Leave genuine missing-fact diagnostics intact. Only a modeled
+      // generated column is known to have no separate default fact.
+      if (!generatedColumnIds.has(columnFromId)) {
+        edges.push({ from, to, kind: "depends" });
+      }
+      if (columnFromId === encodeId(to)) continue;
       const columnKey = JSON.stringify([columnFrom, to]);
       if (seenEdges.has(columnKey)) continue;
       seenEdges.add(columnKey);
       edges.push({ from: columnFrom, to, kind: "depends" });
+    } else {
+      edges.push({ from, to, kind: "depends" });
     }
   }
 }
