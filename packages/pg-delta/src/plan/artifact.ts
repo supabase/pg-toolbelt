@@ -229,8 +229,14 @@ function assertChange(value: unknown, verb: string, path: string): void {
     case "defaultPrivileges":
       exactKeys(value, ["kind"], [], path);
       return;
+    case "ownerBridge":
+      exactKeys(value, ["kind"], [], path);
+      return;
     default:
-      fail(`${path}.kind`, "attribute, owner, rename, or defaultPrivileges");
+      fail(
+        `${path}.kind`,
+        "attribute, owner, rename, defaultPrivileges, or ownerBridge",
+      );
   }
 }
 

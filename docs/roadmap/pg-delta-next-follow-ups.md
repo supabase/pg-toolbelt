@@ -2507,3 +2507,13 @@ reads. Left as it is on main:
   proof reports `replicaIdentityIndex` drift. A generated column expression
   change does the same on main. A fix re-emits `REPLICA IDENTITY USING INDEX`
   after a designated index is recreated, on the shared rebuild path.
+
+## PR #564 review triage — NOINHERIT applier on PG14/15
+
+On PG14/15 a `GRANT r TO <applier>` has no per-grant INHERIT option, so a
+NOINHERIT applier gets a membership that is enough for `OWNER TO` but not for
+the later COMMENT and ACL actions on the object. Those plans already failed
+before #564, so it is not a regression. Fix: read `rolinherit` in the
+capability probe and throw `CapabilityError` when `pgMajor < 16` and the
+applier is NOINHERIT, so the failure comes at plan time instead of partway
+through the apply. Supabase's `postgres` inherits, so no current caller hits it.
