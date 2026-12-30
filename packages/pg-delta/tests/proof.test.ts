@@ -557,6 +557,157 @@ describe("plan: generated column kind change", () => {
       await Promise.all([source.drop(), desired.drop()]);
     }
   }, 60_000);
+
+  // the parent's DROP EXPRESSION would reach the child's own expression,
+  // which reads x, so the parent's column is replaced (PG 17+)
+  test("STORED to plain converges when an INHERITS child's own expression reads a column it drops", async () => {
+    const cluster = await sharedCluster();
+    if ((await cluster.pgMajor()) < 17) return;
+    const source = await cluster.createDb("proof_plain_override_src");
+    const desired = await cluster.createDb("proof_plain_override_dst");
+    try {
+      await source.pool.query(`CREATE SCHEMA app;
+        CREATE TABLE app.a_parent (g integer GENERATED ALWAYS AS (1) STORED);
+        CREATE TABLE app.z_child (x integer) INHERITS (app.a_parent);
+        ALTER TABLE app.z_child ALTER COLUMN g SET EXPRESSION AS (x + 1);`);
+      await desired.pool.query(`CREATE SCHEMA app;
+        CREATE TABLE app.a_parent (g integer);
+        CREATE TABLE app.z_child () INHERITS (app.a_parent);`);
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const verdict = await provePlan(
+        plan(s.factBase, d.factBase),
+        source.pool,
+        d.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
+
+  // The proof only counts moods' rows, since g's type is rebuilt, so the
+  // kept value is checked here. v reads g, so the retype in the rebuild
+  // drops and recreates it. On PG14 `_exprPins` replaces g, which empties it.
+  test("STORED to plain keeps its values when its enum is rebuilt under a view", async () => {
+    const cluster = await sharedCluster();
+    const source = await cluster.createDb("proof_plain_enum_src");
+    const desired = await cluster.createDb("proof_plain_enum_dst");
+    try {
+      const ddl = (values: string, generated: string) => `CREATE SCHEMA app;
+        CREATE TYPE app.mood AS ENUM (${values});
+        CREATE TABLE app.moods (x integer, g app.mood${generated});
+        CREATE VIEW app.v AS SELECT g::text AS g FROM app.moods;`;
+      await source.pool.query(
+        `${ddl("'a', 'b', 'c'", " GENERATED ALWAYS AS ('a'::app.mood) STORED")}
+        INSERT INTO app.moods (x) VALUES (1);`,
+      );
+      await desired.pool.query(ddl("'a', 'b'", ""));
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const verdict = await provePlan(
+        plan(s.factBase, d.factBase),
+        source.pool,
+        d.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+      const { rows } = await source.pool.query("SELECT g FROM app.v");
+      const kept = (await cluster.pgMajor()) >= 15 ? "a" : null;
+      expect(rows).toEqual([{ g: kept }]);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
+
+  // PG14 records a generation expression's dependencies on the column, and
+  // DROP EXPRESSION leaves the one on its own type, so dropping the type
+  // later would drop g with it instead of failing.
+  test("a plain DROP TYPE still fails after STORED to plain", async () => {
+    const cluster = await sharedCluster();
+    const source = await cluster.createDb("proof_plain_own_type_src");
+    const desired = await cluster.createDb("proof_plain_own_type_dst");
+    try {
+      const ddl = (generated: string) => `CREATE SCHEMA app;
+        CREATE TYPE app.mood AS ENUM ('a', 'b');
+        CREATE TABLE app.moods (x integer, g app.mood${generated});`;
+      await source.pool.query(
+        `${ddl(" GENERATED ALWAYS AS ('a'::app.mood) STORED")}
+        INSERT INTO app.moods (x) VALUES (1);`,
+      );
+      await desired.pool.query(ddl(""));
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const verdict = await provePlan(
+        plan(s.factBase, d.factBase),
+        source.pool,
+        d.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      const dropped = await source.pool.query("DROP TYPE app.mood").then(
+        () => "dropped",
+        (e: Error) => e.message,
+      );
+      expect(dropped).toContain("other objects depend on it");
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
+
+  // Not a corpus scenario: the reverse drops g while p1 is still keyed on it,
+  // as on main.
+  test("STORED to plain converges with a new sub-partition keyed on the column", async () => {
+    const cluster = await sharedCluster();
+    const source = await cluster.createDb("proof_plain_subpart_src");
+    const desired = await cluster.createDb("proof_plain_subpart_dst");
+    try {
+      await source.pool.query(`CREATE SCHEMA app;
+        CREATE TABLE app.p (a integer, g integer GENERATED ALWAYS AS (a + 1) STORED)
+          PARTITION BY RANGE (a);`);
+      await desired.pool.query(`CREATE SCHEMA app;
+        CREATE TABLE app.p (a integer, g integer) PARTITION BY RANGE (a);
+        CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (100)
+          PARTITION BY RANGE (g);`);
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const verdict = await provePlan(
+        plan(s.factBase, d.factBase),
+        source.pool,
+        d.factBase,
+      );
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
+
+  // Before 14.24, 15.19, 16.15, 17.11 and 18.6, DROP EXPRESSION fails
+  // with "must be applied to child tables too" on a tree more than one level
+  // deep, so the column is replaced as on main.
+  test("STORED to plain replaces the column of a three-level tree", async () => {
+    const cluster = await sharedCluster();
+    const source = await cluster.createDb("proof_plain_deep_src");
+    const desired = await cluster.createDb("proof_plain_deep_dst");
+    try {
+      const ddl = (generated: string) => `CREATE SCHEMA app;
+        CREATE TABLE app.p (a integer, g integer${generated}) PARTITION BY RANGE (a);
+        CREATE TABLE app.m PARTITION OF app.p DEFAULT PARTITION BY RANGE (a);
+        CREATE TABLE app.h PARTITION OF app.m DEFAULT;
+        CREATE TABLE app.i (a integer, g integer${generated});
+        CREATE TABLE app.i_m () INHERITS (app.i);
+        CREATE TABLE app.i_h () INHERITS (app.i_m);`;
+      await source.pool.query(ddl(" GENERATED ALWAYS AS (a + 1) STORED"));
+      await desired.pool.query(ddl(""));
+      const [s, d] = [await extract(source.pool), await extract(desired.pool)];
+      const p = plan(s.factBase, d.factBase);
+      expect(p.actions.map((a) => a.sql).join("\n")).not.toContain(
+        "DROP EXPRESSION",
+      );
+      const verdict = await provePlan(p, source.pool, d.factBase);
+      expect(verdict.applyError).toBeUndefined();
+      expect(verdict.ok).toBe(true);
+    } finally {
+      await Promise.all([source.drop(), desired.drop()]);
+    }
+  }, 60_000);
 });
 
 describe("proof: auto-seed data preservation", () => {

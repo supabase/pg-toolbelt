@@ -33,7 +33,7 @@ export const tableRules: Record<string, KindRules> = {
       const id = fact.id as { schema: string; name: string };
       return `ALTER TABLE ${rel(id.schema, id.name)}`;
     }),
-    create: (fact, view) => {
+    create: (fact, view, _params, sourceView) => {
       const id = fact.id as { schema: string; name: string };
       const relName = rel(id.schema, id.name);
       const persistence = str(p(fact, "persistence"));
@@ -47,8 +47,38 @@ export const tableRules: Record<string, KindRules> = {
 
       let createSql: string;
       const consumes: StableId[] = [];
+      const after: StableId[] = [];
       const alsoProduces: StableId[] = [];
       const materializedIndexFixups: ActionSpec[] = [];
+      // an ancestor's STORED column that becomes plain: inherit it after
+      // its DROP EXPRESSION, before which two parents' expressions conflict
+      // and a partition key rejects it
+      const plainAfter = (
+        parents: { schema: string; name: string }[],
+      ): void => {
+        const queue = [...parents];
+        const visited = new Set<string>();
+        for (let t = queue.pop(); t !== undefined; t = queue.pop()) {
+          const tid: StableId = { kind: "table", ...t };
+          const key = encodeId(tid);
+          if (visited.has(key)) continue;
+          visited.add(key);
+          const tf = view.get(tid);
+          if (tf !== undefined && p(tf, "parentTable") != null)
+            queue.push(
+              p(tf, "parentTable") as typeof t,
+              ...((p(tf, "inheritsAlso") ?? []) as typeof parents),
+            );
+          for (const c of view.childrenOf(tid)) {
+            if (
+              c.id.kind === "column" &&
+              p(c, "generatedExpr") == null &&
+              sourceView?.get(c.id)?.payload["generatedExpr"] != null
+            )
+              after.push(c.id);
+          }
+        }
+      };
       if (bound != null && parentT != null) {
         // a partition: columns are inherited, the bound carries the shape
         createSql = `CREATE ${unlogged}TABLE ${relName} PARTITION OF ${rel(parentT.schema, parentT.name)} ${str(bound)}`;
@@ -62,6 +92,7 @@ export const tableRules: Record<string, KindRules> = {
           name: parentT.name,
         };
         consumes.push(parentId);
+        plainAfter([parentT]);
         // `CREATE INDEX … ON ONLY` / `ADD PRIMARY KEY` do not recurse onto
         // partitions that already exist. PARTITION OF after those facts inherit
         // them (and attaches child indexes). Consume so attach cannot run first.
@@ -155,6 +186,7 @@ export const tableRules: Record<string, KindRules> = {
           for (const t of parents) {
             consumes.push({ kind: "table", schema: t.schema, name: t.name });
           }
+          plainAfter(parents);
         }
         if (partKey != null) createSql += ` PARTITION BY ${str(partKey)}`;
       }
@@ -166,6 +198,7 @@ export const tableRules: Record<string, KindRules> = {
         {
           sql: createSql,
           ...(consumes.length > 0 ? { consumes } : {}),
+          ...(after.length > 0 ? { after, afterRequired: true } : {}),
           alsoProduces,
           ...(foldable ? { acceptsColumnFolds: true } : {}),
         },
@@ -488,8 +521,9 @@ export const tableRules: Record<string, KindRules> = {
           return specs;
         },
         // PostgreSQL rejects ALTER COLUMN … TYPE while a view, rule,
-        // policy, or trigger references the column (0A000). Those dependents
-        // must be dropped before the alter and recreated after; indexes and
+        // policy, trigger, or SQL-standard routine body references the
+        // column (0A000). Those dependents must be dropped before the alter
+        // and recreated after; indexes and
         // constraints are NOT force-rebuilt (PG rebuilds them itself, and
         // dropping a PK with dependent FKs would cascade harmfully). A column
         // that depends on a column is a generated column reading it (PG14
@@ -502,6 +536,8 @@ export const tableRules: Record<string, KindRules> = {
           "rule",
           "policy",
           "trigger",
+          "function",
+          "procedure",
           "column",
         ],
       },
@@ -586,7 +622,43 @@ export const tableRules: Record<string, KindRules> = {
         },
       },
       collation: "replace",
-      generatedExpr: "replace",
+      generatedExpr: {
+        // A STORED column that becomes plain keeps its values with DROP
+        // EXPRESSION. Any other change is replaced: SET EXPRESSION is PG17+
+        // only, a column that becomes identity is replaced too, and a VIRTUAL
+        // one also changes `generatedVirtual`, which always replaces. So, as
+        // on main, is a column that is also retyped (the in-place retype and
+        // new default would follow the old expression's dependencies) or
+        // declares a collation (a same-plan redefinition would drop it while
+        // the column still uses it). So is a column another table of its
+        // inheritance tree declares too, or whose descendant has its own
+        // expression: DROP EXPRESSION recurses into it, and the declarations
+        // and that expression's inputs change apart. So is a PG14 column whose
+        // expression depends on an unpinned object other than its table's
+        // columns, its own type included (`_exprPins`): DROP EXPRESSION
+        // leaves that pg_depend row on it. So is a column of a tree more than
+        // one level deep (`_deepTree`), where older minors reject DROP
+        // EXPRESSION.
+        replaceWhen: (_from, to, fact, attrs) =>
+          to != null ||
+          attrs.has("type") ||
+          p(fact, "collation") != null ||
+          p(fact, "identity") != null ||
+          p(fact, "_redeclared") === true ||
+          p(fact, "_deepTree") === true ||
+          p(fact, "_exprPins") === true ||
+          p(fact, "_generatedOverride") === true,
+        alter: (fact, _from, _to, _view, sourceView) => {
+          const { schema, table, column } = columnRef(fact);
+          return {
+            // IF EXISTS: a column inheriting from two parents gets both
+            // parents' recursion
+            sql: `ALTER TABLE ${rel(schema, table)} ALTER COLUMN ${qid(column)} DROP EXPRESSION IF EXISTS`,
+            // the expression's columns, before a same-plan drop of them
+            releases: dependencyConsumes(sourceView, fact.id),
+          };
+        },
+      },
       generatedVirtual: {
         // PG 18 has no ALTER between STORED and VIRTUAL, so the column is
         // always replaced and `alter` never renders. The replacement re-adds

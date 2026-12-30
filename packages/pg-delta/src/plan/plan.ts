@@ -801,6 +801,7 @@ export function plan(
     acceptsFolds,
     implicitDestroys,
     softAfter,
+    requiredAfter,
   } = emitActions({
     source,
     rawSource,
@@ -838,6 +839,7 @@ export function plan(
     desired,
     implicitDestroys,
     softAfter,
+    requiredAfter,
     foldHints,
     acceptsFolds,
     assumedRoleNames,

@@ -166,6 +166,15 @@ const COLUMNS_SQL = `
               AND d.deptype = 'i' AND sc.relkind = 'S'
             LIMIT 1) AS identity_sequence_acl,
            NULLIF(a.attgenerated, '') AS generated,
+           -- PG14 records a generation expression's dependencies on the
+           -- column, and DROP EXPRESSION drops only those on its table's
+           -- columns
+           CASE WHEN a.attgenerated <> '' THEN EXISTS (SELECT 1 FROM pg_depend d
+             WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+               AND d.objsubid = a.attnum AND d.deptype = 'a'
+               AND NOT (d.refclassid = 'pg_class'::regclass
+                        AND d.refobjid = c.oid AND d.refobjsubid <> 0))
+           ELSE false END AS expr_pins,
            -- Postgres records each partition key column as an internal
            -- dependency of its own table. This covers plain key columns and
            -- columns used in a key expression. The check walks the whole
@@ -203,6 +212,25 @@ const COLUMNS_SQL = `
              JOIN pg_attrdef pad ON pad.adrelid = k.inhrelid AND pad.adnum = k.attnum
              WHERE pg_get_expr(pad.adbin, pad.adrelid) <> pg_get_expr(ad.adbin, ad.adrelid))
            ELSE false END AS generated_override,
+           -- Another table of the column's inheritance tree declares it too:
+           -- an ancestor (attinhcount) or a descendant.
+           a.attinhcount > 0 OR (c.relhassubclass AND EXISTS (
+             WITH RECURSIVE kids AS (
+               SELECT i.inhrelid FROM pg_inherits i WHERE i.inhparent = c.oid
+               UNION
+               SELECT i.inhrelid
+               FROM kids k JOIN pg_inherits i ON i.inhparent = k.inhrelid)
+             SELECT 1
+             FROM kids k
+             JOIN pg_attribute pa ON pa.attrelid = k.inhrelid
+               AND pa.attname = a.attname AND pa.attislocal)) AS redeclared,
+           -- A child of the column's table has children of its own: DROP
+           -- EXPRESSION fails on such a tree before 14.24, 15.19, 16.15,
+           -- 17.11 and 18.6.
+           a.attgenerated <> '' AND EXISTS (
+             SELECT 1 FROM pg_inherits i
+             JOIN pg_inherits j ON j.inhparent = i.inhrelid
+             WHERE i.inhparent = c.oid) AS deep_tree,
            CASE WHEN a.attcollation <> t.typcollation THEN (
              SELECT quote_ident(cn.nspname) || '.' || quote_ident(co.collname)
              FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace
@@ -275,6 +303,9 @@ export const columnsFamily: CatalogFamily = {
             ...(row["generated_override"] === true
               ? { _generatedOverride: true }
               : {}),
+            ...(row["redeclared"] === true ? { _redeclared: true } : {}),
+            ...(row["deep_tree"] === true ? { _deepTree: true } : {}),
+            ...(row["expr_pins"] === true ? { _exprPins: true } : {}),
             // Planner-only (plan/rules/tables.ts); absent unless the type is
             // built in or sits in its extension's schema (an array goes by
             // its element). The `_` prefix keeps both out of the hash and diff.

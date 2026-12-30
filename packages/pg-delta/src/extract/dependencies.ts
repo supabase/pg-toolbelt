@@ -85,7 +85,7 @@ export async function fetchDependencyRows(
   // byte-identical to the old resolver, so toId() below is unchanged — only the
   // evaluation strategy differs (the depend-edges oracle test pins the result).
   return await q(`
-    WITH dep AS (
+    WITH RECURSIVE dep AS (
       SELECT d.classid, d.objid, d.objsubid,
              d.refclassid, d.refobjid, d.refobjsubid
       FROM pg_depend d
@@ -116,14 +116,15 @@ export async function fetchDependencyRows(
     --    an edge to the child relation itself (anchor) — pg_depend records only
     --    column-level deps, so without it a partition replace would not
     --    rebuild a view or FK over it. Other derived kinds keep their own id.
-    -- Ancestry avoids a recursive CTE over pg_inherits, whose row estimate
-    -- pushes the plan cost into JIT territory on small catalogs.
+    -- Only a depended-on column no parent declares recurses: a recursive
+    -- CTE's row estimate pushes the plan cost into JIT territory, which
+    -- extraction cannot turn off for a non-superuser on PG 15+.
     proot AS (
       SELECT c.oid, pg_partition_root(c.oid) AS root
       FROM pg_class c WHERE c.relispartition
     ),
     -- inherited column -> the same-named local column it comes from
-    colanc AS (
+    colanc1 AS (
       SELECT DISTINCT ON (att.attrelid, att.attnum)
              att.attrelid AS oid, att.attnum AS subid, pa.attrelid AS ancrel
       FROM pg_attribute att
@@ -134,6 +135,39 @@ export async function fetchDependencyRows(
                           AND pa.attislocal AND NOT pa.attisdropped
       WHERE NOT att.attislocal AND att.attnum > 0 AND NOT att.attisdropped
       ORDER BY att.attrelid, att.attnum, i.inhseqno
+    ),
+    -- an unresolved column something depends on walks up while one parent
+    -- alone provides it, to the ancestor declaring it; a column merged from
+    -- several parents stays unresolved, as PostgreSQL keeps it until all
+    -- of them drop it
+    inhcol AS MATERIALIZED (
+      SELECT i.inhrelid, pa.attrelid, pa.attname, pa.attislocal,
+             count(*) OVER (PARTITION BY i.inhrelid, pa.attname) AS providers
+      FROM pg_inherits i
+      JOIN pg_class ic ON ic.oid = i.inhrelid AND NOT ic.relispartition
+      JOIN pg_attribute pa ON pa.attrelid = i.inhparent
+                          AND pa.attnum > 0 AND NOT pa.attisdropped
+    ),
+    colwalk AS (
+      SELECT DISTINCT att.attrelid AS oid, att.attnum AS subid, att.attname,
+             att.attrelid AS cur, false AS local
+      FROM dep d
+      JOIN pg_attribute att ON att.attrelid = d.refobjid
+                           AND att.attnum = d.refobjsubid
+      LEFT JOIN colanc1 ca ON ca.oid = att.attrelid AND ca.subid = att.attnum
+      WHERE d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0
+        AND NOT att.attislocal AND NOT att.attisdropped AND ca.oid IS NULL
+        AND NOT EXISTS (SELECT 1 FROM proot pr WHERE pr.oid = att.attrelid)
+      UNION ALL
+      SELECT w.oid, w.subid, w.attname, ic.attrelid, ic.attislocal
+      FROM colwalk w
+      JOIN inhcol ic ON ic.inhrelid = w.cur AND ic.attname = w.attname
+      WHERE NOT w.local AND ic.providers = 1
+    ),
+    colanc AS (
+      SELECT oid, subid, ancrel FROM colanc1
+      UNION ALL
+      SELECT oid, subid, cur FROM colwalk WHERE local
     ),
     -- one derived table per resolver branch, each built once over its catalog
     rel AS (

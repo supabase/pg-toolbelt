@@ -34,3 +34,14 @@ export const isRebuildable = (kind: string): boolean =>
 
 export const isMetadataKind = (kind: string): boolean =>
   ruleFlag(kind, "metadata") === true;
+
+/** the kinds whose facts block retyping a `kind` fact in place (its
+ *  attributes' `rebuildsDependents` lists) */
+export const retypeBlockers = (kind: string): ReadonlySet<string> =>
+  new Set(
+    Object.values(ruleFlag(kind, "attributes") ?? {}).flatMap((rule) => {
+      const list =
+        typeof rule === "object" ? rule.rebuildsDependents?.(null, null) : [];
+      return Array.isArray(list) ? list : [];
+    }),
+  );
