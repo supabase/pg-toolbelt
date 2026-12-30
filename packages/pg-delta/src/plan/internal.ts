@@ -25,7 +25,13 @@ import { extensionMemberClosure } from "../policy/view.ts";
 import type { Action, SafetyReport } from "./plan.ts";
 import { isMetadataKind, ruleFlag } from "./rule-flags.ts";
 import { defaultRulesForId, type FoldHint, type RulesForId } from "./rules.ts";
-import { renderGrantSql, renderRevokeAllSql } from "./rules/helpers.ts";
+import {
+  aclSlot,
+  aclSlotOf,
+  renderGrantSql,
+  renderRevokeAllSql,
+  roleNameOf,
+} from "./rules/helpers.ts";
 import { SCHEMA_WEIGHT, schemaCreateSql } from "./rules/schemas.ts";
 
 /** Overlay ADP wipes sort with CREATE SCHEMA so dest auto-expose is cleared
@@ -581,6 +587,35 @@ export function buildActionGraph(
             );
           if (!parentReproduced) edges.push([index, parentDestroyer]);
         }
+      }
+    }
+  });
+
+  // ALTER … OWNER TO on a kept object moves the previous owner's ACL entries
+  // to the new owner (aclnewowner), so a GRANT or REVOKE for either role on
+  // that object (or its columns) only lands as written after the owner change.
+  // Keyed on the statement's subject: a rename or a drop that merely carries
+  // the grant along is not a statement about it.
+  const grantStatementsBySlot = new Map<string, number[]>();
+  actions.forEach((action, index) => {
+    const slot = aclSlotOf(action.subject);
+    if (slot === undefined) return;
+    const list = grantStatementsBySlot.get(slot) ?? [];
+    list.push(index);
+    grantStatementsBySlot.set(slot, list);
+  });
+  actions.forEach((action, index) => {
+    if (action.change?.kind !== "owner" || action.releases.length === 0) return;
+    // a rebuilt object's grant drops belong to the old incarnation
+    const rebuilt = destroyerOf.has(encodeId(action.subject));
+    const roles = [action.change.to, ...action.releases.map(roleNameOf)];
+    for (const role of roles) {
+      if (role === undefined) continue;
+      const slot = aclSlot(action.subject, role);
+      for (const other of grantStatementsBySlot.get(slot) ?? []) {
+        if (other === index) continue;
+        if (rebuilt && (actions[other] as Action).verb === "drop") continue;
+        edges.push([index, other]);
       }
     }
   });

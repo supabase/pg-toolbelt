@@ -36,42 +36,23 @@ const MEMBERSHIPS_SQL = `
 // default with a GRANT. The "has a PUBLIC/owner default" test is derived from
 // acldefault() itself, so it stays correct across kinds and PG versions.
 // `defaclobjtype` uses 'S' for sequences where acldefault() wants 's'.
-// Model each fact as a DEVIATION from the built-in default, not the raw stored
-// ACL. `pg_default_acl` materializes the whole effective default, so a grantee
-// that sits at its built-in default (e.g. the owner keeping its create-time
-// grant) appears in the row even though it is not a customization — extracting
-// it would make a customized row assert grants a fresh database already has,
-// and DROPPING that fact would wrongly REVOKE the built-in default. So:
-//   • a grantee whose stored privileges EQUAL its built-in default → no fact;
-//   • a grantee that DIFFERS (custom grant, partial change, grant option) →
-//     a fact carrying its actual privileges;
-//   • a grantee that HAS a built-in default but is ABSENT from the stored acl
-//     (the default was revoked, e.g. `REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`)
-//     → an empty marker carrying `revoked_default` so the diff can plan the
-//     REVOKE and, in reverse, restore the default with a GRANT —
-//     with a conditional carve-out for the grantor's OWN self-entry, whose
-//     absence is a behavioral no-op in some shapes but a real revoke in others.
-//     The key distinction is PER-SCHEMA vs GLOBAL:
-//       • PER-SCHEMA (defaclnamespace <> 0): at object-creation time Postgres
-//         ALWAYS re-adds the owner's acldefault entry to the new object's ACL
-//         regardless of whether the stored row carried a self-entry (a table
-//         created by the owner gets `{owner=arwdDxtm/owner,…}` either way). A
-//         row built from grants to OTHER roles never materializes the owner
-//         self-entry (`{r2=r/r}`), so a "revoked" owner self-entry here is a
-//         no-op — never emit a marker for it, or owner-present and owner-absent
-//         rows would extract DIFFERENTLY and break round-trip.
-//       • GLOBAL (defaclnamespace = 0): a grant to another role DOES
-//         materialize the owner self-entry (`{owner=arwdDxtm/owner,r2=r/owner}`),
-//         and Postgres uses the stored acl VERBATIM at creation. So if the
-//         owner is revoked while OTHER grantees remain (`{r2=r/owner}`), a table
-//         made by the owner really lacks the owner's own privileges — a genuine
-//         customization → EMIT the marker. The one exception is a BARE global
-//         self-revoke with nothing else granted: the stored row is EMPTY, the
-//         created table's relacl degenerates to NULL and the owner keeps its
-//         privileges → no-op → no marker. (Verified on postgres:17.)
-//     (A grantor self-entry that DIFFERS from acldefault — a partial
-//     self-reduction — is still present in the row and handled by the first
-//     branch above, so it is not lost.)
+// Model each fact as a DEVIATION from what the row starts from, not the raw
+// stored ACL. The two row shapes start differently (SetDefaultACL):
+//   • GLOBAL (defaclnamespace = 0) starts from acldefault() and REPLACES it at
+//     CREATE. A grant to another role materializes the owner self-entry
+//     (`{owner=arwdDxtm/owner,r2=r/owner}`), and the stored acl is used
+//     VERBATIM, so a grantee at its built-in default is no fact, a deviating
+//     one is a fact (with `revoked_default` = the built-in privileges it lost),
+//     and an ABSENT grantee that has a built-in default is an empty marker
+//     (e.g. `REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`). The one exception is a
+//     BARE global self-revoke with nothing else granted: the stored row is
+//     EMPTY, the created table's relacl degenerates to NULL and the owner keeps
+//     its privileges → no-op → no marker. (Verified on postgres:17.)
+//   • PER-SCHEMA starts EMPTY and is MERGED into the global default at CREATE,
+//     so it can only add: every stored grantee is a fact (a grant to PUBLIC
+//     included) and nothing is ever "revoked" by it. The grantor's own entry at
+//     its acldefault() privileges is the exception: CREATE re-adds it anyway,
+//     so a row with it and a row without it are the same state (no fact).
 // The built-in default is derived from acldefault() (kind/version-robust);
 // `defaclobjtype` uses 'S' for sequences where acldefault() wants 's'.
 const defaclCode = `CASE d.defaclobjtype WHEN 'S' THEN 's' ELSE d.defaclobjtype END`;
@@ -93,45 +74,44 @@ const DEFAULT_PRIVILEGES_SQL = `
         LEFT JOIN pg_roles g ON g.oid = e.grantee
         GROUP BY 1, 2
       ),
+      -- A per-schema row starts EMPTY (SetDefaultACL) and is merged into the
+      -- global default at CREATE: its only "default" is the grantor's own
+      -- entry, which CREATE re-adds whether or not the row stores it.
       def AS (
         SELECT x.grantee AS grantee_oid,
                array_agg(x.privilege_type ORDER BY x.privilege_type) AS privileges
         FROM aclexplode(acldefault(${defaclCode}, d.defaclrole)) x
+        WHERE d.defaclnamespace = 0 OR x.grantee = d.defaclrole
         GROUP BY 1
       )
-      -- present grantees whose privileges DEVIATE from the built-in default
-      SELECT s.grantee_name, s.privileges, s.grantable, NULL::text[] AS revoked_default
+      -- present grantees whose privileges DEVIATE from the built-in default;
+      -- revoked_default lists the built-in privileges this row took away, so a
+      -- partial revoke (FOR ROLE r REVOKE SELECT ON TABLES FROM r) can be
+      -- rendered as that REVOKE instead of a GRANT of what remains.
+      SELECT s.grantee_name, s.privileges, s.grantable,
+             CASE WHEN d.defaclnamespace = 0 THEN
+               (SELECT array_agg(p ORDER BY p) FROM unnest(dd.privileges) p
+                 WHERE p <> ALL (s.privileges))
+             END AS revoked_default
       FROM stored s
       LEFT JOIN def dd ON dd.grantee_oid = s.grantee_oid
       WHERE s.privileges IS DISTINCT FROM dd.privileges
          OR s.grantable IS NOT NULL
       UNION ALL
-      -- grantees that HAVE a built-in default but are ABSENT (revoked). The
-      -- grantor's OWN self-entry is a special case: its absence is a behavioral
-      -- no-op in two shapes (canonicalize by never emitting a marker), but a
-      -- REAL revoke in a third (emit the marker):
-      --   • PER-SCHEMA row (defaclnamespace <> 0): Postgres ALWAYS re-adds the
-      --     owner's acldefault entry at object-creation time → no-op.
-      --   • BARE GLOBAL row with an EMPTY stored acl (the owner-revoke is the
-      --     only customization): the created table's relacl degenerates to NULL
-      --     and the owner keeps its privileges → no-op.
-      --   • GLOBAL row that still carries OTHER grantees: Postgres uses the
-      --     stored acl VERBATIM at creation, so an object made by the owner
-      --     really lacks the owner's own privileges → a genuine customization
-      --     that must round-trip → emit the marker.
+      -- grantees that HAVE a built-in default but are ABSENT (revoked); only a
+      -- GLOBAL row can revoke. The grantor's OWN self-entry is a special case:
+      -- on a BARE global row with an EMPTY stored acl the created table's relacl
+      -- degenerates to NULL and the owner keeps its privileges → no-op, no
+      -- marker. A global row that still carries OTHER grantees is used VERBATIM
+      -- at creation, so the owner's absence is a genuine customization → emit
+      -- the marker.
       SELECT CASE WHEN dd.grantee_oid = 0 THEN 'PUBLIC'
                   ELSE (SELECT rolname FROM pg_roles WHERE oid = dd.grantee_oid) END,
              ARRAY[]::text[], NULL::text[], dd.privileges
       FROM def dd
       WHERE NOT EXISTS (SELECT 1 FROM stored s WHERE s.grantee_oid = dd.grantee_oid)
-        AND (
-          -- a non-owner absentee is always a real revoke
-          dd.grantee_oid <> d.defaclrole
-          -- the owner's OWN absence is a real revoke ONLY on a GLOBAL row that
-          -- still carries other grantees (per-schema → owner re-merged at CREATE;
-          -- bare empty global row → owner keeps privileges — both no-ops)
-          OR (d.defaclnamespace = 0 AND EXISTS (SELECT 1 FROM stored s2))
-        )
+        AND d.defaclnamespace = 0
+        AND (dd.grantee_oid <> d.defaclrole OR EXISTS (SELECT 1 FROM stored s2))
     ) acl
     -- A per-schema row is a satellite of its schema: keep only the GLOBAL rows
     -- and those on schemas the schema family extracts. A row on a system or
@@ -188,7 +168,8 @@ export const rolesAndGrantsFamily: CatalogFamily = {
           privileges: (row["privileges"] as string[]).map(String),
           grantable: ((row["grantable"] as string[] | null) ?? []).map(String),
           // non-semantic metadata (excluded from hash/diff): the built-in default
-          // privileges this empty marker revoked, so the drop can restore them.
+          // privileges this global row revoked from the grantee, so the create
+          // can REVOKE them and the drop can restore them.
           ...(revokedDefault != null
             ? { _revokedDefault: revokedDefault.map(String) }
             : {}),
