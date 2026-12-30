@@ -75,6 +75,11 @@ const normalizeIdentifierInternal = (
   value: string,
   source: IdentifierSource,
 ): string => {
+  // Already unquoted and folded, so any space or quote left is part of the name.
+  if (source === "ast") {
+    return value;
+  }
+
   const trimmed = value.trim();
   if (trimmed.length === 0) {
     return "";
@@ -84,11 +89,7 @@ const normalizeIdentifierInternal = (
     return trimmed.slice(1, -1).replaceAll('""', '"');
   }
 
-  if (source === "raw") {
-    return trimmed.toLowerCase();
-  }
-
-  return trimmed;
+  return trimmed.toLowerCase();
 };
 
 export const normalizeIdentifier = (value: string): string =>

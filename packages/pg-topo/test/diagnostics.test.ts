@@ -577,6 +577,37 @@ describe("diagnostics", () => {
     ]);
   });
 
+  test("quoted names with edge spaces or literal quotes stay distinct objects", async () => {
+    const child = 'create table child (id int references " x");';
+    const parent = 'create table " x" (id int primary key);';
+    const others = ["x", '"x "', '"""x"""'].map(
+      (name) => `create table ${name} (id int primary key);`,
+    );
+    const result = await analyzeAndSort([child, parent, ...others]);
+
+    expect(result.diagnostics).toEqual([]);
+    expect(result.ordered.map((node) => node.sql)).toEqual([
+      parent,
+      child,
+      ...others,
+    ]);
+  });
+
+  test("quoted names in nextval and do blocks match the objects they name", async () => {
+    const result = await analyzeAndSort([
+      `create table t (id int default nextval('" s"'::regclass), e "S"."""e""");`,
+      'create sequence " s";',
+      `do $$ begin create type "S"."""e""" as enum ('a'); end $$;`,
+      'create schema "S";',
+    ]);
+
+    expect(result.graph.edges.map((edge) => edge.objectRef?.name)).toEqual([
+      "S",
+      '"e"',
+      " s",
+    ]);
+  });
+
   test("a requires annotation replaces only the call it names", async () => {
     const result = await analyzeAndSort([
       '-- pg-topo:requires function:"a:b".c(text)\ncreate view a.v as select a."b:c"(null), "a:b".c(null);',
