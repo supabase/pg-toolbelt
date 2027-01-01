@@ -1,0 +1,9 @@
+{
+  "a-to-b": {
+    "require": ["replacement:function"],
+    "forbid": ["replacement:procedure"]
+  },
+  "b-to-a": {
+    "forbid": ["replacement:function", "replacement:view"]
+  }
+}

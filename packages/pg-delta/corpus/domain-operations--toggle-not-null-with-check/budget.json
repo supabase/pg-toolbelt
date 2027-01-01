@@ -1,0 +1,8 @@
+{
+  "a-to-b": {
+    "require": ["replacement:function"]
+  },
+  "b-to-a": {
+    "forbid": ["replacement:function"]
+  }
+}
