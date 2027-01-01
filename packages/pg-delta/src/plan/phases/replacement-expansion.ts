@@ -11,6 +11,7 @@
 import type { Delta } from "../../core/diff.ts";
 import type { Fact, FactBase } from "../../core/fact.ts";
 import { encodeId, encodeIdMemo, type StableId } from "../../core/stable-id.ts";
+import type { ApplierCapability } from "../../policy/capability.ts";
 import { stronglyConnectedComponents } from "../graph.ts";
 import { cascadesToChildren, isRebuildable } from "../rule-flags.ts";
 import type { ReplaceRootChange, RulesForId } from "../rules.ts";
@@ -30,6 +31,9 @@ export interface ReplacementExpansionInput {
   projectedDesired: FactBase;
   /** id-keyed rule resolver (schema kinds + `extensionIntent`) */
   rulesForId: RulesForId;
+  /** source before the policy view: what it hides still blocks a DROP */
+  rawSource: FactBase;
+  capability: ApplierCapability | undefined;
 }
 
 export interface ReplacementExpansion {
@@ -55,6 +59,8 @@ export function expandReplacements(
     desired,
     projectedDesired,
     rulesForId,
+    rawSource,
+    capability,
   } = input;
 
   // ── classify set-deltas: in-place alter vs replace ────────────────────
@@ -186,8 +192,76 @@ export function expandReplacements(
     // and survives in `desired` is replaced, and itself becomes a full-destroy
     // target so its own subtree rebuilds.
     const worklist = [...targets];
+    // A rebuild around a change must lose nothing, and the plan must be able to
+    // drop and recreate every dependent.
+    const canRebuild = (root: string): boolean => {
+      const seen = new Set([root]);
+      for (const key of seen) {
+        if (removed.has(key)) continue;
+        const fact = rawSource.getByEncoded(key) as Fact;
+        if (
+          // renamed, or hidden or kept by the policy
+          !source.has(fact.id) ||
+          !desired.has(fact.id) ||
+          source.isReferenceOnly(fact.id) ||
+          desired.isReferenceOnly(fact.id) ||
+          !isRebuildable(fact.id.kind) ||
+          rulesForId(fact.id).drop(fact, rawSource).dataLoss === "destructive"
+        ) {
+          return false;
+        }
+        for (const child of rawSource.childrenOf(fact.id)) {
+          if (!source.has(child.id)) return false;
+        }
+        for (const { kind } of rawSource.outgoingEdges(fact.id)) {
+          if (kind === "memberOfExtension") return false;
+        }
+        // a trigger, policy or constraint belongs to its table's owner
+        let owned: Fact | undefined = fact;
+        while (owned !== undefined && capability?.isSuperuser === false) {
+          const owner = rawSource
+            .outgoingEdges(owned.id)
+            .find((e) => e.kind === "owner")?.to as
+            | { name: string }
+            | undefined;
+          if (owner !== undefined) {
+            if (owner.name !== capability.role) return false;
+            break;
+          }
+          owned = owned.parent && rawSource.get(owned.parent);
+        }
+        for (const edge of rawSource.incomingEdgesByEncoded(key)) {
+          seen.add(encodeId(edge.from));
+        }
+      }
+      return true;
+    };
+    const rebuildAround = (key: string): void => {
+      const fact = projectedDesired.getByEncoded(key);
+      const blockedBy = fact && rulesForId(fact.id).blockedBy;
+      if (fact === undefined || blockedBy === undefined) return;
+      const after = new Set(
+        blockedBy(fact, source, projectedDesired).map(encodeId),
+      );
+      // one that stops blocking needs no rebuild
+      const blockers = blockedBy(fact, source, source)
+        .map(encodeId)
+        .filter((idKey) => after.has(idKey) && !fullDestroy.has(idKey));
+      if (!blockers.every(canRebuild)) return;
+      for (const idKey of blockers) {
+        replaceIds.add(idKey);
+        fullDestroy.add(idKey);
+        targets.add(idKey);
+        worklist.push(idKey);
+      }
+    };
+    for (const key of [...added.keys(), ...setsByFact.keys()]) {
+      rebuildAround(key);
+    }
     while (worklist.length > 0) {
       const toKey = worklist.pop() as string;
+      // the walk itself can recreate a fact (a CHECK calling a replaced function)
+      if (replaceIds.has(toKey)) rebuildAround(toKey);
       // Scan childrenOf as well as incoming `depends`. Views/policies often
       // depend on columns, not the table; partitions hang off the schema and
       // are found via inherit `depends` on the parent table itself. Children

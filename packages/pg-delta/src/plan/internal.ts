@@ -594,6 +594,26 @@ export function buildActionGraph(
       }
     }
   }
+  // what blocks a change (`KindRules.blockedBy`) before the plan is dropped or
+  // altered first; what would block it after the plan is created or altered last
+  actions.forEach((action, change) => {
+    if (action.verb === "drop" || action.change?.kind === "rename") return;
+    const fact = desired.get(action.subject);
+    const blockedBy = fact && ruleFlag(fact.id.kind, "blockedBy");
+    if (fact === undefined || blockedBy === undefined) return;
+    for (const key of blockedBy(fact, source, source).map(encodeId)) {
+      const drop = destroyerOf.get(key);
+      const first = drop === undefined ? alterersOf.get(key) : [drop];
+      for (const index of first ?? []) alterAfterDep.push([index, change]);
+    }
+    for (const key of blockedBy(fact, source, desired).map(encodeId)) {
+      // a CHECK that calls routines must read their new bodies
+      if (evaluatorActions?.has(change) && !destroyerOf.has(key)) continue;
+      const create = producerOf.get(key);
+      const last = create === undefined ? alterersOf.get(key) : [create];
+      for (const index of last ?? []) alterAfterDep.push([change, index]);
+    }
+  });
   if (alterAfterDep.length > 0) {
     // one adjacency map for every check, kept current as edges are accepted
     const adj = new Map<number, number[]>();

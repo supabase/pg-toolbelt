@@ -247,6 +247,45 @@ export function columnAclIdsFor(
   return out;
 }
 
+// kinds whose row or value can hold a domain's value
+const VALUE_HOLDERS: ReadonlySet<string> = new Set([
+  "table",
+  "foreignTable",
+  "view",
+  "materializedView",
+  "type",
+  "domain",
+]);
+
+/** Routines with a SQL-standard body that depend on a row, composite or range
+ *  type holding `domain`, at any depth. Since the fix for CVE-2026-6460 (14.25,
+ *  15.20, 16.16, 17.12, 18.7), PostgreSQL refuses to validate the domain while
+ *  such a body uses that type. */
+export function routinesHoldingDomain(
+  domain: StableId,
+  view: FactView,
+): StableId[] {
+  const routines = new Map<string, StableId>();
+  const holders = new Map([[encodeId(domain), domain]]);
+  for (const held of holders.values()) {
+    for (const edge of view.incomingEdges(held)) {
+      const user = view.get(edge.from);
+      if (user === undefined) continue;
+      if (p(user, "_sqlBody") === true) {
+        // a direct reference to the domain does not block
+        if (held.kind !== "domain") routines.set(encodeId(user.id), user.id);
+        continue;
+      }
+      // a column puts the domain in its table's row type
+      const holder = user.id.kind === "column" ? user.parent : user.id;
+      if (holder !== undefined && VALUE_HOLDERS.has(holder.kind)) {
+        holders.set(encodeId(holder), holder);
+      }
+    }
+  }
+  return [...routines.values()];
+}
+
 export function grantActions(fact: Fact, verb: "grant"): ActionSpec[] {
   const id = fact.id as {
     kind: "acl";

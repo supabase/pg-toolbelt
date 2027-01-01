@@ -1,7 +1,7 @@
 /** Rule definitions for table / domain constraints. */
 import { qid, rel } from "../render.ts";
 import type { KindRules } from "../rules.ts";
-import { constraintTarget, p, str } from "./helpers.ts";
+import { constraintTarget, p, routinesHoldingDomain, str } from "./helpers.ts";
 
 export const constraintRules: Record<string, KindRules> = {
   constraint: {
@@ -12,6 +12,13 @@ export const constraintRules: Record<string, KindRules> = {
     renamedThroughParent: (fact) => p(fact, "_inherited") === true,
     namesRelation: (fact) => ["p", "u", "x"].includes(str(p(fact, "type"))),
     suppressible: (fact) => fact.payload["type"] !== "f",
+    // ADD CONSTRAINT and VALIDATE CONSTRAINT validate an existing domain
+    blockedBy: (fact, source, view) =>
+      fact.parent?.kind === "domain" &&
+      p(fact, "validated") === true &&
+      source.get(fact.parent) !== undefined
+        ? routinesHoldingDomain(fact.parent, view)
+        : [],
     rename: (fact, to) => {
       const id = fact.id as { schema: string; table: string; name: string };
       // ALTER FOREIGN TABLE has no RENAME CONSTRAINT; ALTER TABLE takes one

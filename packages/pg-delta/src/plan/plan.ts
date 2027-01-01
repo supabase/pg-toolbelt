@@ -786,6 +786,8 @@ export function plan(
     desired,
     projectedDesired,
     rulesForId,
+    rawSource,
+    capability: options?.capability,
   });
 
   // ── phase 3: emit actions (./phases/action-emitter.ts) ────────────────

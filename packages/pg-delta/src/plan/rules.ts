@@ -230,6 +230,10 @@ export interface KindRules {
    *  drop. Default true. FK constraints return false: an explicit
    *  DROP CONSTRAINT first makes mutual-FK teardown cycles unconstructible. */
   suppressible?: (fact: Fact) => boolean;
+  /** facts of `view` that PostgreSQL refuses this fact's create or alter over,
+   *  though no dependency edge links them. The plan rebuilds them around the
+   *  statement, or runs their own create or alter on the side that works. */
+  blockedBy?: (fact: Fact, source: FactView, view: FactView) => StableId[];
   /** redirect this fact's drop to fold into a NON-parent ancestor's drop
    *  when that ancestor is being removed (an OWNED BY sequence folds into
    *  its owning column/table, which is not its catalog parent). */

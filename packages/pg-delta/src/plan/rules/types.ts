@@ -9,6 +9,7 @@ import {
   dependencyConsumes,
   p,
   renameRule,
+  routinesHoldingDomain,
   str,
 } from "./helpers.ts";
 
@@ -17,6 +18,12 @@ export const typeRules: Record<string, KindRules> = {
     weight: 7,
     cascadesToChildren: true,
     defaclObjtype: "T", // ALTER DEFAULT PRIVILEGES … ON TYPES covers domains
+    // SET NOT NULL validates the domain
+    blockedBy: (fact, source, view) =>
+      p(fact, "notNull") === true &&
+      source.get(fact.id)?.payload["notNull"] === false
+        ? routinesHoldingDomain(fact.id, view)
+        : [],
     rename: renameRule((fact) => {
       const id = fact.id as { schema: string; name: string };
       return `ALTER DOMAIN ${rel(id.schema, id.name)}`;
@@ -85,13 +92,14 @@ export const typeRules: Record<string, KindRules> = {
     },
     attributes: {
       default: {
-        alter: (fact, _from, to) => {
+        alter: (fact, _from, to, view) => {
           const id = fact.id as { schema: string; name: string };
           return {
             sql:
               to == null
                 ? `ALTER DOMAIN ${rel(id.schema, id.name)} DROP DEFAULT`
                 : `ALTER DOMAIN ${rel(id.schema, id.name)} SET DEFAULT ${str(to)}`,
+            consumes: to == null ? [] : dependencyConsumes(view, fact.id),
           };
         },
       },
